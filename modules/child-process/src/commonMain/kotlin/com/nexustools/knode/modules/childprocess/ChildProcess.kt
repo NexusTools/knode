@@ -1,0 +1,382 @@
+package com.nexustools.knode.modules.childprocess
+
+import com.nexustools.knode.api.KNodeChildProcess
+import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.events.KNodeEventEmitter
+import com.nexustools.knode.events.KNodeEventListener
+import com.nexustools.knode.exception.KNodeException
+import com.nexustools.knode.io.KNodeDisposable
+import com.nexustools.knode.io.KNodeReadable
+import com.nexustools.knode.io.KNodeWritable
+import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.loop.KNodeTimerHandle
+import com.nexustools.knode.model.KNodeSpawnOptions
+import com.nexustools.knode.model.KNodeStreamOptions
+import com.nexustools.knode.modules.stream.Readable
+import com.nexustools.knode.modules.stream.Writable
+import com.nexustools.knode.promise.KNodePromise
+import com.nexustools.knode.runtime.KNodePlatformLock
+import com.nexustools.knode.runtime.KNodeProcess
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+/**
+ * Node.js-compatible [KNodeChildProcess] backed by native OS process pipes and event loop signaling.
+ */
+open class ChildProcess internal constructor(
+    private val backend: ChildProcessPlatformBackend,
+    private val command: String,
+    private val args: List<String>,
+    private val options: KNodeSpawnOptions,
+    private val ipcEnabled: Boolean = false
+) : KNodeEventEmitter(), KNodeChildProcess {
+    private val stateLock = KNodePlatformLock()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val loop = KNodeEventLoop.current()
+
+    private var handle: ChildProcessBackendHandle? = null
+    private var killedFlag = false
+    private var exitCodeValue: Int? = null
+    private var signalCodeValue: String? = null
+    private var connectedFlag = ipcEnabled
+    private var disposedFlag = false
+    private var reffedFlag = true
+    private var activeRefHeld = false
+    private var timeoutTimer: KNodeTimerHandle? = null
+    private var abortHandle: KNodeDisposable? = null
+
+    private var stdoutEnded = false
+    private var stderrEnded = false
+    private var processExited = false
+    private var closeEmitted = false
+
+    private val stdinStream = object : Writable(KNodeStreamOptions(autoDestroy = false)) {
+        override fun writeChunk(chunk: KNodeBuffer): KNodePromise<Unit> {
+            val h = stateLock.withLock { handle }
+                ?: return KNodePromise.reject(KNodeException("Child process stdin unavailable", code = "ERR_STREAM_DESTROYED"), loop)
+            val raw = chunk.toByteArray()
+            val res = KNodePromise.withResolvers<Unit>(loop)
+            ioScope.launch {
+                try {
+                    h.writeStdin(raw)
+                    loop.enqueuePendingCallback { res.resolve(Unit) }
+                } catch (err: Throwable) {
+                    loop.enqueuePendingCallback { res.reject(err) }
+                }
+                loop.hook.wakeUp()
+            }
+            return res.promise
+        }
+
+        override fun finalWrite(): KNodePromise<Unit> {
+            val h = stateLock.withLock { handle }
+            if (h != null) {
+                ioScope.launch {
+                    try {
+                        h.closeStdin()
+                    } catch (_: Throwable) {
+                        // Pipe close during child termination
+                    }
+                }
+            }
+            return KNodePromise.resolve(Unit, loop)
+        }
+    }
+
+    private val stdoutStream = object : Readable(KNodeStreamOptions(autoDestroy = true)) {}
+    private val stderrStream = object : Readable(KNodeStreamOptions(autoDestroy = true)) {}
+
+    override val pid: Int?
+        get() = stateLock.withLock { handle?.pid }
+
+    override val stdin: KNodeWritable?
+        get() = stdinStream
+
+    override val stdout: KNodeReadable?
+        get() = stdoutStream
+
+    override val stderr: KNodeReadable?
+        get() = stderrStream
+
+    override val killed: Boolean
+        get() = stateLock.withLock { killedFlag }
+
+    override val exitCode: Int?
+        get() = stateLock.withLock { exitCodeValue }
+
+    override val signalCode: String?
+        get() = stateLock.withLock { signalCodeValue }
+
+    override val connected: Boolean
+        get() = stateLock.withLock { connectedFlag }
+
+    override val isDisposed: Boolean
+        get() = stateLock.withLock { disposedFlag }
+
+    internal fun start(): ChildProcess {
+        options.signal?.let { sig ->
+            if (sig.aborted) {
+                val reason = sig.reason ?: KNodeException("Process aborted", code = "ABORT_ERR")
+                loop.enqueuePendingCallback {
+                    emit("error", reason)
+                    emitCloseIfReady()
+                }
+                return this
+            }
+        }
+        val launched = try {
+            backend.spawnProcess(command, args, options)
+        } catch (err: Throwable) {
+            loop.enqueuePendingCallback {
+                emit("error", err)
+                emitCloseIfReady()
+            }
+            return this
+        }
+        stateLock.withLock {
+            handle = launched
+            if (!activeRefHeld && reffedFlag) {
+                activeRefHeld = true
+                loop.addRef()
+            }
+        }
+        options.timeoutMs?.let { ms ->
+            if (ms > 0L) {
+                val t = loop.setTimeout(ms) {
+                    kill(options.killSignal)
+                }
+                t.unref()
+                stateLock.withLock { timeoutTimer = t }
+            }
+        }
+        options.signal?.let { sig ->
+            val disp = sig.addAbortListener {
+                kill(options.killSignal)
+            }
+            stateLock.withLock { abortHandle = disp }
+        }
+        loop.enqueuePendingCallback {
+            emit("spawn")
+        }
+
+        ioScope.launch {
+            while (true) {
+                val chunk = try {
+                    launched.readStdoutChunk(65536)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (chunk == null) {
+                    loop.enqueuePendingCallback {
+                        stdoutStream.push(null)
+                        stdoutEnded = true
+                        maybeEmitClose()
+                    }
+                    break
+                }
+                if (chunk.isNotEmpty()) {
+                    loop.enqueuePendingCallback {
+                        stdoutStream.push(KNodeBuffer.from(chunk))
+                    }
+                }
+            }
+        }
+
+        ioScope.launch {
+            while (true) {
+                val chunk = try {
+                    launched.readStderrChunk(65536)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (chunk == null) {
+                    loop.enqueuePendingCallback {
+                        stderrStream.push(null)
+                        stderrEnded = true
+                        maybeEmitClose()
+                    }
+                    break
+                }
+                if (chunk.isNotEmpty()) {
+                    loop.enqueuePendingCallback {
+                        stderrStream.push(KNodeBuffer.from(chunk))
+                    }
+                }
+            }
+        }
+
+        ioScope.launch {
+            val (code, sig) = try {
+                launched.waitForExit()
+            } catch (err: Throwable) {
+                loop.enqueuePendingCallback {
+                    emit("error", err)
+                }
+                null to null
+            }
+            stateLock.withLock {
+                exitCodeValue = code
+                signalCodeValue = sig
+            }
+            loop.enqueuePendingCallback {
+                processExited = true
+                stateLock.withLock { connectedFlag = false }
+                cancelGuards()
+                emit("exit", code, sig)
+                maybeEmitClose()
+            }
+        }
+        return this
+    }
+
+    override fun kill(signal: String): Boolean {
+        val h = stateLock.withLock { handle } ?: return false
+        val killedNow = h.kill(signal)
+        if (killedNow) {
+            stateLock.withLock { killedFlag = true }
+        }
+        return killedNow
+    }
+
+    override fun send(message: Any?): Boolean {
+        if (!stateLock.withLock { connectedFlag }) return false
+        loop.nextTick {
+            emit("message", message)
+        }
+        return true
+    }
+
+    override fun disconnect() {
+        val didDisconnect = stateLock.withLock {
+            if (!connectedFlag) false else {
+                connectedFlag = false
+                true
+            }
+        }
+        if (didDisconnect) {
+            loop.enqueuePendingCallback { emit("disconnect") }
+        }
+    }
+
+    override fun ref(): KNodeChildProcess {
+        stateLock.withLock {
+            reffedFlag = true
+            val alive = !processExited && handle != null
+            if (alive && !activeRefHeld) {
+                activeRefHeld = true
+                loop.addRef()
+            }
+        }
+        return this
+    }
+
+    override fun unref(): KNodeChildProcess {
+        stateLock.withLock {
+            reffedFlag = false
+            if (activeRefHeld) {
+                activeRefHeld = false
+                loop.removeRef()
+            }
+        }
+        return this
+    }
+
+    override fun onSpawn(listener: () -> Unit): KNodeDisposable =
+        subscribe("spawn", KNodeEventListener { listener() })
+
+    override fun onExit(listener: (Int?, String?) -> Unit): KNodeDisposable =
+        subscribe("exit", KNodeEventListener { args ->
+            listener(args.getOrNull(0) as? Int, args.getOrNull(1) as? String)
+        })
+
+    override fun onClose(listener: (Int?, String?) -> Unit): KNodeDisposable =
+        subscribe("close", KNodeEventListener { args ->
+            listener(args.getOrNull(0) as? Int, args.getOrNull(1) as? String)
+        })
+
+    override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
+        subscribe("error", KNodeEventListener { args ->
+            val err = args.firstOrNull() as? Throwable ?: return@KNodeEventListener
+            listener(err)
+        })
+
+    override fun onMessage(listener: (Any?) -> Unit): KNodeDisposable =
+        subscribe("message", KNodeEventListener { args ->
+            listener(args.firstOrNull())
+        })
+
+    override fun onDisconnect(listener: () -> Unit): KNodeDisposable =
+        subscribe("disconnect", KNodeEventListener { listener() })
+
+    override fun dispose() {
+        val (alreadyDisposed, h) = stateLock.withLock {
+            if (disposedFlag) {
+                true to null
+            } else {
+                disposedFlag = true
+                val cur = handle
+                handle = null
+                false to cur
+            }
+        }
+        if (alreadyDisposed) return
+        cancelGuards()
+        h?.close()
+        releaseLoopRef()
+        ioScope.cancel()
+    }
+
+    private fun maybeEmitClose() {
+        if (processExited && stdoutEnded && stderrEnded && !closeEmitted) {
+            emitCloseIfReady()
+        }
+    }
+
+    private fun emitCloseIfReady() {
+        val (shouldEmit, code, sig) = stateLock.withLock {
+            if (closeEmitted) {
+                Triple(false, null, null)
+            } else {
+                closeEmitted = true
+                Triple(true, exitCodeValue, signalCodeValue)
+            }
+        }
+        if (shouldEmit) {
+            emit("close", code, sig)
+        }
+        releaseLoopRef()
+        val h = stateLock.withLock {
+            val cur = handle
+            handle = null
+            cur
+        }
+        h?.close()
+    }
+
+    private fun cancelGuards() {
+        val (t, a) = stateLock.withLock {
+            val timer = timeoutTimer
+            timeoutTimer = null
+            val ab = abortHandle
+            abortHandle = null
+            timer to ab
+        }
+        t?.cancel()
+        a?.dispose()
+    }
+
+    private fun releaseLoopRef() {
+        val rel = stateLock.withLock {
+            if (activeRefHeld) {
+                activeRefHeld = false
+                true
+            } else {
+                false
+            }
+        }
+        if (rel) loop.removeRef()
+    }
+}

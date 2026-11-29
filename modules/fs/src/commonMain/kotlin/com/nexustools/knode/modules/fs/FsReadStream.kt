@@ -1,0 +1,133 @@
+package com.nexustools.knode.modules.fs
+
+import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.model.KNodeFsReadStreamOptions
+import com.nexustools.knode.model.KNodeStreamOptions
+import com.nexustools.knode.modules.stream.Readable
+import com.nexustools.knode.runtime.KNodePlatformLock
+
+internal class FsReadStream(
+    private val backend: FsPlatformBackend,
+    private val path: String,
+    private val readOptions: KNodeFsReadStreamOptions
+) : Readable(KNodeStreamOptions(highWaterMark = readOptions.highWaterMark, autoDestroy = readOptions.autoClose)) {
+    private val ioLock = KNodePlatformLock()
+    private val parsedFlags = FsOpenFlags.parse(readOptions.flags)
+    private var fd: Int? = null
+    private var currentPos: Long = readOptions.start.coerceAtLeast(0L)
+    private var reading = false
+    private var eofReached = false
+    private var closedFlag = false
+    private val loop = KNodeEventLoop.current()
+
+    override fun constructRead(size: Int) {
+        triggerPump()
+    }
+
+    override fun dispose() {
+        val fdToClose = ioLock.withLock {
+            closedFlag = true
+            val current = fd
+            fd = null
+            current
+        }
+        if (fdToClose != null && readOptions.autoClose) {
+            backend.closeSync(fdToClose)
+        }
+        super.dispose()
+    }
+
+    private fun triggerPump() {
+        val shouldStart = ioLock.withLock {
+            if (reading || eofReached || closedFlag || isDisposed || isPaused) {
+                false
+            } else {
+                reading = true
+                true
+            }
+        }
+        if (!shouldStart) return
+
+        loop.addRef()
+        backend.submitAsync {
+            val existingFd = ioLock.withLock { fd }
+            val handleFd = existingFd ?: backend.openSync(path, parsedFlags, readOptions.mode).also { opened ->
+                val closeImmediate = ioLock.withLock {
+                    if (closedFlag) {
+                        true
+                    } else {
+                        fd = opened
+                        false
+                    }
+                }
+                if (closeImmediate) {
+                    backend.closeSync(opened)
+                    return@submitAsync null
+                }
+                loop.dispatchCallback { emit("open", opened) }
+            }
+
+            val pos = ioLock.withLock { currentPos }
+            val endLimit = readOptions.end
+            val maxToRead = if (endLimit != null) {
+                val remaining = (endLimit - pos + 1L)
+                if (remaining <= 0L) 0 else minOf(readOptions.highWaterMark.toLong(), remaining).toInt()
+            } else {
+                readOptions.highWaterMark.coerceAtLeast(1024)
+            }
+            if (maxToRead <= 0) {
+                KNodeBuffer.EMPTY
+            } else {
+                val buf = KNodeBuffer.alloc(maxToRead)
+                val n = backend.readSync(handleFd, buf, 0, maxToRead, pos)
+                if (n <= 0) KNodeBuffer.EMPTY else buf.subarray(0, n)
+            }
+        }.then { chunk ->
+            try {
+                if (chunk == null || ioLock.withLock { closedFlag }) {
+                    return@then Unit
+                }
+                if (chunk.length == 0) {
+                    val fdToClose = ioLock.withLock {
+                        reading = false
+                        eofReached = true
+                        if (readOptions.autoClose) {
+                            val f = fd
+                            fd = null
+                            f
+                        } else {
+                            null
+                        }
+                    }
+                    if (fdToClose != null) {
+                        backend.closeSync(fdToClose)
+                    }
+                    push(null)
+                    if (readOptions.autoClose) {
+                        dispose()
+                    }
+                } else {
+                    ioLock.withLock {
+                        currentPos += chunk.length.toLong()
+                        reading = false
+                    }
+                    val wantMore = push(chunk)
+                    if (wantMore && !isPaused) {
+                        triggerPump()
+                    }
+                }
+                Unit
+            } finally {
+                loop.removeRef()
+            }
+        }.catchError { err ->
+            try {
+                ioLock.withLock { reading = false }
+                destroy(err)
+            } finally {
+                loop.removeRef()
+            }
+        }
+    }
+}

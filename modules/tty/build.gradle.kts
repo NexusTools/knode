@@ -1,0 +1,109 @@
+import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
+import org.jetbrains.kotlin.gradle.ExperimentalWasmDsl
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    alias(libs.plugins.kotlinMultiplatform)
+    alias(libs.plugins.androidMultiplatformLibrary)
+}
+
+kotlin {
+    compilerOptions {
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
+
+    jvm {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_11)
+        }
+    }
+
+    android {
+        namespace = "com.nexustools.knode.modules.tty"
+        compileSdk = libs.versions.android.compileSdk.get().toInt()
+        minSdk = libs.versions.android.minSdk.get().toInt()
+
+        withHostTest {}
+
+        compilerOptions {
+            jvmTarget = JvmTarget.JVM_11
+        }
+    }
+
+    iosArm64()
+    iosSimulatorArm64()
+
+    macosArm64()
+    macosX64()
+
+    mingwX64()
+    linuxX64()
+    linuxArm64()
+
+    js {
+        browser()
+        nodejs()
+    }
+
+    @OptIn(ExperimentalWasmDsl::class)
+    wasmJs {
+        browser()
+        nodejs()
+    }
+
+    @OptIn(ExperimentalKotlinGradlePluginApi::class)
+    applyDefaultHierarchyTemplate {
+        common {
+            group("jvmAndAndroid") {
+                withJvm()
+                withCompilations { it.target.name == "android" }
+            }
+            group("native") {
+                group("nativeDesktop") {
+                    withMingw()
+                    withLinux()
+                    withMacos()
+                }
+            }
+            group("jsAndWasm") {
+                withJs()
+                withWasmJs()
+            }
+        }
+    }
+
+    sourceSets {
+        commonMain.dependencies {
+            api(project(":common"))
+            api(project(":modules:stream"))
+        }
+        commonTest.dependencies {
+            implementation(libs.kotlin.test)
+        }
+        named("jvmAndAndroidMain").dependencies {
+            implementation(project(":system"))
+            implementation(project(":jvm"))
+        }
+        named("androidMain").dependencies {
+            implementation(project(":mobile"))
+        }
+        named("nativeMain").dependencies {
+            implementation(project(":system"))
+        }
+        named("appleMain").dependencies {
+            implementation(project(":apple"))
+        }
+        named("iosMain").dependencies {
+            implementation(project(":mobile"))
+        }
+        named("macosMain").dependencies {
+            implementation(project(":desktop"))
+        }
+        named("mingwMain").dependencies {
+            implementation(project(":desktop"))
+        }
+        named("linuxMain").dependencies {
+            implementation(project(":desktop"))
+        }
+    }
+}

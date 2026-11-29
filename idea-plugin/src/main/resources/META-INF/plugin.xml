@@ -1,0 +1,34 @@
+<idea-plugin>
+    <id>com.nexustools.knode.idea</id>
+    <name>KNode Multiplatform SDK</name>
+    <vendor url="https://nexustools.com">NexusTools</vendor>
+    <description><![CDATA[
+        Provides a standalone New Project Wizard, target backend manager, modular Node.js built-in module
+        selector, and first-party extension configurator for KNode Kotlin Multiplatform projects.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <projectService
+            serviceImplementation="com.nexustools.knode.idea.service.KNodeProjectManagerService"/>
+    </extensions>
+
+    <actions>
+        <action
+            id="com.nexustools.knode.idea.NewProject"
+            class="com.nexustools.knode.idea.service.KNodePluginActions"
+            text="New KNode Project..."
+            description="Create a new KNode Kotlin Multiplatform project">
+            <add-to-group group-id="FileOpenGroup" anchor="last"/>
+        </action>
+
+        <action
+            id="com.nexustools.knode.idea.ManageTargets"
+            class="com.nexustools.knode.idea.service.KNodePluginActions"
+            text="Manage KNode Targets &amp; Modules..."
+            description="Configure KNode target backends, built-in Node modules, and extensions">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>
