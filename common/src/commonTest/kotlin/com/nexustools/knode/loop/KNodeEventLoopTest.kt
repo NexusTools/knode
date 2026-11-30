@@ -3,7 +3,10 @@ package com.nexustools.knode.loop
 import com.nexustools.knode.promise.KNodePromise
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Runnable
+import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.startCoroutine
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -532,5 +535,31 @@ class KNodeEventLoopTest {
         loop.runOnce()
         assertFalse(loop.isAutoPumping)
         loop.setAutoPumpEnabled(false)
+    }
+
+    @Test
+    fun runAsyncReleasesForegroundWhileParkedSoSynchronousRunOnceDoesNotDeadlock() {
+        val clock = VirtualClockHook()
+        val loop = KNodeEventLoop(hook = clock)
+        val trace = mutableListOf<String>()
+        var runAsyncResult: Result<Int>? = null
+
+        loop.addRef()
+        val driver: suspend () -> Int = { loop.runAsync() }
+        driver.startCoroutine(Continuation(EmptyCoroutineContext) { result ->
+            runAsyncResult = result
+        })
+
+        // runAsync() ran its initial tick and is now parked on asyncWakeChannel; it must not block runOnce().
+        assertFalse(loop.isRunning)
+        loop.nextTick { trace.add("sync-nextTick") }
+        assertTrue(loop.runOnce())
+        assertEquals(listOf("sync-nextTick"), trace)
+
+        assertEquals(0, loop.removeRef())
+        loop.stop(0)
+        // Wake the suspended runAsync() coroutine (or verify synchronous tick sees stop) without blocking.
+        loop.nextTick { trace.add("after-stop") }
+        assertTrue(runAsyncResult == null || runAsyncResult.isSuccess)
     }
 }

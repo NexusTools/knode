@@ -140,6 +140,13 @@ internal class Win32CryptoBackend : CryptoBackend {
     }
 
     override fun sign(algorithm: String?, data: KNodeBuffer, privateKeyPem: String): KNodeBuffer {
+        if (Ed25519Codec.isEd25519Pem(privateKeyPem)) {
+            return KNodeBuffer.from(
+                Ed25519Codec.signPem(data.toByteArray(), privateKeyPem) { msg ->
+                    createHash("sha512").update(KNodeBuffer.from(msg)).digest().toByteArray()
+                }
+            )
+        }
         val cngDigest = toCngDigestName(algorithm ?: "sha256")
         val digestBytes = createHash(algorithm ?: "sha256").update(data).digest().toByteArray()
         return if (PemDerCodec.isRsaPem(privateKeyPem)) {
@@ -155,6 +162,11 @@ internal class Win32CryptoBackend : CryptoBackend {
         publicKeyPem: String,
         signature: KNodeBuffer
     ): Boolean {
+        if (Ed25519Codec.isEd25519Pem(publicKeyPem)) {
+            return Ed25519Codec.verifyPem(data.toByteArray(), publicKeyPem, signature.toByteArray()) { msg ->
+                createHash("sha512").update(KNodeBuffer.from(msg)).digest().toByteArray()
+            }
+        }
         val cngDigest = toCngDigestName(algorithm ?: "sha256")
         val digestBytes = createHash(algorithm ?: "sha256").update(data).digest().toByteArray()
         return if (PemDerCodec.isRsaPem(publicKeyPem)) {
@@ -168,6 +180,12 @@ internal class Win32CryptoBackend : CryptoBackend {
         return when (type.trim().lowercase()) {
             "rsa" -> generateRsaKeyPair(options.modulusLength)
             "ec" -> generateEcKeyPair(options.namedCurve ?: "prime256v1")
+            "ed25519" -> {
+                val (pubPem, privPem) = Ed25519Codec.generateKeyPairPem(randomBytes(32).toByteArray()) { msg ->
+                    createHash("sha512").update(KNodeBuffer.from(msg)).digest().toByteArray()
+                }
+                KNodeCryptoKeyPair(publicKeyPem = pubPem, privateKeyPem = privPem)
+            }
             else -> throw KNodeException("Unsupported key pair type '$type' on Win32 CNG", code = "ERR_CRYPTO_INVALID_KEYTYPE")
         }
     }

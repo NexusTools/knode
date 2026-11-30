@@ -3,6 +3,7 @@ package com.nexustools.knode.loop
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
@@ -446,7 +447,9 @@ class KNodeEventLoop(
     }
 
     suspend fun runAsync(): Int {
+        var holdingForeground = false
         acquireForegroundSuspending(clearStop = true)
+        holdingForeground = true
         return try {
             while (true) {
                 if (lock.withLock { stopRequested }) break
@@ -463,13 +466,29 @@ class KNodeEventLoop(
                     }
                 }
                 if (shouldBreak) break
-                val waitMs = computePollWaitMsAsync()
-                if (waitMs < 0L) {
-                    asyncWakeChannel.receive()
-                } else if (waitMs > 0L) {
-                    withTimeoutOrNull(waitMs) {
-                        asyncWakeChannel.receive()
+                val waitMs = lock.withLock {
+                    drainAsyncWakeChannelLocked()
+                    val computed = computePollWaitMsLocked()
+                    if (computed != 0L) {
+                        currentPhase = null
+                        if (runnerState == RunnerState.FOREGROUND) {
+                            runnerState = RunnerState.IDLE
+                        }
+                        holdingForeground = false
                     }
+                    computed
+                }
+                if (waitMs != 0L) {
+                    notifyForegroundHandoffWaiters()
+                    if (waitMs < 0L) {
+                        asyncWakeChannel.receive()
+                    } else {
+                        withTimeoutOrNull(waitMs) {
+                            asyncWakeChannel.receive()
+                        }
+                    }
+                    acquireForegroundSuspending(clearStop = false)
+                    holdingForeground = true
                 }
             }
             withCurrentInternal {
@@ -477,7 +496,14 @@ class KNodeEventLoop(
             }
             lock.withLock { exitCode }
         } finally {
-            releaseForeground(restartAutoPumpIfNeeded = false, clearStop = true)
+            if (holdingForeground) {
+                releaseForeground(restartAutoPumpIfNeeded = false, clearStop = true)
+            } else {
+                lock.withLock {
+                    stopRequested = false
+                }
+                notifyForegroundHandoffWaiters()
+            }
         }
     }
 
@@ -545,8 +571,16 @@ class KNodeEventLoop(
     }
 
     private fun launchAutoPump(generation: Long, dispatcher: CoroutineDispatcher) {
+        val coroutineErrorHandler = CoroutineExceptionHandler { _, t ->
+            val handler = uncaughtExceptionHandler
+            if (handler != null) {
+                handler(t)
+            } else {
+                t.printStackTrace()
+            }
+        }
         try {
-            CoroutineScope(SupervisorJob() + dispatcher).launch {
+            CoroutineScope(SupervisorJob() + dispatcher + coroutineErrorHandler).launch {
                 runAutoPumpLoop(generation, dispatcher)
             }
         } catch (t: Throwable) {
@@ -762,6 +796,11 @@ class KNodeEventLoop(
         }
     }
 
+    private fun notifyForegroundHandoffWaiters() {
+        handoffSignal.signal()
+        handoffChannel.trySend(Unit)
+    }
+
     private fun releaseForeground(restartAutoPumpIfNeeded: Boolean, clearStop: Boolean) {
         var shouldLaunch = false
         var generation = 0L
@@ -780,8 +819,7 @@ class KNodeEventLoop(
                 dispatcher = callbackDispatcher
             }
         }
-        handoffSignal.signal()
-        handoffChannel.trySend(Unit)
+        notifyForegroundHandoffWaiters()
         if (shouldLaunch) {
             launchAutoPump(generation, dispatcher!!)
         }
@@ -944,11 +982,6 @@ class KNodeEventLoop(
     }
 
     private fun computePollWaitMs(): Long = lock.withLock {
-        computePollWaitMsLocked()
-    }
-
-    private fun computePollWaitMsAsync(): Long = lock.withLock {
-        drainAsyncWakeChannelLocked()
         computePollWaitMsLocked()
     }
 
