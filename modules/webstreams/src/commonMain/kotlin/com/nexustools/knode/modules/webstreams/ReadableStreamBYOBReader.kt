@@ -69,6 +69,7 @@ class ReadableStreamBYOBReader internal constructor(
         }
         stream.detachReader(this)
         if (closedResolvers.promise.state.name == "PENDING") {
+            closedResolvers.promise.catchError { }
             closedResolvers.reject(err)
         }
     }

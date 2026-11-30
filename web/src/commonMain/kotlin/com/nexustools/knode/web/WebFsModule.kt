@@ -7,6 +7,7 @@ import com.nexustools.knode.api.KNodeFsModule
 import com.nexustools.knode.api.KNodeFsWatcher
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
+import com.nexustools.knode.buffer.KNodeByteOrder
 import com.nexustools.knode.exception.KNodeSystemException
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeDisposable
@@ -561,7 +562,7 @@ class WebFsModule : KNodeFsModule {
         }
     }
 
-    private inner class OpfsFileHandle(
+    internal inner class OpfsFileHandle(
         override val fd: Int,
         private val handle: JsAny
     ) : KNodeFsFileHandle {
@@ -571,6 +572,9 @@ class WebFsModule : KNodeFsModule {
         override val isDisposed: Boolean get() = disposedFlag
 
         override fun read(buffer: KNodeBuffer, offset: Int, length: Int, position: Long?): KNodePromise<Int> {
+            if (disposedFlag) {
+                return KNodePromise.reject(KNodeSystemException("EBADF", -9, "read", path = "fd:$fd"))
+            }
             val pos = position ?: cursor
             return readFile().then { full ->
                 if (pos >= full.length) return@then 0
@@ -582,9 +586,17 @@ class WebFsModule : KNodeFsModule {
             }
         }
 
-        override fun readFile(): KNodePromise<KNodeBuffer> = readFileHandleBytes(handle, "fd:$fd")
+        override fun readFile(): KNodePromise<KNodeBuffer> {
+            if (disposedFlag) {
+                return KNodePromise.reject(KNodeSystemException("EBADF", -9, "readFile", path = "fd:$fd"))
+            }
+            return readFileHandleBytes(handle, "fd:$fd")
+        }
 
         override fun write(buffer: KNodeBuffer, offset: Int, length: Int, position: Long?): KNodePromise<Int> {
+            if (disposedFlag) {
+                return KNodePromise.reject(KNodeSystemException("EBADF", -9, "write", path = "fd:$fd"))
+            }
             val pos = position ?: cursor
             val slice = buffer.subarray(offset, offset + length)
             return writeFileHandleBytes(handle, slice, "fd:$fd", keepExistingData = true, seekOffset = pos).then {
@@ -603,6 +615,9 @@ class WebFsModule : KNodeFsModule {
         }
 
         override fun stat(): KNodePromise<KNodeFsStats> {
+            if (disposedFlag) {
+                return KNodePromise.reject(KNodeSystemException("EBADF", -9, "fstat", path = "fd:$fd"))
+            }
             val fp = WebPlatformBridge.call0(handle, "getFile")!!
             return WebPromiseBridge.fromJsPromise(fp, "fstat", "fd:$fd") { fileObj ->
                 val f = fileObj!!
@@ -621,6 +636,9 @@ class WebFsModule : KNodeFsModule {
         }
 
         override fun truncate(length: Long): KNodePromise<Unit> {
+            if (disposedFlag) {
+                return KNodePromise.reject(KNodeSystemException("EBADF", -9, "ftruncate", path = "fd:$fd"))
+            }
             val opts = WebPlatformBridge.newObject()
             WebPlatformBridge.setProp(opts, "keepExistingData", WebPlatformBridge.fromBoolean(true))
             val wp = WebPlatformBridge.call1(handle, "createWritable", opts)!!
@@ -633,8 +651,34 @@ class WebFsModule : KNodeFsModule {
             }
         }
 
-        override fun sync(): KNodePromise<Unit> = KNodePromise.resolve(Unit)
-        override fun datasync(): KNodePromise<Unit> = KNodePromise.resolve(Unit)
+        override fun sync(): KNodePromise<Unit> = syncWithSyscall("fsync")
+
+        override fun datasync(): KNodePromise<Unit> = syncWithSyscall("fdatasync")
+
+        private fun syncWithSyscall(syscall: String): KNodePromise<Unit> {
+            if (disposedFlag) {
+                return KNodePromise.reject(KNodeSystemException("EBADF", -9, syscall, path = "fd:$fd"))
+            }
+            val flushMember = WebPlatformBridge.getProp(handle, "flush")
+            if (WebPlatformBridge.typeOf(flushMember) != "function") {
+                return KNodePromise.reject(
+                    KNodeUnsupportedCapabilityException(
+                        capability = "fs.FileHandle.sync",
+                        message = "OPFS FileSystemFileHandle does not expose flush(); $syscall is not supported on this handle"
+                    )
+                )
+            }
+            return try {
+                val res = WebPlatformBridge.call0(handle, "flush")
+                if (res != null && WebPlatformBridge.typeOf(WebPlatformBridge.getProp(res, "then")) == "function") {
+                    WebPromiseBridge.fromJsPromise(res, syscall, "fd:$fd") { Unit }
+                } else {
+                    KNodePromise.resolve(Unit)
+                }
+            } catch (t: Throwable) {
+                KNodePromise.reject(t)
+            }
+        }
 
         override fun close(): KNodePromise<Unit> {
             disposedFlag = true
@@ -646,86 +690,207 @@ class WebFsModule : KNodeFsModule {
         }
     }
 
-    private class DeferredOpfsReadable(
+    internal class DeferredOpfsReadable(
         private val delegatePromise: KNodePromise<KNodeReadable>
     ) : KNodeReadable {
-        override val isReadable: Boolean get() = true
-        override val isPaused: Boolean get() = false
-        override val isEnded: Boolean get() = false
-        override val bytesRead: Long get() = 0L
-        override var byteOrder: com.nexustools.knode.buffer.KNodeByteOrder = com.nexustools.knode.buffer.KNodeByteOrder.LITTLE_ENDIAN
-        override var isDisposed: Boolean = false
+        private var resolved: KNodeReadable? = null
+        private var failedFlag: Boolean = false
+        private var disposedFlag: Boolean = false
+        private var pendingPauseState: Boolean? = null
+        private var pendingByteOrder: KNodeByteOrder = KNodeByteOrder.LITTLE_ENDIAN
+
+        init {
+            delegatePromise.then(
+                onFulfilled = { inner ->
+                    resolved = inner
+                    inner.byteOrder = pendingByteOrder
+                    if (disposedFlag) {
+                        inner.dispose()
+                    } else {
+                        when (pendingPauseState) {
+                            true -> inner.pause()
+                            false -> inner.resume()
+                            null -> Unit
+                        }
+                    }
+                },
+                onRejected = {
+                    failedFlag = true
+                }
+            )
+        }
+
+        override val isReadable: Boolean
+            get() = resolved?.isReadable ?: (!disposedFlag && !failedFlag)
+
+        override val isPaused: Boolean
+            get() = resolved?.isPaused ?: (pendingPauseState ?: true)
+
+        override val isEnded: Boolean
+            get() = resolved?.isEnded ?: false
+
+        override val bytesRead: Long
+            get() = resolved?.bytesRead ?: 0L
+
+        override var byteOrder: KNodeByteOrder
+            get() = resolved?.byteOrder ?: pendingByteOrder
+            set(value) {
+                pendingByteOrder = value
+                resolved?.let { it.byteOrder = value }
+            }
+
+        override val isDisposed: Boolean
+            get() = disposedFlag || (resolved?.isDisposed == true)
 
         override fun read(maxBytes: Int): KNodePromise<KNodeBuffer?> =
-            delegatePromise.thenCompose { it.read(maxBytes) }
+            resolved?.read(maxBytes) ?: delegatePromise.thenCompose { it.read(maxBytes) }
 
         override fun readAll(): KNodePromise<KNodeBuffer> =
-            delegatePromise.thenCompose { it.readAll() }
+            resolved?.readAll() ?: delegatePromise.thenCompose { it.readAll() }
 
         override fun pause(): KNodeReadable {
-            delegatePromise.then { it.pause() }
+            pendingPauseState = true
+            resolved?.pause()
             return this
         }
 
         override fun resume(): KNodeReadable {
-            delegatePromise.then { it.resume() }
+            pendingPauseState = false
+            resolved?.resume()
             return this
         }
 
         override fun unshift(buffer: KNodeBuffer) {
-            delegatePromise.then { it.unshift(buffer) }
+            val current = resolved
+            if (current != null) {
+                current.unshift(buffer)
+            } else {
+                delegatePromise.then(onFulfilled = { it.unshift(buffer) }, onRejected = {})
+            }
         }
 
         override fun pipe(destination: KNodeWritable, endDestination: Boolean): KNodePromise<Long> =
-            delegatePromise.thenCompose { it.pipe(destination, endDestination) }
+            resolved?.pipe(destination, endDestination)
+                ?: delegatePromise.thenCompose { it.pipe(destination, endDestination) }
 
         override fun onData(listener: (KNodeBuffer) -> Unit): KNodeDisposable {
+            val current = resolved
+            if (current != null) return current.onData(listener)
+            if (pendingPauseState == null) pendingPauseState = false
             var inner: KNodeDisposable? = null
-            delegatePromise.then { inner = it.onData(listener) }
+            var cancelled = false
+            delegatePromise.then(
+                onFulfilled = { r ->
+                    if (!cancelled) {
+                        inner = r.onData(listener)
+                        if (pendingPauseState == true) {
+                            r.pause()
+                        }
+                    }
+                },
+                onRejected = {}
+            )
             return object : KNodeDisposable {
                 override var isDisposed: Boolean = false
-                override fun dispose() { isDisposed = true; inner?.dispose() }
+                override fun dispose() {
+                    if (!isDisposed) {
+                        isDisposed = true
+                        cancelled = true
+                        inner?.dispose()
+                    }
+                }
             }
         }
 
         override fun onEnd(listener: () -> Unit): KNodeDisposable {
+            val current = resolved
+            if (current != null) return current.onEnd(listener)
             var inner: KNodeDisposable? = null
-            delegatePromise.then { inner = it.onEnd(listener) }
+            var cancelled = false
+            delegatePromise.then(
+                onFulfilled = { r ->
+                    if (!cancelled) {
+                        inner = r.onEnd(listener)
+                    }
+                },
+                onRejected = {}
+            )
             return object : KNodeDisposable {
                 override var isDisposed: Boolean = false
-                override fun dispose() { isDisposed = true; inner?.dispose() }
+                override fun dispose() {
+                    if (!isDisposed) {
+                        isDisposed = true
+                        cancelled = true
+                        inner?.dispose()
+                    }
+                }
             }
         }
 
         override fun onError(listener: (Throwable) -> Unit): KNodeDisposable {
+            val current = resolved
+            if (current != null) return current.onError(listener)
             var inner: KNodeDisposable? = null
+            var cancelled = false
             delegatePromise.then(
-                onFulfilled = { inner = it.onError(listener) },
-                onRejected = { err -> listener(err) }
+                onFulfilled = { r ->
+                    if (!cancelled) {
+                        inner = r.onError(listener)
+                    }
+                },
+                onRejected = { err ->
+                    if (!cancelled) {
+                        listener(err)
+                    }
+                }
             )
             return object : KNodeDisposable {
                 override var isDisposed: Boolean = false
-                override fun dispose() { isDisposed = true; inner?.dispose() }
+                override fun dispose() {
+                    if (!isDisposed) {
+                        isDisposed = true
+                        cancelled = true
+                        inner?.dispose()
+                    }
+                }
             }
         }
 
         override fun onClose(listener: () -> Unit): KNodeDisposable {
+            val current = resolved
+            if (current != null) return current.onClose(listener)
             var inner: KNodeDisposable? = null
-            delegatePromise.then { inner = it.onClose(listener) }
+            var cancelled = false
+            delegatePromise.then(
+                onFulfilled = { r ->
+                    if (!cancelled) {
+                        inner = r.onClose(listener)
+                    }
+                },
+                onRejected = {}
+            )
             return object : KNodeDisposable {
                 override var isDisposed: Boolean = false
-                override fun dispose() { isDisposed = true; inner?.dispose() }
+                override fun dispose() {
+                    if (!isDisposed) {
+                        isDisposed = true
+                        cancelled = true
+                        inner?.dispose()
+                    }
+                }
             }
         }
 
         override fun close(): KNodePromise<Unit> {
-            isDisposed = true
-            return delegatePromise.thenCompose { it.close() }
+            disposedFlag = true
+            return resolved?.close() ?: delegatePromise.thenCompose { it.close() }
         }
 
         override fun dispose() {
-            isDisposed = true
-            delegatePromise.then { it.dispose() }
+            if (!disposedFlag) {
+                disposedFlag = true
+                resolved?.dispose()
+            }
         }
     }
 

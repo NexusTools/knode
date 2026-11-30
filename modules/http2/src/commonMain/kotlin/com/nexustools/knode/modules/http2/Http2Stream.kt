@@ -17,10 +17,11 @@ open class Http2Stream internal constructor(
     override val streamId: Int,
     internal val session: Http2Session,
     initialOutboundEnded: Boolean = false
-) : Duplex(KNodeStreamOptions(autoDestroy = false), allowHalfOpen = true), KNodeHttp2Stream {
+) : Duplex(KNodeStreamOptions(autoDestroy = false, emitClose = false), allowHalfOpen = true), KNodeHttp2Stream {
     private val streamLock = KNodePlatformLock()
     private var closedFlag = false
     private var destroyedFlag = false
+    private var closeEmittedFlag = false
     private var outboundEnded = initialOutboundEnded
     private var inboundHeadersSeen = false
 
@@ -53,7 +54,7 @@ open class Http2Stream internal constructor(
             }
             session.removeStream(streamId)
             push(null)
-            emit("close")
+            emitCloseOnce(null)
             super.dispose()
         }
         return KNodePromise.resolve(Unit, KNodeEventLoop.current())
@@ -132,8 +133,29 @@ open class Http2Stream internal constructor(
         }
         session.removeStream(streamId)
         push(null)
-        emit("close", errorCode)
+        emitCloseOnce(errorCode)
         super.dispose()
+    }
+
+    override fun dispose() {
+        super.dispose()
+        emitCloseOnce(null)
+    }
+
+    private fun emitCloseOnce(errorCode: Long?) {
+        val emitNow = streamLock.withLock {
+            if (closeEmittedFlag) false else {
+                closeEmittedFlag = true
+                true
+            }
+        }
+        if (emitNow) {
+            if (errorCode != null) {
+                emit("close", errorCode)
+            } else {
+                emit("close")
+            }
+        }
     }
 
     internal fun markOutboundEnded() {

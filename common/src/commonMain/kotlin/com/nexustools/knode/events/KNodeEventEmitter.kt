@@ -128,11 +128,6 @@ open class KNodeEventEmitter {
                     val list = listenerMap.remove(key) ?: continue
                     removedPairs.add(key to list.asReversed().map { unwrapListener(it) })
                 }
-                val removeListenersList = listenerMap.remove("removeListener")
-                if (removeListenersList != null && hasRemoveListener) {
-                    // Node.js removes removeListener listeners without emitting recursively on empty map.
-                    removedPairs.add("removeListener" to emptyList())
-                }
             } else {
                 val list = listenerMap.remove(event)
                 if (list != null) {
@@ -146,6 +141,12 @@ open class KNodeEventEmitter {
                 for (listener in listeners) {
                     emit("removeListener", evt, listener)
                 }
+            }
+        }
+        if (event == null) {
+            lock.withLock {
+                // Node.js removes removeListener listeners last without emitting recursively on them.
+                listenerMap.remove("removeListener")
             }
         }
         return this

@@ -200,5 +200,286 @@ val smtpLoopbackSuite: JestSuiteNode = jestSuite("SmtpLoopback") {
                 }
             }
         }
+
+        it("supports AUTH CRAM-MD5/XOAUTH2, SIZE enforcement, RSET/VRFY/NOOP, partial RCPT rejection, HELO fallback, and IMPLICIT_TLS") {
+            runSmtpLoop { loop ->
+                val (certPem, keyPem) = generateSmtpTestCert("localhost")
+                val server = SmtpServer(
+                    options = SmtpServerOptions(
+                        host = "127.0.0.1",
+                        port = 0,
+                        domain = "smtp.knode.local",
+                        security = MailSecurityMode.IMPLICIT_TLS,
+                        tlsOptions = KNodeTlsOptions(
+                            cert = KNodeBuffer.from(certPem),
+                            key = KNodeBuffer.from(keyPem)
+                        ),
+                        maxMessageSize = 256L,
+                        requireAuth = true,
+                        allowedAuthMechanisms = setOf(
+                            MailAuthMechanism.PLAIN,
+                            MailAuthMechanism.CRAM_MD5,
+                            MailAuthMechanism.XOAUTH2
+                        )
+                    ),
+                    authenticator = SmtpAuthenticator { mech, user, secret ->
+                        when (mech) {
+                            MailAuthMechanism.CRAM_MD5 -> {
+                                val parts = secret.split('\u0000')
+                                user == "alice" && parts.size == 2 &&
+                                    com.nexustools.knode.mail.common.MailAuthMechanism.verifyCramMd5Digest(parts[0], parts[1], "cram-secret")
+                            }
+                            MailAuthMechanism.XOAUTH2 -> user == "alice" && secret == "oauth-token"
+                            else -> user == "alice" && secret == "cram-secret"
+                        }
+                    },
+                    deliveryHandler = SmtpDeliveryHandler { _, _, _, _ ->
+                        SmtpResponse.single(250, "2.0.0 Delivered")
+                    },
+                    eventLoop = loop
+                )
+                val addr = server.listenAwait()
+                try {
+                    val tlsOpts = KNodeTlsConnectOptions(
+                        ca = listOf(KNodeBuffer.from(certPem)),
+                        servername = "localhost",
+                        rejectUnauthorized = true
+                    )
+
+                    // 1. CRAM-MD5 + NOOP/RSET/VRFY + SIZE rejection + partial invalid RCPT
+                    val c1 = SmtpClient(
+                        SmtpClientOptions(
+                            host = "127.0.0.1",
+                            port = addr.port,
+                            security = MailSecurityMode.IMPLICIT_TLS,
+                            tlsOptions = tlsOpts,
+                            username = "alice",
+                            password = "cram-secret",
+                            authMechanisms = listOf(MailAuthMechanism.CRAM_MD5)
+                        ),
+                        loop
+                    )
+                    val caps = c1.connectAwait()
+                    expect(c1.isTlsActive).toBe(true)
+                    expect(caps.maxSize).toBe(256L)
+                    expect(c1.noop().await().code).toBe(250)
+                    expect(c1.rset().await().code).toBe(250)
+                    expect(c1.vrfy("alice@knode.local").await().code).toBe(252)
+
+                    // Oversized message exceeds maxMessageSize (256L) -> 552
+                    val bigMsg = MailMessage.Builder()
+                        .from("alice@knode.local")
+                        .to("bob@knode.local")
+                        .subject("Too Big")
+                        .text("X".repeat(400))
+                        .build()
+                    expect.suspending { c1.sendMailAwait(bigMsg) }.rejects.toThrow("552")
+
+                    // Partial recipient rejection: one valid, one empty -> acceptedRecipients=[good@knode.local], rejectedRecipients=[""]
+                    val partialEnv = SmtpEnvelope("alice@knode.local", listOf("good@knode.local", ""))
+                    val smallMsg = MailMessage.Builder()
+                        .from("alice@knode.local")
+                        .to("good@knode.local")
+                        .subject("Small")
+                        .text("ok")
+                        .build()
+                    val partialRes = c1.sendMailAwait(smallMsg, partialEnv)
+                    expect(partialRes.acceptedRecipients).toEqual(listOf("good@knode.local"))
+                    expect(partialRes.rejectedRecipients.containsKey("")).toBe(true)
+
+                    c1.quitAwait()
+
+                    // 2. XOAUTH2 login
+                    val c2 = SmtpClient(
+                        SmtpClientOptions(
+                            host = "127.0.0.1",
+                            port = addr.port,
+                            security = MailSecurityMode.IMPLICIT_TLS,
+                            tlsOptions = tlsOpts,
+                            username = "alice",
+                            accessToken = "oauth-token",
+                            authMechanisms = listOf(MailAuthMechanism.XOAUTH2)
+                        ),
+                        loop
+                    )
+                    c2.connectAwait()
+                    c2.quitAwait()
+                } finally {
+                    server.closeAwait()
+                }
+            }
+        }
+
+        it("falls back from EHLO to HELO when EHLO returns 502 and enforces sequence/STARTTLS errors") {
+            runSmtpLoop { loop ->
+                val delivered = mutableListOf<String>()
+                val srv = com.nexustools.knode.modules.net.KNodeNet.createServer { sock ->
+                    val buf = mutableListOf<Byte>()
+                    var inData = false
+                    sock.onData { chunk ->
+                        val text = chunk.toString(com.nexustools.knode.buffer.KNodeBufferEncoding.UTF8)
+                        if (inData) {
+                            if (text.contains("\r\n.\r\n") || text == ".\r\n") {
+                                inData = false
+                                delivered.add(text)
+                                sock.write(KNodeBuffer.from("250 2.0.0 OK\r\n"))
+                            }
+                            return@onData
+                        }
+                        for (b in chunk.toByteArray()) {
+                            if (b == '\n'.code.toByte()) {
+                                val line = buf.toByteArray().decodeToString().trimEnd('\r')
+                                buf.clear()
+                                val verb = line.substringBefore(' ').uppercase()
+                                when (verb) {
+                                    "EHLO" -> sock.write(KNodeBuffer.from("502 EHLO not implemented\r\n"))
+                                    "HELO" -> sock.write(KNodeBuffer.from("250 helo.local\r\n"))
+                                    "MAIL" -> sock.write(KNodeBuffer.from("250 2.1.0 OK\r\n"))
+                                    "RCPT" -> sock.write(KNodeBuffer.from("250 2.1.5 OK\r\n"))
+                                    "DATA" -> {
+                                        inData = true
+                                        sock.write(KNodeBuffer.from("354 Go ahead\r\n"))
+                                    }
+                                    "QUIT" -> {
+                                        sock.write(KNodeBuffer.from("221 Bye\r\n"))
+                                        sock.end()
+                                    }
+                                    else -> sock.write(KNodeBuffer.from("500 Unknown\r\n"))
+                                }
+                            } else {
+                                buf.add(b)
+                            }
+                        }
+                    }
+                    sock.write(KNodeBuffer.from("220 helo.local SMTP\r\n"))
+                }
+                val bound = kotlinx.coroutines.CompletableDeferred<Int>()
+                srv.onListening { bound.complete(srv.address()?.port ?: 0) }
+                srv.listen(com.nexustools.knode.model.KNodeNetListenOptions(port = 0, host = "127.0.0.1"))
+                val port = kotlinx.coroutines.withTimeout(5_000L) { bound.await() }
+                try {
+                    val client = SmtpClient(
+                        SmtpClientOptions(host = "127.0.0.1", port = port, security = MailSecurityMode.PLAIN),
+                        loop
+                    )
+                    val caps = client.connectAwait()
+                    expect(caps.extensions).toHaveLength(0)
+                    val msg = MailMessage.Builder().from("a@b.com").to("c@d.com").subject("HELO").text("hi").build()
+                    expect(client.sendMailAwait(msg).finalResponse.code).toBe(250)
+                    expect(delivered).toHaveLength(1)
+                    client.quitAwait()
+                } finally {
+                    srv.close().await()
+                }
+            }
+        }
+
+        it("covers sendStreamAwait dot-stuffing/LF normalization, STARTTLS_REQUIRED failure, all-recipients rejection, and command timeout") {
+            runSmtpLoop { loop ->
+                val deliveredStreams = mutableListOf<String>()
+                val srv = com.nexustools.knode.modules.net.KNodeNet.createServer { sock ->
+                    val buf = mutableListOf<Byte>()
+                    var inData = false
+                    val dataAcc = StringBuilder()
+                    sock.onData { chunk ->
+                        val text = chunk.toString(com.nexustools.knode.buffer.KNodeBufferEncoding.UTF8)
+                        if (inData) {
+                            dataAcc.append(text)
+                            val accumulated = dataAcc.toString()
+                            if (accumulated.contains("\r\n.\r\n") || accumulated == ".\r\n") {
+                                inData = false
+                                deliveredStreams.add(accumulated)
+                                dataAcc.clear()
+                                sock.write(KNodeBuffer.from("250 2.0.0 Stream OK\r\n"))
+                            }
+                            return@onData
+                        }
+                        for (b in chunk.toByteArray()) {
+                            if (b == '\n'.code.toByte()) {
+                                val line = buf.toByteArray().decodeToString().trimEnd('\r')
+                                buf.clear()
+                                val verb = line.substringBefore(' ').uppercase()
+                                when (verb) {
+                                    "EHLO" -> sock.write(KNodeBuffer.from("250-stream.local\r\n250 SIZE 4096\r\n"))
+                                    "MAIL" -> sock.write(KNodeBuffer.from("250 2.1.0 OK\r\n"))
+                                    "RCPT" -> {
+                                        if (line.contains("reject@")) {
+                                            sock.write(KNodeBuffer.from("550 5.1.1 No such user\r\n"))
+                                        } else {
+                                            sock.write(KNodeBuffer.from("250 2.1.5 OK\r\n"))
+                                        }
+                                    }
+                                    "DATA" -> {
+                                        inData = true
+                                        sock.write(KNodeBuffer.from("354 End with <CRLF>.<CRLF>\r\n"))
+                                    }
+                                    "NOOP" -> { /* stall for timeout */ }
+                                    "QUIT" -> {
+                                        sock.write(KNodeBuffer.from("221 Bye\r\n"))
+                                        sock.end()
+                                    }
+                                    else -> sock.write(KNodeBuffer.from("502 Unknown\r\n"))
+                                }
+                            } else {
+                                buf.add(b)
+                            }
+                        }
+                    }
+                    sock.write(KNodeBuffer.from("220 stream.local ESMTP\r\n"))
+                }
+                val bound = kotlinx.coroutines.CompletableDeferred<Int>()
+                srv.onListening { bound.complete(srv.address()?.port ?: 0) }
+                srv.listen(com.nexustools.knode.model.KNodeNetListenOptions(port = 0, host = "127.0.0.1"))
+                val port = kotlinx.coroutines.withTimeout(5_000L) { bound.await() }
+                try {
+                    // Unconnected sendMail fails cleanly
+                    val unconn = SmtpClient(SmtpClientOptions(host = "127.0.0.1", port = port), loop)
+                    expect.suspending {
+                        unconn.sendMailAwait(MailMessage.Builder().from("a@b.com").to("c@d.com").subject("X").text("y").build())
+                    }.rejects.toThrow("not connected")
+
+                    // STARTTLS_REQUIRED fails when server does not advertise STARTTLS
+                    val strictTls = SmtpClient(
+                        SmtpClientOptions(host = "127.0.0.1", port = port, security = MailSecurityMode.STARTTLS_REQUIRED),
+                        loop
+                    )
+                    expect.suspending { strictTls.connectAwait() }.rejects.toThrow("STARTTLS")
+                    strictTls.closeAwait()
+
+                    // Optional STARTTLS falls back + sendStreamAwait stuffs leading dots & converts bare LF
+                    val c = SmtpClient(
+                        SmtpClientOptions(
+                            host = "127.0.0.1",
+                            port = port,
+                            security = MailSecurityMode.STARTTLS_OPTIONAL,
+                            commandTimeoutMs = 45L
+                        ),
+                        loop
+                    )
+                    c.connectAwait()
+                    expect(c.isTlsActive).toBe(false)
+
+                    val readable = object : Readable(KNodeStreamOptions(autoDestroy = false)) {}
+                    readable.push(KNodeBuffer.from("Subject: Stream\n\nline1\n.leading-dot\n"))
+                    readable.push(null)
+                    val streamRes = c.sendStreamAwait(SmtpEnvelope("a@b.com", listOf("good@b.com")), readable)
+                    expect(streamRes.finalResponse.code).toBe(250)
+                    expect(deliveredStreams.single()).toContain("\r\n..leading-dot\r\n")
+
+                    // All recipients rejected throws MailException
+                    expect.suspending {
+                        c.sendMailAwait(
+                            MailMessage.Builder().from("a@b.com").to("reject@b.com").subject("X").text("y").build()
+                        )
+                    }.rejects.toThrow("All recipients")
+
+                    // NOOP stalls until commandTimeoutMs
+                    expect.suspending { c.noop().await() }.rejects.toThrow("timed out")
+                    c.closeAwait()
+                } finally {
+                    srv.close().await()
+                }
+            }
+        }
     }
 }

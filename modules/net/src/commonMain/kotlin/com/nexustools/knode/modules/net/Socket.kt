@@ -379,9 +379,7 @@ open class Socket(
                 if (bytes == null) {
                     loop.enqueuePendingCallback {
                         push(null)
-                        if (!allowHalfOpen && isFinished) {
-                            destroy()
-                        } else if (!allowHalfOpen) {
+                        if (!allowHalfOpen) {
                             destroy()
                         }
                     }

@@ -69,7 +69,7 @@ internal class NativeTtyReadStream(
         if (!shouldStart) return
         val loop = KNodeEventLoop.current()
         readerHandle = backend.startReadFd(fd) { bytes ->
-            loop.dispatchCallback {
+            loop.enqueuePendingCallback {
                 if (!isDisposed) {
                     push(bytes?.let { KNodeBuffer.from(it) })
                 }

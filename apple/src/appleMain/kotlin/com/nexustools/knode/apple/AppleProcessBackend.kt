@@ -46,6 +46,9 @@ import platform.posix.SIGQUIT
 import platform.posix.SIGTERM
 import platform.posix.SIGUSR1
 import platform.posix.SIGUSR2
+import platform.posix.STDERR_FILENO
+import platform.posix.STDIN_FILENO
+import platform.posix.STDOUT_FILENO
 import platform.posix.abort as posixAbort
 import platform.posix.getenv
 import platform.posix.getpid
@@ -96,9 +99,9 @@ open class AppleProcessBackend(
 
     override val execArgv: List<String> = emptyList()
 
-    override val stdin: KNodeReadable? = null
-    override val stdout: KNodeWritable? = null
-    override val stderr: KNodeWritable? = null
+    override val stdin: KNodeReadable = AppleFdReadable(STDIN_FILENO)
+    override val stdout: KNodeWritable = AppleFdWritable(STDOUT_FILENO)
+    override val stderr: KNodeWritable = AppleFdWritable(STDERR_FILENO)
 
     override fun cwd(): String = NSFileManager.defaultManager.currentDirectoryPath
 

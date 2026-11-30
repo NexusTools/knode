@@ -61,6 +61,7 @@ class ReadableStreamDefaultReader internal constructor(
         lock.withLock {
             val prev = closedResolvers
             if (prev.promise.state.name == "PENDING") {
+                prev.promise.catchError { }
                 prev.reject(err)
             }
         }

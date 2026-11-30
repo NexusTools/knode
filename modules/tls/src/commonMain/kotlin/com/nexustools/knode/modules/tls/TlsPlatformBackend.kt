@@ -31,7 +31,7 @@ internal interface TlsTransportConnection {
     fun getPeerCertificate(detailed: Boolean): KNodeTlsPeerCertificate?
     fun readChunk(maxBytes: Int): ByteArray?
     fun writeBytes(data: ByteArray)
-    fun shutdownWrite()
+    fun shutdownWrite(): Boolean
     fun close()
     fun setNoDelay(noDelay: Boolean)
     fun setKeepAlive(enable: Boolean, initialDelayMs: Long)

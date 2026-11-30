@@ -13,8 +13,8 @@ import com.nexustools.knode.model.KNodeDgramSocketType
 import com.nexustools.knode.model.KNodeSocketAddress
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
+import com.nexustools.knode.runtime.knodeBlockingIoDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -28,7 +28,7 @@ open class DgramSocket internal constructor(
     private val options: KNodeDgramOptions
 ) : KNodeEventEmitter(), KNodeDgramSocket {
     private val lock = KNodePlatformLock()
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val ioScope = CoroutineScope(SupervisorJob() + knodeBlockingIoDispatcher)
     private val loop = KNodeEventLoop.current()
     private var handle: DgramSocketHandle? = null
     private var boundFlag = false

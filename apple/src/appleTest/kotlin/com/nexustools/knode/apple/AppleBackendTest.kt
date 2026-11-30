@@ -24,6 +24,16 @@ class AppleBackendTest {
         val randomB = AppleSecureRandom.nextBytes(32)
         assertEquals(32, randomA.size)
         assertFalse(randomA.contentEquals(randomB))
+
+        assertTrue(KNodeProcess.stdin is AppleFdReadable)
+        assertTrue(KNodeProcess.stdout is AppleFdWritable)
+        assertTrue(KNodeProcess.stderr is AppleFdWritable)
+        assertTrue(KNodeProcess.stdout.isWritable)
+        var drainCount = 0
+        val disp = KNodeProcess.stdout.onDrain { drainCount++ }
+        KNodeProcess.stdout.flush()
+        assertEquals(1, drainCount)
+        disp.dispose()
     }
 
     @Test

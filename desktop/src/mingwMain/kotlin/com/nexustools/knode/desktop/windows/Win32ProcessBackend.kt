@@ -45,6 +45,9 @@ import platform.windows.PROCESS_QUERY_LIMITED_INFORMATION
 import platform.windows.PROCESS_TERMINATE
 import platform.windows.QueryPerformanceCounter
 import platform.windows.QueryPerformanceFrequency
+import platform.windows.STD_ERROR_HANDLE
+import platform.windows.STD_INPUT_HANDLE
+import platform.windows.STD_OUTPUT_HANDLE
 import platform.windows.SetCurrentDirectoryW
 import platform.windows.SetEnvironmentVariableW
 import platform.windows.TerminateProcess
@@ -120,9 +123,9 @@ open class Win32ProcessBackend : KNodeProcessBackend {
 
     override val execArgv: List<String> = emptyList()
 
-    override val stdin: KNodeReadable? = null
-    override val stdout: KNodeWritable? = null
-    override val stderr: KNodeWritable? = null
+    override val stdin: KNodeReadable = Win32StdReadable(STD_INPUT_HANDLE)
+    override val stdout: KNodeWritable = Win32StdWritable(STD_OUTPUT_HANDLE)
+    override val stderr: KNodeWritable = Win32StdWritable(STD_ERROR_HANDLE)
 
     override fun cwd(): String = memScoped {
         val needed = GetCurrentDirectoryW(0u, null)

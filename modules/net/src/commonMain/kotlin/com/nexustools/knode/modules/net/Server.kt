@@ -24,6 +24,7 @@ open class Server(
 ) : KNodeEventEmitter(), KNodeNetServer {
     private val serverLock = KNodePlatformLock()
     private val acceptScope = CoroutineScope(SupervisorJob() + netBlockingDispatcher)
+    private var ownerLoop: KNodeEventLoop = KNodeEventLoop.current()
     private var backendRef: NetPlatformBackend? = null
     private var listenerHandle: NetTransportListener? = null
     private var activeConnections = 0
@@ -53,6 +54,7 @@ open class Server(
             onListening(listeningListener)
         }
         val loop = KNodeEventLoop.current()
+        ownerLoop = loop
         val (skipListen, backend) = serverLock.withLock {
             if (listeningFlag || closedFlag) {
                 true to null
@@ -158,10 +160,10 @@ open class Server(
                 false to h
             }
         }
-        if (alreadyClosed) return KNodePromise.resolve(Unit)
+        val loop = ownerLoop
+        if (alreadyClosed) return KNodePromise.resolve(Unit, loop)
         handleToClose?.close()
         acceptScope.cancel()
-        val loop = KNodeEventLoop.current()
         val resolvers = KNodePromise.withResolvers<Unit>(loop)
         loop.enqueuePendingCallback {
             emit("close")
@@ -175,14 +177,14 @@ open class Server(
         serverLock.withLock { listenerHandle?.boundAddress }
 
     override fun getConnections(): KNodePromise<Int> =
-        KNodePromise.resolve(serverLock.withLock { activeConnections })
+        KNodePromise.resolve(serverLock.withLock { activeConnections }, ownerLoop)
 
     override fun ref(): KNodeNetServer {
         serverLock.withLock {
             reffedFlag = true
             if (listeningFlag && !activeRefHeld) {
                 activeRefHeld = true
-                KNodeEventLoop.current().addRef()
+                ownerLoop.addRef()
             }
         }
         return this
@@ -193,7 +195,7 @@ open class Server(
             reffedFlag = false
             if (activeRefHeld) {
                 activeRefHeld = false
-                KNodeEventLoop.current().removeRef()
+                ownerLoop.removeRef()
             }
         }
         return this
@@ -225,7 +227,7 @@ open class Server(
         serverLock.withLock {
             if (activeRefHeld) {
                 activeRefHeld = false
-                KNodeEventLoop.current().removeRef()
+                ownerLoop.removeRef()
             }
         }
     }

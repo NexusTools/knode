@@ -413,7 +413,12 @@ internal class WebSocketSocketTransport(
     }
 
     private fun handleHandshakeResponseHead(sock: KNodeNetSocket, headText: String, remainder: ByteArray) {
-        val parsed = parseHttpResponseHead(headText)
+        val parsed = try {
+            parseHttpResponseHead(headText)
+        } catch (t: Throwable) {
+            failBeforeOpen(t)
+            return
+        }
         val statusCode = parsed.first
         val headers = parsed.second
         negotiatedStatusCode = statusCode

@@ -11,8 +11,8 @@ import com.nexustools.knode.model.KNodeSpawnOptions
 import com.nexustools.knode.model.KNodeSpawnSyncResult
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodeProcess
+import com.nexustools.knode.runtime.knodeBlockingIoDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
@@ -20,7 +20,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class BasePlatformChildProcessModule(
     internal val backend: ChildProcessPlatformBackend
 ) : KNodeChildProcessModule {
-    private val execScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val execScope = CoroutineScope(SupervisorJob() + knodeBlockingIoDispatcher)
 
     override fun spawn(
         command: String,

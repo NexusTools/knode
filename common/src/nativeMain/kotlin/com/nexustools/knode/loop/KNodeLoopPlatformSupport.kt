@@ -14,6 +14,9 @@ import kotlin.time.TimeSource
 @ThreadLocal
 private var currentNativeEventLoop: KNodeEventLoop? = null
 
+@ThreadLocal
+private var currentNativeInternalFrameDepth: Int = 0
+
 internal actual class KNodePlatformWaitSignal actual constructor() {
     private val channel = Channel<Unit>(Channel.CONFLATED)
 
@@ -44,6 +47,12 @@ internal actual object KNodeLoopPlatformSupport {
 
     actual fun setCurrentLoop(loop: KNodeEventLoop?) {
         currentNativeEventLoop = loop
+    }
+
+    actual fun internalFrameDepth(): Int = currentNativeInternalFrameDepth
+
+    actual fun setInternalFrameDepth(depth: Int) {
+        currentNativeInternalFrameDepth = depth.coerceAtLeast(0)
     }
 
     actual fun createDefaultHook(): KNodeEventLoopHook = object : KNodeEventLoopHook {

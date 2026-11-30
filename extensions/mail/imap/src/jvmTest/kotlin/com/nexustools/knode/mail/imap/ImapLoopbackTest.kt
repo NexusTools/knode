@@ -188,6 +188,108 @@ val imapLoopbackSuite: JestSuiteNode = jestSuite("ImapLoopback") {
             }
         }
 
+        it("supports AUTHENTICATE PLAIN/XOAUTH2, SUBSCRIBE/LSUB/RENAME/DELETE, COPY/CLOSE, ENVELOPE/BODYSTRUCTURE, SEARCH, and error responses") {
+            runImapLoop { loop ->
+                val store = InMemoryImapMailboxStore()
+                val server = ImapServer(
+                    options = ImapServerOptions(
+                        host = "127.0.0.1",
+                        port = 0,
+                        security = MailSecurityMode.PLAIN,
+                        allowedAuthMechanisms = setOf(MailAuthMechanism.PLAIN, MailAuthMechanism.XOAUTH2)
+                    ),
+                    authProvider = object : MailAuthProvider {
+                        override suspend fun authenticatePlain(username: String, password: String) =
+                            username == "alice" && password == "pw"
+                        override suspend fun authenticateOAuth2(username: String, accessToken: String) =
+                            username == "alice" && accessToken == "tok-123"
+                    },
+                    mailboxStore = store,
+                    eventLoop = loop
+                )
+                val addr = server.listenAwait()
+                try {
+                    // 1. Bad credentials rejected
+                    val badClient = ImapClient(
+                        ImapClientOptions(host = "127.0.0.1", port = addr.port, security = MailSecurityMode.PLAIN, username = "alice", password = "wrong"),
+                        loop
+                    )
+                    expect.suspending { badClient.connectAwait() }.rejects.toThrow("AUTHENTICATIONFAILED")
+                    badClient.closeAwait()
+
+                    // 2. XOAUTH2 login + full command matrix
+                    val client = ImapClient(
+                        ImapClientOptions(host = "127.0.0.1", port = addr.port, security = MailSecurityMode.PLAIN, username = "alice", accessToken = "tok-123"),
+                        loop
+                    )
+                    client.connectAwait()
+                    expect(client.isTlsActive).toBe(false)
+
+                    client.createAwait("TempBox")
+                    client.renameAwait("TempBox", "WorkBox")
+                    client.subscribe("WorkBox").await()
+                    expect(client.lsubAwait().map { it.name }).toContain("WorkBox")
+                    client.unsubscribe("WorkBox").await()
+                    expect(client.lsubAwait().map { it.name }).not.toContain("WorkBox")
+
+                    val raw1 = com.nexustools.knode.mail.common.MimeEncoder.encode(
+                        MailMessage.Builder()
+                            .from("sender@knode.local")
+                            .to("alice@knode.local")
+                            .cc("cc@knode.local")
+                            .subject("Alpha Report")
+                            .header("X-Priority", "high")
+                            .text("Body keyword needle")
+                            .build()
+                    )
+                    client.appendAwait("INBOX", raw1)
+                    client.selectAwait("INBOX")
+                    client.check().await()
+
+                    val searched = client.searchAwait(
+                        ImapSearchCriteria.And(
+                            listOf(
+                                ImapSearchCriteria.From("sender"),
+                                ImapSearchCriteria.To("alice"),
+                                ImapSearchCriteria.Cc("cc"),
+                                ImapSearchCriteria.Header("X-Priority", "high"),
+                                ImapSearchCriteria.Body("needle"),
+                                ImapSearchCriteria.Larger(10),
+                                ImapSearchCriteria.Smaller(100_000)
+                            )
+                        )
+                    )
+                    expect(searched).toEqual(listOf(1L))
+
+                    val fetchedFull = client.fetchAwait("1", "FULL")
+                    expect(fetchedFull).toHaveLength(1)
+                    expect(fetchedFull[0].rfc822Size).toBeGreaterThan(0L)
+
+                    client.copyAwait("1", "WorkBox")
+                    expect(client.statusAwait("WorkBox").exists).toBe(1)
+
+                    // EXAMINE read-only rejects STORE & EXPUNGE with NO
+                    client.examineAwait("WorkBox")
+                    expect.suspending { client.expungeAwait() }.rejects.toThrow("read-only")
+                    expect.suspending { client.storeAwait("1", "+FLAGS", listOf("\\Deleted")) }.rejects.toThrow("read-only")
+                    client.closeMailboxAwait()
+
+                    // Select WorkBox, mark \Deleted, CLOSE expunges silently
+                    client.selectAwait("WorkBox")
+                    client.storeAwait("1", "+FLAGS.SILENT", listOf("\\Deleted"))
+                    client.closeMailboxAwait()
+                    expect(client.statusAwait("WorkBox").exists).toBe(0)
+
+                    client.deleteAwait("WorkBox")
+                    // STARTTLS on PLAIN server -> BAD
+                    expect.suspending { client.startTlsAwait() }.rejects.toThrow("STARTTLS")
+                    client.logoutAwait()
+                } finally {
+                    server.closeAwait()
+                }
+            }
+        }
+
         it("delivers real-time EXISTS push notifications while client is in IDLE") {
             runImapLoop { loop ->
                 val store = InMemoryImapMailboxStore()
@@ -240,6 +342,27 @@ val imapLoopbackSuite: JestSuiteNode = jestSuite("ImapLoopback") {
                     val items = client.fetchAwait("1", "(UID BODY[])")
                     expect(items).toHaveLength(1)
                     expect(MimeParser.parse(items[0].rawBody!!).subject).toBe("Real-Time IDLE Push")
+
+                    // UID MOVE / UID COPY / EXPUNGE / rich search criteria (OR / NOT / Flagged / UID)
+                    client.createAwait("Archive")
+                    client.storeAwait("1", "+FLAGS", listOf("\\Flagged"))
+                    val uids = client.searchAwait(
+                        ImapSearchCriteria.Or(
+                            ImapSearchCriteria.Flagged,
+                            ImapSearchCriteria.Not(ImapSearchCriteria.Deleted)
+                        ),
+                        uid = true
+                    )
+                    expect(uids).toHaveLength(1)
+                    client.copyAwait("${uids[0]}", "Archive", uid = true)
+                    expect(client.statusAwait("Archive").exists).toBe(1)
+                    client.moveAwait("${uids[0]}", "Archive", uid = true)
+                    expect(client.statusAwait("Archive").exists).toBe(2)
+
+                    client.selectAwait("Archive")
+                    client.storeAwait("1", "+FLAGS", listOf("\\Deleted"))
+                    val expunged = client.expungeAwait()
+                    expect(expunged).toEqual(listOf(1))
                     client.logoutAwait()
                 } finally {
                     server.closeAwait()

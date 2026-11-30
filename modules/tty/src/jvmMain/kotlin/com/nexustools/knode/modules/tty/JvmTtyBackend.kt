@@ -83,25 +83,53 @@ internal class JvmTtyBackend : TtyPlatformBackend {
     }
 
     private fun ffmIsatty(fd: Int): Boolean? {
+        if (fd !in 0..2) return false
         return try {
             val lookup = KNodeJvmFfmLookup.open()
             val vlClass = Class.forName("java.lang.foreign.ValueLayout")
             val jInt = vlClass.getField("JAVA_INT").get(null)!!
+            val jAddr = vlClass.getField("ADDRESS").get(null)!!
             val mlClass = Class.forName("java.lang.foreign.MemoryLayout")
             val fdClass = Class.forName("java.lang.foreign.FunctionDescriptor")
             val ofMethod = fdClass.getMethod("of", mlClass, java.lang.reflect.Array.newInstance(mlClass, 0).javaClass)
-            val params = java.lang.reflect.Array.newInstance(mlClass, 1).also { java.lang.reflect.Array.set(it, 0, jInt) }
-            val desc = ofMethod.invoke(null, jInt, params)!!
-            val sym = if (isWindows) {
-                val arena = lookup.newConfinedArena()
-                val ucrt = lookup.loadLibraryLookup("ucrtbase.dll", arena)
-                val found = lookup.findSymbol(ucrt, "_isatty")
-                found
-            } else {
-                lookup.findSymbolInDefaultLookup("isatty")
-            } ?: return null
-            val mh = lookup.downcallHandle(sym, desc) as java.lang.invoke.MethodHandle
-            (mh.invoke(fd) as Int) != 0
+
+            fun arr(vararg items: Any): Any {
+                val a = java.lang.reflect.Array.newInstance(mlClass, items.size)
+                for (i in items.indices) java.lang.reflect.Array.set(a, i, items[i])
+                return a
+            }
+
+            val arena = lookup.newConfinedArena()
+            try {
+                if (isWindows) {
+                    val k32 = lookup.loadLibraryLookup("kernel32.dll", arena)
+                    val getStdSym = lookup.findSymbol(k32, "GetStdHandle") ?: return null
+                    val getFileTypeSym = lookup.findSymbol(k32, "GetFileType") ?: return null
+                    val getConsoleModeSym = lookup.findSymbol(k32, "GetConsoleMode") ?: return null
+                    val getStdMh = lookup.downcallHandle(getStdSym, ofMethod.invoke(null, jAddr, arr(jInt))!!) as java.lang.invoke.MethodHandle
+                    val getFileTypeMh = lookup.downcallHandle(getFileTypeSym, ofMethod.invoke(null, jInt, arr(jAddr))!!) as java.lang.invoke.MethodHandle
+                    val getConsoleModeMh = lookup.downcallHandle(getConsoleModeSym, ofMethod.invoke(null, jInt, arr(jAddr, jAddr))!!) as java.lang.invoke.MethodHandle
+
+                    val stdId = when (fd) {
+                        0 -> -10
+                        1 -> -11
+                        2 -> -12
+                        else -> return false
+                    }
+                    val handle = getStdMh.invoke(stdId)
+                    val fileType = getFileTypeMh.invoke(handle) as Int
+                    if (fileType != 2) return false // FILE_TYPE_CHAR
+                    val allocateMethod = arena.javaClass.getMethod("allocate", Long::class.javaPrimitiveType, Long::class.javaPrimitiveType)
+                    val modeBuf = allocateMethod.invoke(arena, 4L, 4L)!!
+                    (getConsoleModeMh.invoke(handle, modeBuf) as Int) != 0
+                } else {
+                    val sym = lookup.findSymbolInDefaultLookup("isatty") ?: return null
+                    val mh = lookup.downcallHandle(sym, ofMethod.invoke(null, jInt, arr(jInt))!!) as java.lang.invoke.MethodHandle
+                    (mh.invoke(fd) as Int) != 0
+                }
+            } finally {
+                arena.close()
+            }
         } catch (_: Throwable) {
             null
         }

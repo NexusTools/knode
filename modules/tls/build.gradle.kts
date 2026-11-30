@@ -5,6 +5,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.androidMultiplatformLibrary)
+    id("com.nexustools.knode.jest")
 }
 
 kotlin {
@@ -38,7 +39,20 @@ kotlin {
 
     mingwX64 {
         binaries.all {
-            linkerOpts("-lws2_32")
+            linkerOpts(
+                "-Wl,--allow-multiple-definition",
+                "-lbcrypt",
+                "-lws2_32",
+                "-liphlpapi",
+                "-lcrypt32",
+                "-lsecur32",
+                "-luserenv",
+                "-ldnsapi",
+                "-lpsapi",
+                "-lwinhttp",
+                "-lole32",
+                "-ladvapi32"
+            )
         }
     }
     linuxX64()
@@ -85,7 +99,7 @@ kotlin {
             api(project(":modules:dns"))
         }
         commonTest.dependencies {
-            implementation(libs.kotlin.test)
+            implementation(project(":jest:core"))
         }
         named("jvmAndAndroidMain").dependencies {
             implementation(project(":system"))
@@ -113,4 +127,8 @@ kotlin {
             implementation(project(":desktop"))
         }
     }
+}
+
+kjest {
+    timeoutMs.set(120_000L)
 }

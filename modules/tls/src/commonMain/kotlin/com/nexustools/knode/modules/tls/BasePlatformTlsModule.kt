@@ -25,8 +25,14 @@ internal class BasePlatformTlsModule(
         options: KNodeTlsConnectOptions,
         secureConnectListener: (() -> Unit)?
     ): KNodeTlsSocket {
+        val extraCas = KNodeTls.snapshotExtraCas()
+        val effectiveOptions = if (extraCas.isEmpty()) {
+            options
+        } else {
+            options.copy(ca = options.ca + extraCas)
+        }
         val sock = TLSSocket().attachBackend(backend)
-        return sock.connectTls(options, secureConnectListener)
+        return sock.connectTls(effectiveOptions, secureConnectListener)
     }
 
     override fun createSecureContext(options: KNodeTlsOptions): KNodeTlsSecureContext =

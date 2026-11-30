@@ -4,14 +4,20 @@ import com.nexustools.knode.api.KNodeHttp2ClientSession
 import com.nexustools.knode.api.KNodeHttp2Module
 import com.nexustools.knode.api.KNodeHttp2Server
 import com.nexustools.knode.api.KNodeHttp2ServerStream
+import com.nexustools.knode.exception.KNodeModuleNotEnabledException
 import com.nexustools.knode.model.KNodeHttp2ServerOptions
 import com.nexustools.knode.model.KNodeHttp2SessionOptions
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
 
 internal class JsDelegatingHttp2Module : KNodeHttp2Module {
-    private fun target(): KNodeHttp2Module =
-        KNodeModuleRegistry.getOrLoad(KNodeModuleId.HTTP2) as KNodeHttp2Module
+    private fun target(): KNodeHttp2Module {
+        val loaded = KNodeModuleRegistry.getOrLoad(KNodeModuleId.HTTP2)
+        if (loaded === KNodeHttp2 || loaded === this) {
+            throw KNodeModuleNotEnabledException(KNodeModuleId.HTTP2)
+        }
+        return loaded as KNodeHttp2Module
+    }
 
     override fun connect(
         authority: String,

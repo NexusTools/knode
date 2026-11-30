@@ -82,7 +82,8 @@ internal class FsWriteStream(
             backend.closeSync(opened)
             throw IllegalStateException("WriteStream closed during open")
         }
-        loop.dispatchCallback { emit("open", opened) }
+        loop.enqueuePendingCallback { emit("open", opened) }
+        loop.hook.wakeUp()
         return opened
     }
 }

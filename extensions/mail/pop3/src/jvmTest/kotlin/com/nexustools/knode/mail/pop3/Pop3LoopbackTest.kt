@@ -208,5 +208,184 @@ val pop3LoopbackSuite: JestSuiteNode = jestSuite("Pop3Loopback") {
                 }
             }
         }
+
+        it("supports USER/PASS, AUTH PLAIN/LOGIN/XOAUTH2, NOOP, -ERR error handling, and IMPLICIT_TLS") {
+            runPop3Loop { loop ->
+                val (certPem, keyPem) = generatePop3TestCert("localhost")
+                val store = InMemoryPop3MailboxStore()
+                store.addMessage("bob", "From: a@b\r\nSubject: Implicit\r\n\r\nLine1\r\nLine2\r\n".encodeToByteArray())
+
+                val server = Pop3Server(
+                    options = Pop3ServerOptions(
+                        host = "127.0.0.1",
+                        port = 0,
+                        security = MailSecurityMode.IMPLICIT_TLS,
+                        tlsOptions = KNodeTlsOptions(
+                            cert = KNodeBuffer.from(certPem),
+                            key = KNodeBuffer.from(keyPem)
+                        ),
+                        enableApop = false,
+                        allowedAuthMechanisms = setOf(
+                            MailAuthMechanism.PLAIN,
+                            MailAuthMechanism.LOGIN,
+                            MailAuthMechanism.XOAUTH2
+                        )
+                    ),
+                    authProvider = object : MailAuthProvider {
+                        override suspend fun authenticatePlain(username: String, password: String) =
+                            username == "bob" && password == "secret"
+                        override suspend fun authenticateOAuth2(username: String, accessToken: String) =
+                            username == "bob" && accessToken == "oauth-tok"
+                    },
+                    mailboxStore = store,
+                    eventLoop = loop
+                )
+                val addr = server.listenAwait()
+                try {
+                    val tlsClientOpts = KNodeTlsConnectOptions(
+                        ca = listOf(KNodeBuffer.from(certPem)),
+                        servername = "localhost",
+                        rejectUnauthorized = true
+                    )
+
+                    // 1. USER/PASS + NOOP + TOP 0 + -ERR checks
+                    val c1 = Pop3Client(
+                        Pop3ClientOptions(
+                            host = "127.0.0.1",
+                            port = addr.port,
+                            security = MailSecurityMode.IMPLICIT_TLS,
+                            tlsOptions = tlsClientOpts,
+                            useApopIfAvailable = false
+                        ),
+                        loop
+                    )
+                    c1.connectAwait()
+                    expect(c1.isTlsActive).toBe(true)
+                    expect.suspending { c1.passAwait("secret") }.rejects.toThrow("USER first")
+                    expect.suspending { c1.loginAwait("bob", "wrong") }.rejects.toThrow("failed")
+                    c1.loginAwait("bob", "secret")
+                    expect(c1.noopAwait().isOk).toBe(true)
+                    val top0 = c1.topAwait(1, 0).decodeToString()
+                    expect(top0).toContain("Subject: Implicit")
+                    expect(top0).not.toContain("Line1")
+                    expect.suspending { c1.retrAwait(99) }.rejects.toThrow("no such message")
+                    expect.suspending { c1.listAwait(99) }.rejects.toThrow("no such message")
+                    expect.suspending { c1.uidlAwait(99) }.rejects.toThrow("no such message")
+                    c1.deleAwait(1)
+                    expect.suspending { c1.deleAwait(1) }.rejects.toThrow("already deleted")
+                    expect.suspending { c1.retrAwait(1) }.rejects.toThrow("deleted")
+                    c1.rsetAwait()
+                    c1.quitAwait()
+
+                    // 2. AUTH LOGIN + AUTH PLAIN + AUTH XOAUTH2
+                    val c2 = Pop3Client(
+                        Pop3ClientOptions(
+                            host = "127.0.0.1",
+                            port = addr.port,
+                            security = MailSecurityMode.IMPLICIT_TLS,
+                            tlsOptions = tlsClientOpts
+                        ),
+                        loop
+                    )
+                    c2.connectAwait()
+                    c2.authenticateAwait("bob", password = "secret", preferred = listOf(MailAuthMechanism.LOGIN))
+                    expect(c2.statAwait().messageCount).toBe(1)
+                    c2.quitAwait()
+
+                    val c3 = Pop3Client(
+                        Pop3ClientOptions(
+                            host = "127.0.0.1",
+                            port = addr.port,
+                            security = MailSecurityMode.IMPLICIT_TLS,
+                            tlsOptions = tlsClientOpts
+                        ),
+                        loop
+                    )
+                    c3.connectAwait()
+                    c3.authenticateAwait("bob", accessToken = "oauth-tok", preferred = listOf(MailAuthMechanism.XOAUTH2))
+                    expect(c3.statAwait().messageCount).toBe(1)
+                    c3.quitAwait()
+                } finally {
+                    server.closeAwait()
+                }
+            }
+        }
+
+        it("covers Pop3Client malformed STAT/LIST/UIDL responses, APOP missing timestamp, retrStream error, STARTTLS_REQUIRED failure, and command timeout") {
+            runPop3Loop { loop ->
+                val rawSrv = com.nexustools.knode.modules.net.KNodeNet.createServer { sock ->
+                    val buf = mutableListOf<Byte>()
+                    sock.onData { chunk ->
+                        for (b in chunk.toByteArray()) {
+                            if (b == '\n'.code.toByte()) {
+                                val line = buf.toByteArray().decodeToString().trimEnd('\r')
+                                buf.clear()
+                                val verb = line.substringBefore(' ').uppercase()
+                                when (verb) {
+                                    "CAPA" -> sock.write(KNodeBuffer.from("+OK\r\nUSER\r\nSASL PLAIN\r\n.\r\n"))
+                                    "USER", "PASS" -> sock.write(KNodeBuffer.from("+OK\r\n"))
+                                    "STAT" -> sock.write(KNodeBuffer.from("+OK broken\r\n"))
+                                    "LIST" -> sock.write(KNodeBuffer.from("+OK 1 nonnum\r\n"))
+                                    "UIDL" -> sock.write(KNodeBuffer.from("+OK 1\r\n"))
+                                    "RETR" -> sock.write(KNodeBuffer.from("-ERR cannot retrieve\r\n"))
+                                    "STLS" -> sock.write(KNodeBuffer.from("-ERR tls disabled\r\n"))
+                                    "NOOP" -> { /* intentionally stall for timeout */ }
+                                    "QUIT" -> {
+                                        sock.write(KNodeBuffer.from("+OK bye\r\n"))
+                                        sock.end()
+                                    }
+                                    else -> sock.write(KNodeBuffer.from("-ERR unknown\r\n"))
+                                }
+                            } else {
+                                buf.add(b)
+                            }
+                        }
+                    }
+                    sock.write(KNodeBuffer.from("+OK ready without apop\r\n"))
+                }
+                val bound = kotlinx.coroutines.CompletableDeferred<Int>()
+                rawSrv.onListening { bound.complete(rawSrv.address()?.port ?: 0) }
+                rawSrv.listen(com.nexustools.knode.model.KNodeNetListenOptions(port = 0, host = "127.0.0.1"))
+                val port = kotlinx.coroutines.withTimeout(5_000L) { bound.await() }
+                try {
+                    // STARTTLS_REQUIRED fails cleanly when server lacks STLS capability
+                    val strictTls = Pop3Client(
+                        Pop3ClientOptions(host = "127.0.0.1", port = port, security = MailSecurityMode.STARTTLS_REQUIRED),
+                        loop
+                    )
+                    expect.suspending { strictTls.connectAwait() }.rejects.toThrow("STLS")
+                    strictTls.closeAwait()
+
+                    // Optional STARTTLS falls back to plaintext and tests malformed replies, APOP missing timestamp, retrStream error, timeout
+                    val c = Pop3Client(
+                        Pop3ClientOptions(
+                            host = "127.0.0.1",
+                            port = port,
+                            security = MailSecurityMode.STARTTLS_OPTIONAL,
+                            commandTimeoutMs = 40L
+                        ),
+                        loop
+                    )
+                    c.connectAwait()
+                    expect(c.isTlsActive).toBe(false)
+                    expect.suspending { c.apopAwait("bob", "pw") }.rejects.toThrow("timestamp")
+                    expect.suspending { c.authenticateAwait("bob", password = "pw", preferred = listOf(MailAuthMechanism.CRAM_MD5)) }.rejects.toThrow("AUTH")
+                    c.loginAwait("bob", "pw")
+                    expect.suspending { c.statAwait() }.rejects.toThrow("STAT")
+                    expect.suspending { c.listAwait(1) }.rejects.toThrow("LIST")
+                    expect.suspending { c.uidlAwait(1) }.rejects.toThrow("UIDL")
+
+                    val streamErrDef = kotlinx.coroutines.CompletableDeferred<Throwable>()
+                    val rs = c.retrStream(1)
+                    rs.onError { err -> if (!streamErrDef.isCompleted) streamErrDef.complete(err) }
+                    expect(kotlinx.coroutines.withTimeout(5_000L) { streamErrDef.await() }.message).toContain("cannot retrieve")
+
+                    expect.suspending { c.noopAwait() }.rejects.toThrow("timed out")
+                    c.closeAwait()
+                } finally {
+                    rawSrv.close().await()
+                }
+            }
+        }
     }
 }

@@ -1,5 +1,6 @@
 package com.nexustools.knode.ipc
 
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import java.io.IOException
 import java.nio.channels.ClosedChannelException
 import java.nio.channels.ClosedSelectorException
@@ -142,6 +143,9 @@ internal class JvmUnixSocketServer {
                 }
             }
             true
+        } catch (e: KNodeUnsupportedCapabilityException) {
+            close()
+            throw e
         } catch (e: UnsupportedOperationException) {
             close()
             throw e

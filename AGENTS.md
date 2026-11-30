@@ -18,6 +18,7 @@ Mandatory rules for engineers and AI agents working in `knode`. See [**`ARCHITEC
 1. **Zero Silent Error Consumption**: Never swallow failures with `runCatching`, empty `catch`, or silent no-ops. Fail fast using typed `KNodeException` subclasses (`KNodeSystemException`, `KNodeUnsupportedCapabilityException`, `KNodeModuleNotEnabledException`).
 2. **Zero App-, Class-, Host-, or Path-Specific Fast-Paths**: Never branch filesystem, networking, DNS, IPC, or module loading on consumer app names, hardcoded file paths, or test hostnames.
 3. **Honest Cross-Target Tests**: Every test enforces explicit timeouts (`120s`), runs via root `:jest` (zero JUnit!), exercises real OS sockets/files/pipes/processes, and never fakes unsupported capabilities as passing.
+4. **Zero Stubs / No Cheating Allowed**: No stubs are allowed—shipping production stubs, `TODO()`, `NotImplementedError`, canned or placeholder fallback returns, silent no-op methods/listeners, or cheating tests (such as `expect(true).toBe(true)` tautologies or silent `return@it` early-exits with zero assertions) is considered cheating, and cheating is strictly forbidden. Every declared API must execute genuine target functionality or throw an explicit typed `KNodeUnsupportedCapabilityException` when the underlying platform strictly lacks the capability.
 
 ---
 

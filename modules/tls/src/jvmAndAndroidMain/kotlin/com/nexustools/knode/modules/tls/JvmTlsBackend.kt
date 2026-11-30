@@ -49,10 +49,11 @@ internal class JvmTlsBackend : TlsPlatformBackend {
         val ctx = buildSslContext(tlsOpts, isServer = false, authErrorRef = authErrorRef)
         val rawSocket = ctx.socketFactory.createSocket() as SSLSocket
         try {
-            val target = InetSocketAddress(InetAddress.getByName(options.host), options.port)
+            val resolvedHost = InetAddress.getByName(options.host)
+            val target = InetSocketAddress(resolvedHost, options.port)
             val params = rawSocket.sslParameters
             val sni = options.servername
-            if (!sni.isNullOrEmpty() && InetAddress.getByName(options.host).hostAddress != sni && !isNumericIp(sni)) {
+            if (!sni.isNullOrEmpty() && resolvedHost.hostAddress != sni && !isNumericIp(sni)) {
                 params.serverNames = listOf(SNIHostName(sni))
             }
             if (options.rejectUnauthorized) {
@@ -290,8 +291,8 @@ internal class JvmTlsBackend : TlsPlatformBackend {
                     authorizationError = null
                 )
             } catch (err: Throwable) {
-                client.close()
-                throw err
+                runCatching { client.close() }
+                throw TlsClientHandshakeException(err)
             }
         }
 
@@ -355,8 +356,22 @@ internal class JvmTlsBackend : TlsPlatformBackend {
             }
         }
 
-        override fun shutdownWrite() {
-            close()
+        override fun shutdownWrite(): Boolean {
+            if (closed.get() || socket.isClosed) return true
+            return try {
+                output.flush()
+                try {
+                    socket.shutdownOutput()
+                    true
+                } catch (_: UnsupportedOperationException) {
+                    // JSSE SSLSocket does not support half-close via shutdownOutput();
+                    // preserve the read stream so pending incoming records can still be read.
+                    false
+                }
+            } catch (_: IOException) {
+                // Socket may already be closed
+                true
+            }
         }
 
         override fun close() {

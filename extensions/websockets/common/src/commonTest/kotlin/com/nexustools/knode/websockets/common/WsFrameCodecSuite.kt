@@ -68,21 +68,73 @@ val wsFrameCodecSuite: JestSuiteNode = jestSuite("WsFrameCodecSuite") {
             expect { parser.feed(unmasked) }.toThrow("must be masked")
         }
 
-        it("rejects oversized or fragmented control frames") {
+        it("rejects oversized, fragmented, RSV-set control frames and non-minimal/oversized lengths") {
             expect {
                 WsFrameEncoder.encodePing(ByteArray(126), masked = true)
             }.toThrow("exceeds 125 bytes")
 
+            expect {
+                WsFrameEncoder.encode(WsFrame(fin = false, opcode = WsOpcode.PING, masked = true, payload = ByteArray(0)))
+            }.toThrow("fragmented")
+
+            expect {
+                WsFrameEncoder.encode(WsFrame(fin = true, rsv1 = true, opcode = WsOpcode.PONG, masked = true, payload = ByteArray(0)))
+            }.toThrow("RSV")
+
+            expect {
+                WsFrameEncoder.encodeFragmented(WsOpcode.PING, ByteArray(4), maxFragmentSize = 2, masked = true)
+            }.toThrow("TEXT or BINARY")
+
+            expect {
+                WsFrameEncoder.encodeClose(code = null, reason = "nope", masked = true)
+            }.toThrow("without a close status code")
+
+            expect {
+                WsFrameEncoder.encodeClose(code = 1005, reason = "", masked = true)
+            }.toThrow("Invalid WebSocket wire close status code")
+
+            expect {
+                WsFrameEncoder.encodeClose(code = 1000, reason = "x".repeat(124), masked = true)
+            }.toThrow("123 UTF-8 bytes")
+
             val badFragmentedPing = byteArrayOf(0x09.toByte(), 0x80.toByte(), 0x01, 0x02, 0x03, 0x04)
             val parser = WsFrameParser(expectMasked = true)
             expect { parser.feed(badFragmentedPing) }.toThrow("fragmented")
+
+            parser.reset()
+            // RSV2 set
+            expect { parser.feed(byteArrayOf(0xA1.toByte(), 0x80.toByte(), 0, 0, 0, 0)) }.toThrow("reserved bits")
+            parser.reset()
+            // Unknown opcode 0x3
+            expect { parser.feed(byteArrayOf(0x83.toByte(), 0x80.toByte(), 0, 0, 0, 0)) }.toThrow("Unknown WebSocket opcode")
+            parser.reset()
+            // Control frame payload > 125
+            expect { parser.feed(byteArrayOf(0x89.toByte(), 0xFE.toByte(), 0x00, 0x7E)) }.toThrow("<= 125")
+            parser.reset()
+            // Non-minimal 16-bit length (100 < 126)
+            expect { parser.feed(byteArrayOf(0x82.toByte(), 0xFE.toByte(), 0x00, 0x64)) }.toThrow("Non-minimal 16-bit")
+            parser.reset()
+            // Non-minimal 64-bit length (1000 <= 65535) with MASK bit set for server-side parser
+            expect {
+                parser.feed(byteArrayOf(0x82.toByte(), 0xFF.toByte(), 0, 0, 0, 0, 0, 0, 0x03, 0xE8.toByte(), 0, 0, 0, 0))
+            }.toThrow("Non-minimal 64-bit")
+            parser.reset()
+            // 64-bit MSB set with MASK bit set for server-side parser
+            expect {
+                parser.feed(byteArrayOf(0x82.toByte(), 0xFF.toByte(), 0x80.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            }.toThrow("MSB must be 0")
+            parser.reset()
+            // maxPayloadBytes exceeded
+            val smallParser = WsFrameParser(expectMasked = false, maxPayloadBytes = 10L)
+            expect { smallParser.feed(WsFrameEncoder.encodeText("01234567890", masked = false)) }.toThrow("maxPayloadBytes")
         }
     }
 
     describe("fragment reassembly, interleaved control frames, UTF-8, and close codes") {
-        it("reassembles fragmented TEXT messages with interleaved PING control frames") {
+        it("reassembles fragmented TEXT messages with interleaved PING/PONG control frames") {
             val frag1 = WsFrameEncoder.encodeText("Hello ", masked = false, fin = false)
             val ping = WsFrameEncoder.encodePing("hb".encodeToByteArray(), masked = false)
+            val pong = WsFrameEncoder.encodePong("ok".encodeToByteArray(), masked = false)
             val frag2 = WsFrameEncoder.encode(
                 WsFrame(
                     fin = true,
@@ -94,11 +146,47 @@ val wsFrameCodecSuite: JestSuiteNode = jestSuite("WsFrameCodecSuite") {
 
             val parser = WsFrameParser(expectMasked = false)
             val assembler = WsMessageAssembler(validateUtf8 = true)
-            val events = assembler.feed(parser.feed(frag1 + ping + frag2))
+            val events = assembler.feed(parser.feed(frag1 + ping + pong + frag2))
 
-            expect(events).toHaveLength(2)
+            expect(events).toHaveLength(3)
             expect(events[0]).toEqual(WsDecodedEvent.Ping("hb".encodeToByteArray()))
-            expect(events[1]).toEqual(WsDecodedEvent.Text("Hello World 🌍"))
+            expect(events[1]).toEqual(WsDecodedEvent.Pong("ok".encodeToByteArray()))
+            expect(events[2]).toEqual(WsDecodedEvent.Text("Hello World 🌍"))
+        }
+
+        it("rejects protocol violations in WsMessageAssembler (unexpected continuation, interleaved data, RSV1, maxMessageBytes, bad close)") {
+            val assembler = WsMessageAssembler(maxMessageBytes = 16L, deflate = null, validateUtf8 = true)
+            expect {
+                assembler.processFrame(WsFrame(fin = true, opcode = WsOpcode.CONTINUATION, masked = false, payload = ByteArray(1)))
+            }.toThrow("Unexpected WebSocket CONTINUATION")
+
+            assembler.reset()
+            assembler.processFrame(WsFrame(fin = false, opcode = WsOpcode.TEXT, masked = false, payload = "ab".encodeToByteArray()))
+            expect {
+                assembler.processFrame(WsFrame(fin = true, opcode = WsOpcode.TEXT, masked = false, payload = "cd".encodeToByteArray()))
+            }.toThrow("before previous fragmented")
+
+            assembler.reset()
+            expect {
+                assembler.processFrame(WsFrame(fin = true, rsv1 = true, opcode = WsOpcode.TEXT, masked = false, payload = ByteArray(1)))
+            }.toThrow("without negotiated permessage-deflate")
+
+            expect {
+                assembler.processFrame(WsFrame(fin = true, opcode = WsOpcode.BINARY, masked = false, payload = ByteArray(17)))
+            }.toThrow("maxMessageBytes")
+
+            expect {
+                assembler.processFrame(WsFrame(fin = true, opcode = WsOpcode.CLOSE, masked = false, payload = byteArrayOf(0x03)))
+            }.toThrow("1-byte")
+
+            expect {
+                assembler.processFrame(WsFrame(fin = true, opcode = WsOpcode.CLOSE, masked = false, payload = byteArrayOf(0x03, 0xEE.toByte())))
+            }.toThrow("Invalid WebSocket close code")
+
+            // Empty CLOSE frame yields NO_STATUS_RECEIVED (1005)
+            val emptyCloseWire = WsFrameEncoder.encodeClose(code = null, masked = false)
+            val emptyCloseEvents = assembler.feed(WsFrameParser(expectMasked = false).feed(emptyCloseWire))
+            expect(emptyCloseEvents).toEqual(listOf(WsDecodedEvent.Close(WsCloseCode.NO_STATUS_RECEIVED.code, "")))
         }
 
         it("rejects invalid UTF-8 sequences in TEXT frames with code 1007") {

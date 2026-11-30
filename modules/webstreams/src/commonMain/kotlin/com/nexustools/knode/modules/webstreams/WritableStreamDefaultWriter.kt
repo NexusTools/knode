@@ -62,9 +62,11 @@ class WritableStreamDefaultWriter internal constructor(
         } ?: return
         val err = KNodeException("Writer lock was released", code = "ERR_INVALID_STATE")
         if (readyResolvers.promise.state.name == "PENDING") {
+            readyResolvers.promise.catchError { }
             readyResolvers.reject(err)
         }
         if (closedResolvers.promise.state.name == "PENDING") {
+            closedResolvers.promise.catchError { }
             closedResolvers.reject(err)
         }
         stream.detachWriter(this)

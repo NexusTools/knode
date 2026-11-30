@@ -194,7 +194,9 @@ internal class LinuxTlsBackend : TlsPlatformBackend {
                 if (fnSslAccept(ssl) != 1) {
                     fnSslFree(ssl)
                     close(clientFd)
-                    throw KNodeException("SSL_accept handshake failed", code = "ERR_TLS_HANDSHAKE")
+                    throw TlsClientHandshakeException(
+                        KNodeException("SSL_accept handshake failed", code = "ERR_TLS_HANDSHAKE")
+                    )
                 }
                 return LinuxTlsConnection(clientFd, ctx = null, ssl = ssl, authorized = true, authorizationError = null, serverResources = null)
             }
@@ -313,11 +315,12 @@ internal class LinuxTlsBackend : TlsPlatformBackend {
             }
         }
 
-        override fun shutdownWrite() {
+        override fun shutdownWrite(): Boolean {
             if (!closeLock.withLock { closed }) {
                 fnSslShutdown(ssl)
                 shutdown(fd, SHUT_WR)
             }
+            return true
         }
 
         override fun close() {

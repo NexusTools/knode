@@ -7,6 +7,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class KNodeEventEmitterTest {
@@ -84,5 +85,79 @@ class KNodeEventEmitterTest {
         assertEquals(listOf("a", 42), onceArgs)
         assertTrue(abortedErr is KNodeAbortError)
         assertEquals("cancelled", abortedErr?.message)
+    }
+
+    @Test
+    fun subscribeMaxListenersRemoveAllAndErrorEdgeCasesWork() {
+        val emitter = KNodeEventEmitter()
+        var count = 0
+        val disp = emitter.subscribe("tick") { count++ }
+        assertFalse(disp.isDisposed)
+        emitter.emit("tick")
+        disp.dispose()
+        disp.dispose()
+        assertTrue(disp.isDisposed)
+        emitter.emit("tick")
+        assertEquals(1, count)
+
+        assertFailsWith<KNodeException> { emitter.setMaxListeners(-1) }
+        val prevDefault = KNodeEventEmitter.defaultMaxListeners
+        try {
+            assertFailsWith<KNodeException> { KNodeEventEmitter.defaultMaxListeners = -1 }
+            KNodeEventEmitter.defaultMaxListeners = 42
+            assertEquals(42, KNodeEventEmitter().getMaxListeners())
+        } finally {
+            KNodeEventEmitter.defaultMaxListeners = prevDefault
+        }
+
+        val err1 = assertFailsWith<KNodeException> { emitter.emit("error") }
+        assertEquals("ERR_UNHANDLED_ERROR", err1.code)
+        val err2 = assertFailsWith<KNodeException> { emitter.emit("error", "boom-str") }
+        assertTrue(err2.message.contains("boom-str"))
+
+        val removedEvents = mutableListOf<String>()
+        emitter.on("removeListener") { args -> removedEvents.add(args[0] as String) }
+        emitter.on("a") {}
+        emitter.once("b") {}
+        emitter.removeAllListeners()
+        assertEquals(emptyList(), emitter.eventNames())
+        assertTrue(removedEvents.contains("a"))
+        assertTrue(removedEvents.contains("b"))
+
+        val loop = KNodeEventLoop()
+        var rejectedFromError: Throwable? = null
+        var rejectedNonThrowable: Throwable? = null
+        var resolvedErrorEvent: List<Any?>? = null
+        var preAbortedErr: Throwable? = null
+        loop.withCurrent {
+            KNodeEventEmitter.once(emitter, "msg", eventLoop = loop).catchError { err ->
+                rejectedFromError = err
+                emptyList()
+            }
+            emitter.emit("error", IllegalStateException("emitter-failed"))
+
+            KNodeEventEmitter.once(emitter, "msg2", eventLoop = loop).catchError { err ->
+                rejectedNonThrowable = err
+                emptyList()
+            }
+            emitter.emit("error", "string-reason")
+
+            KNodeEventEmitter.once(emitter, "error", eventLoop = loop).then { args ->
+                resolvedErrorEvent = args
+            }
+            emitter.emit("error", "captured")
+
+            KNodeEventEmitter.once(emitter, "x", signal = KNodeAbortSignal.abort(), eventLoop = loop)
+                .catchError { err ->
+                    preAbortedErr = err
+                    emptyList()
+                }
+        }
+        loop.run()
+        assertEquals("emitter-failed", rejectedFromError?.message)
+        assertTrue(rejectedNonThrowable is KNodeException)
+        assertEquals(listOf("captured"), resolvedErrorEvent)
+        assertTrue(preAbortedErr is KNodeAbortError)
+        assertNull(emitter.listeners("msg").firstOrNull())
     }
 }

@@ -1,29 +1,33 @@
 package com.nexustools.knode.ipc
 
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.jest.dsl.expect
 
 val androidBinderChunkerSuite = jestSuite("AndroidBinderChunkAssembler") {
     describe("Android chunking protocol and transfer assembler") {
-        it("exposes expected Binder parcel thresholds and stub metadata") {
+        it("exposes expected Binder parcel thresholds and fails fast on desktop IpcServer/IpcClient") {
             expect(AndroidServiceIpcProtocol.MAX_DIRECT_PARCEL_BYTES).toBe(240 * 1024)
             expect(IpcExtension.isSupported).toBe(false)
             expect(IpcExtension.backendName).toBe("Android")
             IpcExtension.registerProviders()
 
             val server = IpcServer()
-            expect(server.start(channelName = "android-ipc-stub") {}).toBe(false)
+            expect {
+                server.start(channelName = "android-ipc-stub") {}
+            }.toThrow(KNodeUnsupportedCapabilityException::class)
             expect(server.isRunning).toBe(false)
             expect(server.address).toBeNull()
             server.close()
 
-            val conn = IpcClient.connect(
-                IpcChannelAddress(
-                    transportKind = IpcChannelAddress.TRANSPORT_UNIX_SOCKET,
-                    endpointAddress = "/data/local/tmp/unused.sock"
+            expect {
+                IpcClient.connect(
+                    IpcChannelAddress(
+                        transportKind = IpcChannelAddress.TRANSPORT_UNIX_SOCKET,
+                        endpointAddress = "/data/local/tmp/unused.sock"
+                    )
                 )
-            )
-            expect(conn).toBeNull()
+            }.toThrow(KNodeUnsupportedCapabilityException::class)
         }
 
         it("splits and reassembles >240 KB payloads cleanly") {

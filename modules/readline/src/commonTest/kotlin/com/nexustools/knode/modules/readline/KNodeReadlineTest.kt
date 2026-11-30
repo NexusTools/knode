@@ -108,7 +108,13 @@ class KNodeReadlineTest {
 
         loop.withCurrent {
             val rl = ReadlinePromises.createInterface(
-                KNodeReadlineOptions(input = input, output = output, prompt = "> ", removeHistoryDuplicates = true),
+                KNodeReadlineOptions(
+                    input = input,
+                    output = output,
+                    prompt = "> ",
+                    removeHistoryDuplicates = true,
+                    crlfDelayMs = 5000L
+                ),
                 loop
             )
             rl.onLine { linesSeen.add(it) }

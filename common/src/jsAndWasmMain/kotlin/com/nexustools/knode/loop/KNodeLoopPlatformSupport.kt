@@ -26,11 +26,18 @@ internal actual class KNodePlatformWaitSignal actual constructor() {
 internal actual object KNodeLoopPlatformSupport {
     private val monotonicOrigin = TimeSource.Monotonic.markNow()
     private var currentJsLoop: KNodeEventLoop? = null
+    private var currentJsInternalFrameDepth: Int = 0
 
     actual fun currentLoop(): KNodeEventLoop? = currentJsLoop
 
     actual fun setCurrentLoop(loop: KNodeEventLoop?) {
         currentJsLoop = loop
+    }
+
+    actual fun internalFrameDepth(): Int = currentJsInternalFrameDepth
+
+    actual fun setInternalFrameDepth(depth: Int) {
+        currentJsInternalFrameDepth = depth.coerceAtLeast(0)
     }
 
     actual fun createDefaultHook(): KNodeEventLoopHook = object : KNodeEventLoopHook {

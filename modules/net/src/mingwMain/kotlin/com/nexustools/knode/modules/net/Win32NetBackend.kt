@@ -50,6 +50,7 @@ import platform.windows.ERROR_PIPE_BUSY
 import platform.windows.ERROR_PIPE_CONNECTED
 import platform.windows.FALSE
 import platform.windows.FILE_FLAG_OVERLAPPED
+import platform.windows.FlushFileBuffers
 import platform.windows.GENERIC_READ
 import platform.windows.GENERIC_WRITE
 import platform.windows.GetLastError
@@ -707,7 +708,21 @@ internal class Win32NetBackend : NetPlatformBackend {
         }
 
         override fun shutdownWrite() {
-            // Win32 Named Pipes do not support unidirectional write half-close while preserving reads.
+            val acquired = closeLock.withLock {
+                if (closed) false else {
+                    activeWaiters++
+                    true
+                }
+            }
+            if (!acquired) return
+            try {
+                // Win32 Named Pipes do not support unidirectional write half-close while preserving reads;
+                // flush buffered outbound bytes to the peer instead.
+                FlushFileBuffers(handle)
+            } finally {
+                closeLock.withLock { activeWaiters-- }
+                maybeCloseHandles()
+            }
         }
 
         override fun close() {

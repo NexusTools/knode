@@ -55,7 +55,11 @@ open class HttpClientRequest internal constructor(
         }
         requestOptions.signal?.let { sig ->
             if (sig.aborted) {
-                abort()
+                abortedFlag = true
+                loop.nextTick {
+                    val err = sig.reason ?: KNodeException("The operation was aborted", code = "ABORT_ERR")
+                    destroy(err)
+                }
             } else {
                 abortDisposable = sig.addAbortListener { abort() }
             }

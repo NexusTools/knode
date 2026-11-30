@@ -59,16 +59,88 @@ object KNodeStream : KNodeStreamModule {
         vararg transforms: KNodeTransform,
         destination: KNodeWritable
     ): KNodePromise<Unit> {
-        var current: KNodeReadable = source
-        val errorPromises = mutableListOf<KNodePromise<Unit>>()
-        errorPromises.add(watchErrorsOnly(source))
+        val loop = KNodeEventLoop.current()
+        val resolvers = KNodePromise.withResolvers<Unit>(loop)
+        val stages = buildList<KNodeDisposable> {
+            add(source)
+            addAll(transforms)
+            add(destination)
+        }
+        val subscriptions = mutableListOf<KNodeDisposable>()
+        var settled = false
+
+        fun cleanupSubscriptions() {
+            for (d in subscriptions) d.dispose()
+            subscriptions.clear()
+        }
+
+        fun destroyStage(stage: KNodeDisposable, err: Throwable) {
+            when (stage) {
+                is Readable -> stage.destroy(err)
+                is Writable -> stage.destroy(err)
+                is Duplex -> stage.destroyStream(err)
+                else -> stage.dispose()
+            }
+        }
+
+        fun failPipeline(err: Throwable, origin: KNodeDisposable?) {
+            if (settled) return
+            settled = true
+            // Destroy all stages while error listeners remain attached so internal error emissions do not throw uncaught.
+            for (stage in stages) {
+                if (stage !== origin && !stage.isDisposed) {
+                    destroyStage(stage, err)
+                }
+            }
+            if (origin != null && !origin.isDisposed) {
+                destroyStage(origin, err)
+            }
+            cleanupSubscriptions()
+            resolvers.reject(err)
+        }
+
+        subscriptions.add(source.onError { err -> failPipeline(err, source) })
+        subscriptions.add(source.onClose {
+            if (!settled && !source.isEnded) {
+                failPipeline(KNodeException("Premature close", code = "ERR_STREAM_PREMATURE_CLOSE"), source)
+            }
+        })
         for (transform in transforms) {
-            errorPromises.add(watchErrorsOnly(transform))
-            current.pipe(transform, endDestination = true)
+            subscriptions.add(transform.onError { err -> failPipeline(err, transform) })
+            subscriptions.add(transform.onClose {
+                if (!settled && !transform.isEnded) {
+                    failPipeline(KNodeException("Premature close", code = "ERR_STREAM_PREMATURE_CLOSE"), transform)
+                }
+            })
+        }
+        subscriptions.add(destination.onError { err -> failPipeline(err, destination) })
+
+        var current: KNodeReadable = source
+        for (transform in transforms) {
+            current.pipe(transform, endDestination = true).catchError { err ->
+                failPipeline(err, null)
+                0L
+            }
             current = transform
         }
-        current.pipe(destination, endDestination = true)
-        return finished(destination)
+        current.pipe(destination, endDestination = true).catchError { err ->
+            failPipeline(err, null)
+            0L
+        }
+
+        finished(destination)
+            .then {
+                if (!settled) {
+                    settled = true
+                    cleanupSubscriptions()
+                    resolvers.resolve(Unit)
+                }
+            }
+            .catchError { err ->
+                failPipeline(err, destination)
+            }
+
+        return resolvers.promise
     }
 
     override fun finished(stream: KNodeDisposable): KNodePromise<Unit> {
@@ -146,6 +218,4 @@ object KNodeStream : KNodeStreamModule {
         }
         return resolvers.promise
     }
-
-    private fun watchErrorsOnly(stream: KNodeDisposable): KNodePromise<Unit> = KNodePromise.resolve(Unit)
 }

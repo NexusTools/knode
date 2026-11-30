@@ -2,6 +2,7 @@ package com.nexustools.knode.modules.https
 
 import com.nexustools.knode.KNode
 import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.exception.KNodeModuleNotEnabledException
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeCryptoKeyPair
 import com.nexustools.knode.model.KNodeHttpRequestOptions
@@ -16,6 +17,8 @@ import com.nexustools.knode.runtime.KNodeModuleRegistry
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -26,12 +29,14 @@ class KNodeHttpsTest {
     }
 
     @Test
-    fun loopbackHttpsServerServesOverTlsAndRespondsToHttpsRequest() {
+    fun loopbackHttpsServerServesGetPostAndRejectsUntrustedCerts() {
         KNodeModuleRegistry.registerProvider(KNodeHttpsModuleProvider)
         assertSame(KNodeHttps, KNode.https)
         assertTrue(KNode.isModuleLoaded(KNodeModuleId.HTTPS))
 
         if (!KNodeHttps.isNativeBackend()) {
+            assertFailsWith<KNodeModuleNotEnabledException> { KNodeHttps.createServer(KNodeHttpsServerOptions()) }
+            assertFailsWith<KNodeModuleNotEnabledException> { KNodeHttps.get("https://127.0.0.1:443/") }
             return
         }
 
@@ -44,19 +49,34 @@ class KNodeHttpsTest {
                 )
             )
         ) { req, res ->
-            res.writeHead(200, headers = mapOf("X-Secure" to "yes"))
-            res.end(KNodeBuffer.from("https:${req.method}:${req.url}"))
+            val chunks = mutableListOf<String>()
+            req.onData { chunks.add(it.toString()) }
+            req.onEnd {
+                res.writeHead(200, headers = mapOf("X-Secure" to "yes"))
+                res.end(KNodeBuffer.from("https:${req.method}:${req.url}:${chunks.joinToString("")}"))
+            }
         }
 
-        val loop = KNodeEventLoop.current()
+        val loop = KNodeEventLoop()
         var status = 0
         var secureHeader: String? = null
         var body = ""
+        var postBody = ""
+        var untrustedErr: Throwable? = null
+        var remaining = 3
         var failure: Throwable? = null
 
         loop.withCurrent {
             server.listen(0, "127.0.0.1") {
                 val port = server.address()!!.port
+                fun doneOne() {
+                    remaining--
+                    if (remaining == 0) {
+                        server.close()
+                    }
+                }
+
+                // 1. Trusted GET
                 val req = KNodeHttps.get(
                     url = "https://127.0.0.1:$port/secret",
                     options = KNodeHttpsRequestOptions(
@@ -71,15 +91,47 @@ class KNodeHttpsTest {
                     status = resp.statusCode ?: 0
                     secureHeader = resp.headers["x-secure"]
                     resp.onData { chunk -> body += chunk.toString() }
-                    resp.onEnd { server.close() }
-                    resp.onError { err ->
-                        failure = err
-                        server.close()
-                    }
+                    resp.onEnd { doneOne() }
+                    resp.onError { err -> failure = err; server.close() }
                 }
-                req.onError { err ->
-                    failure = err
-                    server.close()
+                req.onError { err -> failure = err; server.close() }
+
+                // 2. Trusted POST
+                val postReq = KNodeHttps.request(
+                    url = "https://127.0.0.1:$port/post",
+                    options = KNodeHttpsRequestOptions(
+                        http = KNodeHttpRequestOptions(method = "POST"),
+                        tls = KNodeTlsConnectOptions(
+                            servername = "localhost",
+                            ca = listOf(KNodeBuffer.from(certPem)),
+                            rejectUnauthorized = true
+                        )
+                    )
+                ) { resp ->
+                    resp.onData { postBody += it.toString() }
+                    resp.onEnd { doneOne() }
+                    resp.onError { err -> failure = err; server.close() }
+                }
+                postReq.onError { err -> failure = err; server.close() }
+                postReq.end(KNodeBuffer.from("tls-body"))
+
+                // 3. Untrusted self-signed rejected when ca is empty and rejectUnauthorized=true
+                val badReq = KNodeHttps.get(
+                    url = "https://127.0.0.1:$port/untrusted",
+                    options = KNodeHttpsRequestOptions(
+                        tls = KNodeTlsConnectOptions(
+                            servername = "localhost",
+                            ca = emptyList(),
+                            rejectUnauthorized = true
+                        )
+                    )
+                ) { _ ->
+                    failure = IllegalStateException("Expected untrusted TLS rejection")
+                    doneOne()
+                }
+                badReq.onError { err ->
+                    untrustedErr = err
+                    doneOne()
                 }
             }
             server.onError { err ->
@@ -92,11 +144,13 @@ class KNodeHttpsTest {
         failure?.let { throw it }
         assertEquals(200, status)
         assertEquals("yes", secureHeader)
-        assertEquals("https:GET:/secret", body)
+        assertEquals("https:GET:/secret:", body)
+        assertEquals("https:POST:/post:tls-body", postBody)
+        assertNotNull(untrustedErr)
     }
 
     private fun generateCert(commonName: String): Pair<String, String> {
-        val loop = KNodeEventLoop.current()
+        val loop = KNodeEventLoop()
         var kp: KNodeCryptoKeyPair? = null
         var err: Throwable? = null
         loop.withCurrent {

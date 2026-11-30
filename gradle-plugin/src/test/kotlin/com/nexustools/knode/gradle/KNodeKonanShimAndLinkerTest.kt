@@ -1,7 +1,11 @@
 package com.nexustools.knode.gradle
 
 import com.nexustools.knode.jest.dsl.jestSuite
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.util.jar.JarEntry
+import java.util.jar.JarOutputStream
 import java.util.zip.ZipFile
 
 val kNodeKonanShimAndLinkerSuite = jestSuite("KNodeKonanShimAndLinker") {
@@ -37,34 +41,84 @@ val kNodeKonanShimAndLinkerSuite = jestSuite("KNodeKonanShimAndLinker") {
             }
         }
 
-        it("patches real local Kotlin/Native embeddable compiler classes when ~/.konan is present") {
-            val konanRoot = File(System.getProperty("user.home"), ".konan")
-            val prebuilt = konanRoot.listFiles { f ->
-                f.isDirectory && f.name.startsWith("kotlin-native-prebuilt-") &&
-                    File(f, "konan/lib/kotlin-native-compiler-embeddable.jar").isFile
-            }?.maxByOrNull { it.name }
+        it("patches synthetic Kotlin/Native embeddable compiler classes deterministically and caches by stamp") {
+            val tmpRoot = File(System.getProperty("java.io.tmpdir"), "knode-test-konan-${System.nanoTime()}")
+            try {
+                val konanHome = File(tmpRoot, "konan-home")
+                val embeddableJar = File(konanHome, "konan/lib/kotlin-native-compiler-embeddable.jar")
+                embeddableJar.parentFile.mkdirs()
 
-            if (prebuilt != null) {
-                val outShimDir = File(System.getProperty("java.io.tmpdir"), "knode-test-shim-${System.nanoTime()}")
-                try {
-                    val mainShim = shim.ensureShimJar(prebuilt, outShimDir)
-                    val optShim = shim.ensurePerFileOptShimJar(prebuilt, outShimDir)
-                    expect(mainShim.isFile).toBe(true)
-                    expect(optShim.isFile).toBe(true)
-
-                    ZipFile(mainShim).use { zip ->
-                        expect(zip.getEntry("org/jetbrains/kotlin/backend/konan/driver/phases/TopLevelPhasesKt.class")).toBeNotNull()
-                        expect(zip.getEntry("org/jetbrains/kotlin/backend/konan/CachedLibraries.class")).toBeNotNull()
-                        expect(zip.getEntry("org/jetbrains/kotlin/backend/konan/CachedLibraries\$Companion.class")).toBeNotNull()
+                JarOutputStream(embeddableJar.outputStream().buffered()).use { jos ->
+                    fun writeEntry(name: String, bytes: ByteArray) {
+                        jos.putNextEntry(JarEntry(name))
+                        jos.write(bytes)
+                        jos.closeEntry()
                     }
-                    ZipFile(optShim).use { zip ->
-                        expect(zip.getEntry("org/jetbrains/kotlin/backend/common/lower/optimizations/PropertyAccessorInlineLowering.class")).toBeNotNull()
-                    }
-                } finally {
-                    outShimDir.deleteRecursively()
+                    writeEntry(
+                        "org/jetbrains/kotlin/backend/konan/driver/phases/TopLevelPhasesKt.class",
+                        buildSyntheticTopLevelPhasesClass()
+                    )
+                    writeEntry(
+                        "org/jetbrains/kotlin/backend/konan/CachedLibraries.class",
+                        buildSyntheticCachedLibrariesClass()
+                    )
+                    writeEntry(
+                        "org/jetbrains/kotlin/backend/konan/CachedLibraries\$Companion.class",
+                        buildSyntheticCachedLibrariesCompanionClass()
+                    )
+                    writeEntry(
+                        "org/jetbrains/kotlin/backend/common/lower/optimizations/PropertyAccessorInlineLowering.class",
+                        buildSyntheticPropertyAccessorInlineClass()
+                    )
                 }
-            } else {
-                expect(true).toBe(true)
+
+                val outShimDir = File(tmpRoot, "shim-out")
+                val mainShim = shim.ensureShimJar(konanHome, outShimDir)
+                val optShim = shim.ensurePerFileOptShimJar(konanHome, outShimDir)
+                expect(mainShim.isFile).toBe(true)
+                expect(optShim.isFile).toBe(true)
+
+                ZipFile(mainShim).use { zip ->
+                    val topEntry = zip.getEntry("org/jetbrains/kotlin/backend/konan/driver/phases/TopLevelPhasesKt.class")
+                    expect(topEntry).toBeNotNull()
+                    val topBytes = zip.getInputStream(topEntry!!).use { it.readBytes() }
+                    val topText = topBytes.toString(Charsets.UTF_8)
+                    expect(topText).toContain("getHasDynamicCaches")
+                    expect(topText.contains("getHasStaticCaches")).toBe(false)
+
+                    val cachedEntry = zip.getEntry("org/jetbrains/kotlin/backend/konan/CachedLibraries.class")
+                    expect(cachedEntry).toBeNotNull()
+                    val cachedBytes = zip.getInputStream(cachedEntry!!).use { it.readBytes() }
+                    // Verify `invokestatic Intrinsics.areEqual` (0xB8) was replaced with `pop; pop; iconst_0` (0x57, 0x57, 0x03) before `ifeq` (0x99).
+                    val patchedGuard = byteArrayOf(0x57, 0x57, 0x03, 0x99.toByte())
+                    expect(containsSubarray(cachedBytes, patchedGuard)).toBe(true)
+
+                    val companionEntry = zip.getEntry("org/jetbrains/kotlin/backend/konan/CachedLibraries\$Companion.class")
+                    expect(companionEntry).toBeNotNull()
+                    val companionBytes = zip.getInputStream(companionEntry!!).use { it.readBytes() }
+                    val companionText = companionBytes.toString(Charsets.UTF_8)
+                    expect(companionText).toContain("java/lang/String")
+                    expect(companionText).toContain("replace")
+                    expect(companionText).toContain("(CC)Ljava/lang/String;")
+                    // Verify `bipush ':'; bipush '_'; invokevirtual` was inserted.
+                    expect(containsSubarray(companionBytes, byteArrayOf(0x10, ':'.code.toByte(), 0x10, '_'.code.toByte(), 0xB6.toByte()))).toBe(true)
+                }
+
+                ZipFile(optShim).use { zip ->
+                    val propEntry = zip.getEntry("org/jetbrains/kotlin/backend/common/lower/optimizations/PropertyAccessorInlineLowering.class")
+                    expect(propEntry).toBeNotNull()
+                    val propBytes = zip.getInputStream(propEntry!!).use { it.readBytes() }
+                    // Verify `aload_0; aload_1; invokevirtual; ireturn` became `nop; nop; nop; nop; iconst_0; ireturn`.
+                    expect(containsSubarray(propBytes, byteArrayOf(0x00, 0x00, 0x00, 0x00, 0x03, 0xAC.toByte()))).toBe(true)
+                }
+
+                // Re-running with unchanged embeddable JAR reuses the cached shim JAR via stamp match.
+                val firstModified = mainShim.lastModified()
+                val secondShim = shim.ensureShimJar(konanHome, outShimDir)
+                expect(secondShim.absolutePath).toBe(mainShim.absolutePath)
+                expect(secondShim.lastModified()).toBe(firstModified)
+            } finally {
+                tmpRoot.deleteRecursively()
             }
         }
     }
@@ -181,4 +235,256 @@ val kNodeKonanShimAndLinkerSuite = jestSuite("KNodeKonanShimAndLinker") {
             expect(macIr.contains("declare void @\"\\01kfun:com.nexustools.knode.modules.path#knodeModPathRegister(){}\"()")).toBe(true)
         }
     }
+}
+
+private class SyntheticClassWriter(
+    private val thisClass: String,
+    private val superClass: String = "java/lang/Object"
+) {
+    private val cpBytes = ByteArrayOutputStream()
+    private var cpCount = 1
+    private val utf8Cache = LinkedHashMap<String, Int>()
+    private val classCache = LinkedHashMap<String, Int>()
+    private val methods = ArrayList<MethodSpec>()
+
+    private data class MethodSpec(
+        val nameIdx: Int,
+        val descIdx: Int,
+        val codeAttrNameIdx: Int,
+        val maxStack: Int,
+        val maxLocals: Int,
+        val code: ByteArray
+    )
+
+    fun utf8(value: String): Int = utf8Cache.getOrPut(value) {
+        val idx = cpCount++
+        val bytes = value.toByteArray(Charsets.UTF_8)
+        cpBytes.write(1)
+        cpBytes.write((bytes.size ushr 8) and 0xFF)
+        cpBytes.write(bytes.size and 0xFF)
+        cpBytes.write(bytes)
+        idx
+    }
+
+    fun clazz(internalName: String): Int = classCache.getOrPut(internalName) {
+        val nameIdx = utf8(internalName)
+        val idx = cpCount++
+        cpBytes.write(7)
+        cpBytes.write((nameIdx ushr 8) and 0xFF)
+        cpBytes.write(nameIdx and 0xFF)
+        idx
+    }
+
+    fun nameAndType(name: String, desc: String): Int {
+        val n = utf8(name)
+        val d = utf8(desc)
+        val idx = cpCount++
+        cpBytes.write(12)
+        cpBytes.write((n ushr 8) and 0xFF)
+        cpBytes.write(n and 0xFF)
+        cpBytes.write((d ushr 8) and 0xFF)
+        cpBytes.write(d and 0xFF)
+        return idx
+    }
+
+    fun fieldRef(owner: String, name: String, desc: String): Int {
+        val c = clazz(owner)
+        val nat = nameAndType(name, desc)
+        val idx = cpCount++
+        cpBytes.write(9)
+        cpBytes.write((c ushr 8) and 0xFF)
+        cpBytes.write(c and 0xFF)
+        cpBytes.write((nat ushr 8) and 0xFF)
+        cpBytes.write(nat and 0xFF)
+        return idx
+    }
+
+    fun methodRef(owner: String, name: String, desc: String): Int {
+        val c = clazz(owner)
+        val nat = nameAndType(name, desc)
+        val idx = cpCount++
+        cpBytes.write(10)
+        cpBytes.write((c ushr 8) and 0xFF)
+        cpBytes.write(c and 0xFF)
+        cpBytes.write((nat ushr 8) and 0xFF)
+        cpBytes.write(nat and 0xFF)
+        return idx
+    }
+
+    fun addMethod(name: String, desc: String, maxStack: Int, maxLocals: Int, code: ByteArray) {
+        methods += MethodSpec(
+            nameIdx = utf8(name),
+            descIdx = utf8(desc),
+            codeAttrNameIdx = utf8("Code"),
+            maxStack = maxStack,
+            maxLocals = maxLocals,
+            code = code
+        )
+    }
+
+    fun toByteArray(): ByteArray {
+        val thisIdx = clazz(thisClass)
+        val superIdx = clazz(superClass)
+        val out = ByteArrayOutputStream()
+        DataOutputStream(out).use { dos ->
+            dos.writeInt(0xCAFEBABE.toInt())
+            dos.writeShort(0)
+            dos.writeShort(52)
+            dos.writeShort(cpCount)
+            dos.write(cpBytes.toByteArray())
+            dos.writeShort(0x0021)
+            dos.writeShort(thisIdx)
+            dos.writeShort(superIdx)
+            dos.writeShort(0) // interfaces
+            dos.writeShort(0) // fields
+            dos.writeShort(methods.size)
+            for (m in methods) {
+                dos.writeShort(0x0001)
+                dos.writeShort(m.nameIdx)
+                dos.writeShort(m.descIdx)
+                dos.writeShort(1) // Code attribute
+                dos.writeShort(m.codeAttrNameIdx)
+                dos.writeInt(12 + m.code.size)
+                dos.writeShort(m.maxStack)
+                dos.writeShort(m.maxLocals)
+                dos.writeInt(m.code.size)
+                dos.write(m.code)
+                dos.writeShort(0) // exception_table_length
+                dos.writeShort(0) // attributes_count
+            }
+            dos.writeShort(0) // class attributes
+        }
+        return out.toByteArray()
+    }
+}
+
+internal fun buildSyntheticTopLevelPhasesClass(): ByteArray =
+    SyntheticClassWriter("org/jetbrains/kotlin/backend/konan/driver/phases/TopLevelPhasesKt").apply {
+        utf8("getHasStaticCaches")
+    }.toByteArray()
+
+internal fun buildSyntheticCachedLibrariesClass(): ByteArray =
+    SyntheticClassWriter("org/jetbrains/kotlin/backend/konan/CachedLibraries").apply {
+        val cpTarget = fieldRef(
+            "org/jetbrains/kotlin/backend/konan/CachedLibraries",
+            "target",
+            "Lorg/jetbrains/kotlin/konan/target/KonanTarget;"
+        )
+        val cpMingw = fieldRef(
+            "org/jetbrains/kotlin/konan/target/KonanTarget\$MINGW_X64",
+            "INSTANCE",
+            "Lorg/jetbrains/kotlin/konan/target/KonanTarget\$MINGW_X64;"
+        )
+        val cpAreEqual = methodRef(
+            "kotlin/jvm/internal/Intrinsics",
+            "areEqual",
+            "(Ljava/lang/Object;Ljava/lang/Object;)Z"
+        )
+        addMethod(
+            name = "<init>",
+            desc = "()V",
+            maxStack = 2,
+            maxLocals = 1,
+            code = byteArrayOf(
+                0x2A,
+                0xB4.toByte(), ((cpTarget ushr 8) and 0xFF).toByte(), (cpTarget and 0xFF).toByte(),
+                0xB2.toByte(), ((cpMingw ushr 8) and 0xFF).toByte(), (cpMingw and 0xFF).toByte(),
+                0xB8.toByte(), ((cpAreEqual ushr 8) and 0xFF).toByte(), (cpAreEqual and 0xFF).toByte(),
+                0x99.toByte(), 0x00, 0x03,
+                0xB1.toByte()
+            )
+        )
+    }.toByteArray()
+
+internal fun buildSyntheticCachedLibrariesCompanionClass(): ByteArray =
+    SyntheticClassWriter("org/jetbrains/kotlin/backend/konan/CachedLibraries\$Companion").apply {
+        val cpGetUnique = methodRef(
+            "org/jetbrains/kotlin/library/KotlinLibraryKt",
+            "getUniqueName",
+            "(Lorg/jetbrains/kotlin/library/BaseKotlinLibrary;)Ljava/lang/String;"
+        )
+        val cpSbAppend = methodRef(
+            "java/lang/StringBuilder",
+            "append",
+            "(Ljava/lang/String;)Ljava/lang/StringBuilder;"
+        )
+        val cpFileChild = methodRef(
+            "org/jetbrains/kotlin/konan/file/File",
+            "child",
+            "(Ljava/lang/String;)Lorg/jetbrains/kotlin/konan/file/File;"
+        )
+        addMethod(
+            name = "getCachedLibraryName",
+            desc = "(Ljava/lang/String;)Ljava/lang/String;",
+            maxStack = 2,
+            maxLocals = 2,
+            code = byteArrayOf(
+                0x2A,
+                0x2B,
+                0xB6.toByte(), ((cpSbAppend ushr 8) and 0xFF).toByte(), (cpSbAppend and 0xFF).toByte(),
+                0xB0.toByte()
+            )
+        )
+        addMethod(
+            name = "getPerFileCachedLibraryName",
+            desc = "(Lorg/jetbrains/kotlin/library/KotlinLibrary;)Ljava/lang/String;",
+            maxStack = 2,
+            maxLocals = 2,
+            code = byteArrayOf(
+                0x2B,
+                0xB8.toByte(), ((cpGetUnique ushr 8) and 0xFF).toByte(), (cpGetUnique and 0xFF).toByte(),
+                0xB6.toByte(), ((cpSbAppend ushr 8) and 0xFF).toByte(), (cpSbAppend and 0xFF).toByte(),
+                0xB0.toByte()
+            )
+        )
+        addMethod(
+            name = "computeLibraryCacheDirectory",
+            desc = "(Lorg/jetbrains/kotlin/konan/file/File;Lorg/jetbrains/kotlin/library/KotlinLibrary;Ljava/lang/String;)Lorg/jetbrains/kotlin/konan/file/File;",
+            maxStack = 2,
+            maxLocals = 4,
+            code = byteArrayOf(
+                0x2A,
+                0x2C,
+                0xB8.toByte(), ((cpGetUnique ushr 8) and 0xFF).toByte(), (cpGetUnique and 0xFF).toByte(),
+                0xB6.toByte(), ((cpFileChild ushr 8) and 0xFF).toByte(), (cpFileChild and 0xFF).toByte(),
+                0xB0.toByte()
+            )
+        )
+    }.toByteArray()
+
+internal fun buildSyntheticPropertyAccessorInlineClass(): ByteArray =
+    SyntheticClassWriter("org/jetbrains/kotlin/backend/common/lower/optimizations/PropertyAccessorInlineLowering").apply {
+        val cpClosedWorld = methodRef(
+            "org/jetbrains/kotlin/backend/common/lower/optimizations/PropertyAccessorInlineLowering",
+            "isSafeToInlineInClosedWorld",
+            "(Lorg/jetbrains/kotlin/ir/declarations/IrProperty;)Z"
+        )
+        addMethod(
+            name = "isSafeToInline",
+            desc = "(Lorg/jetbrains/kotlin/ir/declarations/IrProperty;)Z",
+            maxStack = 2,
+            maxLocals = 2,
+            code = byteArrayOf(
+                0x2A,
+                0x2B,
+                0xB6.toByte(), ((cpClosedWorld ushr 8) and 0xFF).toByte(), (cpClosedWorld and 0xFF).toByte(),
+                0xAC.toByte()
+            )
+        )
+    }.toByteArray()
+
+private fun containsSubarray(haystack: ByteArray, needle: ByteArray): Boolean {
+    if (needle.isEmpty()) return true
+    if (haystack.size < needle.size) return false
+    for (i in 0..(haystack.size - needle.size)) {
+        var matched = true
+        for (j in needle.indices) {
+            if (haystack[i + j] != needle[j]) {
+                matched = false
+                break
+            }
+        }
+        if (matched) return true
+    }
+    return false
 }

@@ -194,11 +194,40 @@ val ftpLoopbackSuite: JestSuiteNode = jestSuite("FtpLoopback") {
     }
 
     describe("LocalKNodeFtpFilesystem chroot sandbox") {
-        it("confines path resolution strictly inside the configured root directory") {
+        it("confines path resolution strictly inside the configured root directory and supports full CRUD") {
             val tmpRoot = Files.createTempDirectory("knode-ftp-chroot-").toFile()
             try {
                 runFtpLoop { loop ->
                     val localFs = LocalKNodeFtpFilesystem(tmpRoot.absolutePath)
+                    expect(localFs.mkdir("/sub")).toBe(true)
+                    expect(localFs.mkdir("/sub")).toBe(false)
+                    expect(localFs.stat("/missing.txt")).toBeNull()
+
+                    val w = localFs.openWrite("/sub/data.txt", 0L, append = false)
+                    w.write(KNodeBuffer.from("ABC"))
+                    w.end().await()
+                    val app = localFs.openWrite("/sub/data.txt", 0L, append = true)
+                    app.write(KNodeBuffer.from("DEF"))
+                    app.end().await()
+                    val patch = localFs.openWrite("/sub/data.txt", 2L, append = false)
+                    patch.write(KNodeBuffer.from("XY"))
+                    patch.end().await()
+
+                    val listed = localFs.list("/sub")
+                    expect(listed.map { it.name }).toEqual(listOf("data.txt"))
+                    expect(localFs.list("/sub/data.txt")).toHaveLength(1)
+
+                    val rd = localFs.openRead("/sub/data.txt", offset = 2L)
+                    expect(rd.readAll().await().toString(KNodeBufferEncoding.UTF8)).toBe("XYEF")
+
+                    expect(localFs.rename("/sub/data.txt", "/sub/renamed.txt")).toBe(true)
+                    expect(localFs.rename("/sub/missing.txt", "/sub/x.txt")).toBe(false)
+                    expect(localFs.delete("/sub/renamed.txt")).toBe(true)
+                    expect(localFs.delete("/sub/renamed.txt")).toBe(false)
+                    expect(localFs.rmdir("/sub")).toBe(true)
+                    expect(localFs.rmdir("/sub")).toBe(false)
+                    expect.suspending { localFs.openRead("/nope", 0L) }.rejects.toThrow(FtpException::class)
+
                     val server = FtpServer(
                         options = FtpServerOptions(host = "127.0.0.1", port = 0),
                         filesystem = localFs,
@@ -223,6 +252,60 @@ val ftpLoopbackSuite: JestSuiteNode = jestSuite("FtpLoopback") {
                 }
             } finally {
                 tmpRoot.deleteRecursively()
+            }
+        }
+    }
+
+    describe("IMPLICIT_TLS server and allowActiveMode=false enforcement") {
+        it("handles IMPLICIT_TLS control + PROT P data and rejects PORT when allowActiveMode=false") {
+            runFtpLoop { loop ->
+                val (certPem, keyPem) = generateFtpTestCert("localhost")
+                val fs = InMemoryFtpFilesystem(loop)
+                val server = FtpServer(
+                    options = FtpServerOptions(
+                        host = "127.0.0.1",
+                        port = 0,
+                        security = FtpSecurityMode.IMPLICIT_TLS,
+                        allowActiveMode = false,
+                        tlsOptions = KNodeTlsOptions(
+                            cert = KNodeBuffer.from(certPem),
+                            key = KNodeBuffer.from(keyPem)
+                        )
+                    ),
+                    filesystem = fs,
+                    eventLoop = loop
+                )
+                val addr = server.listenAwait()
+                try {
+                    val client = FtpClient(
+                        options = FtpClientOptions(
+                            host = "127.0.0.1",
+                            port = addr.port,
+                            security = FtpSecurityMode.IMPLICIT_TLS,
+                            tlsOptions = KNodeTlsConnectOptions(
+                                ca = listOf(KNodeBuffer.from(certPem)),
+                                servername = "localhost",
+                                rejectUnauthorized = true
+                            )
+                        ),
+                        eventLoop = loop
+                    )
+                    client.connectAwait()
+                    expect(client.isTlsActive).toBe(true)
+                    expect(client.isDataProtected).toBe(true)
+
+                    // AUTH TLS when already active -> 503
+                    expect(client.rawCommandAwait("AUTH", "TLS").code).toBe(503)
+                    // PORT/EPRT when allowActiveMode=false -> 502
+                    expect(client.rawCommandAwait("PORT", "127,0,0,1,19,136").code).toBe(502)
+                    expect(client.rawCommandAwait("EPRT", "|1|127.0.0.1|5000|").code).toBe(502)
+
+                    client.uploadBytesAwait("/imp.txt", KNodeBuffer.from("implicit-ok"))
+                    expect(client.downloadBytesAwait("/imp.txt").toString(KNodeBufferEncoding.UTF8)).toBe("implicit-ok")
+                    client.quitAwait()
+                } finally {
+                    server.closeAwait()
+                }
             }
         }
     }

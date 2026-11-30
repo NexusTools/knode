@@ -3,6 +3,7 @@ package com.nexustools.knode.websockets.server
 import com.nexustools.knode.api.KNodeHttpIncomingMessage
 import com.nexustools.knode.api.KNodeHttpServer
 import com.nexustools.knode.api.KNodeHttpServerResponse
+import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
@@ -11,7 +12,6 @@ import com.nexustools.knode.model.KNodeNetListenOptions
 import com.nexustools.knode.model.KNodeSocketAddress
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.websockets.common.WsException
-import kotlinx.coroutines.delay
 
 val webSocketServerUnitSuite: JestSuiteNode = jestSuite("WebSocketServerUnitSuite") {
     describe("WebSocketServerOptions validation and attachment rules") {
@@ -20,6 +20,17 @@ val webSocketServerUnitSuite: JestSuiteNode = jestSuite("WebSocketServerUnitSuit
             expect { WebSocketServerOptions(port = 70000) }.toThrow("port")
             expect { WebSocketServerOptions(maxPayloadBytes = 0L) }.toThrow("maxPayloadBytes")
             expect { WebSocketServerOptions(fragmentThresholdBytes = -2) }.toThrow("fragmentThresholdBytes")
+        }
+
+        it("creates WebSocketServerMessage text and binary wrappers") {
+            val t = WebSocketServerMessage.text("hello")
+            expect(t.isBinary).toBe(false)
+            expect(t.asText()).toBe("hello")
+
+            val b = WebSocketServerMessage.binary(byteArrayOf(7, 8, 9))
+            expect(b.isBinary).toBe(true)
+            expect(b.asByteArray().contentEquals(byteArrayOf(7, 8, 9))).toBe(true)
+            expect(b.data).toEqual(KNodeBuffer.wrap(byteArrayOf(7, 8, 9)))
         }
 
         it("fails fast when attaching an httpServer without WsUpgradeEmitter support") {
@@ -46,26 +57,17 @@ val webSocketServerUnitSuite: JestSuiteNode = jestSuite("WebSocketServerUnitSuit
             }.toThrow(WsException::class)
         }
 
-        it("rejects listen() when noServer=true") {
+        it("rejects listen() when noServer=true and supports no-op broadcast/close") {
             val noServer = WebSocketServer(WebSocketServerOptions(noServer = true))
+            expect(noServer.listening).toBe(false)
+            expect(noServer.address()).toBeNull()
+            expect(noServer.clients).toEqual(emptySet<WebSocketConnection>())
+            noServer.broadcast("nobody").await()
+            noServer.broadcast(byteArrayOf(1, 2)).await()
             expect.suspending {
-                val loop = KNodeEventLoop.current()
-                val p = noServer.listen()
-                if (loop.isRunning) {
-                    p.await()
-                } else {
-                    var done = false
-                    var err: Throwable? = null
-                    p.then(
-                        onFulfilled = { done = true },
-                        onRejected = { e -> err = e; done = true }
-                    )
-                    while (!done) {
-                        if (!loop.runOnce()) delay(2)
-                    }
-                    err?.let { throw it }
-                }
+                noServer.listen().await()
             }.rejects.toThrow("noServer=true")
+            noServer.closeAwait()
         }
     }
 }

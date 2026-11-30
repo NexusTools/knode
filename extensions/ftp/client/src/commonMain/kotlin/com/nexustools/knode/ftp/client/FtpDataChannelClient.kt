@@ -4,6 +4,7 @@ import com.nexustools.knode.api.KNodeNetModule
 import com.nexustools.knode.api.KNodeNetServer
 import com.nexustools.knode.api.KNodeNetSocket
 import com.nexustools.knode.api.KNodeTlsModule
+import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.ftp.common.FtpAddressCodec
 import com.nexustools.knode.ftp.common.FtpCommand
 import com.nexustools.knode.ftp.common.FtpDataChannelMode
@@ -21,6 +22,7 @@ import com.nexustools.knode.modules.tls.KNodeTls
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
+import com.nexustools.knode.runtime.KNodePlatformLock
 
 /**
  * Manages FTP data-channel negotiation (`EPSV`, `PASV`, `EPRT`, `PORT`) and optional
@@ -30,9 +32,104 @@ class FtpDataChannelClient(
     private val options: FtpClientOptions,
     private val eventLoop: KNodeEventLoop = KNodeEventLoop.current()
 ) {
+    internal class InboundDataBuffer(
+        private val socket: KNodeDuplex
+    ) {
+        private val lock = KNodePlatformLock()
+        private val chunks = ArrayDeque<KNodeBuffer>()
+        private var ended = false
+        private var error: Throwable? = null
+        private var closed = false
+        private var onChunkCb: ((KNodeBuffer) -> Unit)? = null
+        private var onEndCb: (() -> Unit)? = null
+        private var onErrorCb: ((Throwable) -> Unit)? = null
+        private val dDisp: KNodeDisposable
+        private val eDisp: KNodeDisposable
+        private val errDisp: KNodeDisposable
+
+        init {
+            eDisp = socket.onEnd {
+                val cb = lock.withLock {
+                    if (ended) null else {
+                        ended = true
+                        onEndCb
+                    }
+                }
+                cb?.invoke()
+            }
+            errDisp = socket.onError { err ->
+                val cb = lock.withLock {
+                    if (error == null) error = err
+                    onErrorCb
+                }
+                cb?.invoke(err)
+            }
+            dDisp = socket.onData { chunk ->
+                if (chunk.length <= 0) return@onData
+                val cb = lock.withLock {
+                    val active = onChunkCb
+                    if (active == null) {
+                        chunks.addLast(chunk)
+                        null
+                    } else {
+                        active
+                    }
+                }
+                cb?.invoke(chunk)
+            }
+        }
+
+        fun consume(
+            onData: (KNodeBuffer) -> Unit,
+            onEnd: () -> Unit,
+            onError: (Throwable) -> Unit
+        ) {
+            val initialChunks = mutableListOf<KNodeBuffer>()
+            var alreadyEnded = false
+            var alreadyError: Throwable? = null
+            lock.withLock {
+                while (chunks.isNotEmpty()) {
+                    initialChunks.add(chunks.removeFirst())
+                }
+                onChunkCb = onData
+                onEndCb = onEnd
+                onErrorCb = onError
+                alreadyError = error
+                alreadyEnded = ended || socket.isEnded
+            }
+            for (c in initialChunks) {
+                onData(c)
+            }
+            val err = alreadyError
+            if (err != null) {
+                onError(err)
+            } else if (alreadyEnded) {
+                onEnd()
+            }
+        }
+
+        fun dispose() {
+            val shouldDispose = lock.withLock {
+                if (closed) false else {
+                    closed = true
+                    onChunkCb = null
+                    onEndCb = null
+                    onErrorCb = null
+                    true
+                }
+            }
+            if (!shouldDispose) return
+            dDisp.dispose()
+            eDisp.dispose()
+            errDisp.dispose()
+            socket.dispose()
+        }
+    }
+
     class PreparedDataChannel internal constructor(
         val awaitSocket: () -> KNodePromise<KNodeDuplex>,
-        val cancel: () -> Unit
+        val cancel: () -> Unit,
+        internal val awaitInboundBuffer: (() -> InboundDataBuffer?)? = null
     )
 
     private fun netModule(): KNodeNetModule =
@@ -45,6 +142,7 @@ class FtpDataChannelClient(
         controlHost: String,
         localControlHost: String,
         protectionLevel: FtpProtectionLevel,
+        bufferInbound: Boolean = false,
         sendCommand: (String, String?) -> KNodePromise<FtpReply>
     ): KNodePromise<PreparedDataChannel> {
         val preferEpsv = options.dataChannelMode == FtpDataChannelMode.EXTENDED_PASSIVE ||
@@ -82,12 +180,23 @@ class FtpDataChannelClient(
             }
 
             // Start outbound connect immediately in case server expects connection before/with transfer command
-            val socketPromise = connectDataSocket(endpoint.host, endpoint.port, protectionLevel)
+            var inboundBuffer: InboundDataBuffer? = null
+            val socketPromise = connectDataSocket(endpoint.host, endpoint.port, protectionLevel) { sock ->
+                if (bufferInbound) {
+                    inboundBuffer = InboundDataBuffer(sock)
+                }
+            }
             PreparedDataChannel(
                 awaitSocket = { socketPromise },
                 cancel = {
-                    socketPromise.then { sock -> sock.dispose() }.catchError { Unit }
-                }
+                    val buf = inboundBuffer
+                    if (buf != null) {
+                        buf.dispose()
+                    } else {
+                        socketPromise.then { sock -> sock.dispose() }.catchError { Unit }
+                    }
+                },
+                awaitInboundBuffer = { inboundBuffer }
             )
         }
     }
@@ -95,6 +204,7 @@ class FtpDataChannelClient(
     fun openActive(
         localHost: String,
         protectionLevel: FtpProtectionLevel,
+        bufferInbound: Boolean = false,
         sendCommand: (String, String?) -> KNodePromise<FtpReply>
     ): KNodePromise<PreparedDataChannel> {
         val resolvers = KNodePromise.withResolvers<KNodeDuplex>(eventLoop)
@@ -113,9 +223,14 @@ class FtpDataChannelClient(
 
         val acceptedPromiseResolvers = KNodePromise.withResolvers<KNodeDuplex>(eventLoop)
         var accepted = false
+        var inboundBuffer: InboundDataBuffer? = null
         val connDisp = server.onConnection { incoming ->
+            incoming.onError { }
             if (!accepted) {
                 accepted = true
+                if (bufferInbound) {
+                    inboundBuffer = InboundDataBuffer(incoming)
+                }
                 server.close()
                 acceptedPromiseResolvers.resolve(incoming)
             } else {
@@ -170,10 +285,12 @@ class FtpDataChannelClient(
                         connDisp.dispose()
                         errDisp?.dispose()
                         server.close()
+                        inboundBuffer?.dispose()
                         if (!accepted) {
                             acceptedPromiseResolvers.reject(FtpException("Active data channel cancelled"))
                         }
-                    }
+                    },
+                    awaitInboundBuffer = { inboundBuffer }
                 )
             }
         }.catchCompose { err ->
@@ -188,20 +305,22 @@ class FtpDataChannelClient(
         controlHost: String,
         localControlHost: String,
         protectionLevel: FtpProtectionLevel,
+        bufferInbound: Boolean = false,
         sendCommand: (String, String?) -> KNodePromise<FtpReply>
     ): KNodePromise<PreparedDataChannel> = when (options.dataChannelMode) {
         FtpDataChannelMode.PASSIVE,
         FtpDataChannelMode.EXTENDED_PASSIVE ->
-            openPassive(controlHost, localControlHost, protectionLevel, sendCommand)
+            openPassive(controlHost, localControlHost, protectionLevel, bufferInbound, sendCommand)
         FtpDataChannelMode.ACTIVE,
         FtpDataChannelMode.EXTENDED_ACTIVE ->
-            openActive(localControlHost, protectionLevel, sendCommand)
+            openActive(localControlHost, protectionLevel, bufferInbound, sendCommand)
     }
 
     private fun connectDataSocket(
         host: String,
         port: Int,
-        protectionLevel: FtpProtectionLevel
+        protectionLevel: FtpProtectionLevel,
+        onEstablished: ((KNodeDuplex) -> Unit)? = null
     ): KNodePromise<KNodeDuplex> {
         val resolvers = KNodePromise.withResolvers<KNodeDuplex>(eventLoop)
         var settled = false
@@ -220,7 +339,7 @@ class FtpDataChannelClient(
                 if (!settled) {
                     settled = true
                     secDisp?.dispose()
-                    errDisp?.dispose()
+                    onEstablished?.invoke(tlsSock)
                     resolvers.resolve(tlsSock)
                 }
             }
@@ -248,7 +367,7 @@ class FtpDataChannelClient(
                 if (!settled) {
                     settled = true
                     connDisp?.dispose()
-                    errDisp?.dispose()
+                    onEstablished?.invoke(netSock)
                     resolvers.resolve(netSock)
                 }
             }

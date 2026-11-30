@@ -276,16 +276,10 @@ internal class JvmCryptoBackend : CryptoBackend {
     }
 
     private fun resolveSignatureAlgorithm(algorithm: String?, keyAlgorithm: String): String {
-        if (keyAlgorithm.equals("Ed25519", ignoreCase = true) || algorithm == null) {
-            if (keyAlgorithm.equals("Ed25519", ignoreCase = true)) return "Ed25519"
-            val norm = CryptoAlgorithmParser.normalizeDigest(algorithm ?: "sha256")
-            return when (keyAlgorithm.uppercase()) {
-                "RSA" -> "${norm.uppercase()}withRSA"
-                "EC" -> "${norm.uppercase()}withECDSA"
-                else -> "${norm.uppercase()}with$keyAlgorithm"
-            }
+        if (keyAlgorithm.equals("Ed25519", ignoreCase = true) || keyAlgorithm.equals("EdDSA", ignoreCase = true)) {
+            return "Ed25519"
         }
-        val norm = CryptoAlgorithmParser.normalizeDigest(algorithm)
+        val norm = CryptoAlgorithmParser.normalizeDigest(algorithm ?: "sha256")
         return when (keyAlgorithm.uppercase()) {
             "RSA" -> "${norm.uppercase()}withRSA"
             "EC" -> "${norm.uppercase()}withECDSA"

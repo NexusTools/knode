@@ -28,6 +28,9 @@ import platform.posix.SIGQUIT
 import platform.posix.SIGTERM
 import platform.posix.SIGUSR1
 import platform.posix.SIGUSR2
+import platform.posix.STDERR_FILENO
+import platform.posix.STDIN_FILENO
+import platform.posix.STDOUT_FILENO
 import platform.posix._SC_PAGESIZE
 import platform.posix.__environ
 import platform.posix.abort as posixAbort
@@ -81,9 +84,9 @@ open class PosixProcessBackend : KNodeProcessBackend {
 
     override val execArgv: List<String> = emptyList()
 
-    override val stdin: KNodeReadable? = null
-    override val stdout: KNodeWritable? = null
-    override val stderr: KNodeWritable? = null
+    override val stdin: KNodeReadable = PosixFdReadable(STDIN_FILENO)
+    override val stdout: KNodeWritable = PosixFdWritable(STDOUT_FILENO)
+    override val stderr: KNodeWritable = PosixFdWritable(STDERR_FILENO)
 
     override fun cwd(): String {
         var capacity = 4096

@@ -1,5 +1,6 @@
 package com.nexustools.knode.ipc
 
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import java.io.IOException
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
@@ -47,11 +48,11 @@ internal object JvmUnixDomainSocketBridge {
                 clientOpen = clientOpen
             )
         } catch (e: ClassNotFoundException) {
-            throw UnsupportedOperationException(UNSUPPORTED_MESSAGE, e)
+            throw KNodeUnsupportedCapabilityException("ipc.unixDomainSocket", UNSUPPORTED_MESSAGE, e)
         } catch (e: IllegalArgumentException) {
-            throw UnsupportedOperationException(UNSUPPORTED_MESSAGE, e)
+            throw KNodeUnsupportedCapabilityException("ipc.unixDomainSocket", UNSUPPORTED_MESSAGE, e)
         } catch (e: NoSuchMethodException) {
-            throw UnsupportedOperationException(UNSUPPORTED_MESSAGE, e)
+            throw KNodeUnsupportedCapabilityException("ipc.unixDomainSocket", UNSUPPORTED_MESSAGE, e)
         }
     }
 
@@ -192,7 +193,8 @@ internal object JvmUnixDomainSocketBridge {
             block()
         } catch (e: InvocationTargetException) {
             when (val cause = e.cause) {
-                is UnsupportedOperationException -> throw UnsupportedOperationException(UNSUPPORTED_MESSAGE, cause)
+                is UnsupportedOperationException ->
+                    throw KNodeUnsupportedCapabilityException("ipc.unixDomainSocket", UNSUPPORTED_MESSAGE, cause)
                 is IOException -> throw cause
                 is RuntimeException -> throw cause
                 is Error -> throw cause

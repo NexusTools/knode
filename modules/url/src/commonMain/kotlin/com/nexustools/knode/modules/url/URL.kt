@@ -594,7 +594,9 @@ class URL(
             for (ch in ascii) {
                 if (isForbiddenDomainChar(ch)) return null
             }
-            normalizeIpv4IfApplicable(ascii)?.let { return it }
+            if (endsInANumber(ascii)) {
+                return normalizeIpv4IfApplicable(ascii)
+            }
             return ascii
         }
 
@@ -723,9 +725,21 @@ class URL(
                     continue
                 }
                 sb.append(pieces[i].toString(16))
-                if (i != 7) sb.append(':')
+                if (i != 7 && bestStart != i + 1) sb.append(':')
             }
             return sb.toString()
+        }
+
+        private fun endsInANumber(host: String): Boolean {
+            val parts = host.split('.')
+            var last = parts.last()
+            if (last.isEmpty()) {
+                if (parts.size == 1) return false
+                last = parts[parts.size - 2]
+            }
+            if (last.isEmpty()) return false
+            if (last.all { it in '0'..'9' }) return true
+            return parseIpv4Number(last) != null
         }
 
         private fun normalizeIpv4IfApplicable(host: String): String? {

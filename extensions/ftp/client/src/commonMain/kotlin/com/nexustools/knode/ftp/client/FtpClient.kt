@@ -14,6 +14,7 @@ import com.nexustools.knode.ftp.common.FtpFileEntry
 import com.nexustools.knode.ftp.common.FtpListParser
 import com.nexustools.knode.ftp.common.FtpProtectionLevel
 import com.nexustools.knode.ftp.common.FtpReply
+import com.nexustools.knode.ftp.common.FtpReplyCode
 import com.nexustools.knode.ftp.common.FtpSecurityMode
 import com.nexustools.knode.ftp.common.FtpTransferMode
 import com.nexustools.knode.io.KNodeDisposable
@@ -55,6 +56,7 @@ open class FtpClient(
     private var commandBusy = false
 
     private var connectedFlag = false
+    private var closeEmittedFlag = false
     private var tlsActiveFlag = false
     private var protectionLevelValue = FtpProtectionLevel.CLEAR
     private var serverFeatures = setOf<String>()
@@ -297,7 +299,7 @@ open class FtpClient(
 
         enqueueSerialized {
             prepareTransferWithOffset(startOffset).thenCompose {
-                openDataChannel()
+                openDataChannel(bufferInbound = true)
             }.thenCompose { channel ->
                 sendCommandInternal(FtpCommand.RETR, remotePath).thenCompose { preReply ->
                     if (!preReply.isPreliminary && !preReply.isPositive) {
@@ -314,32 +316,13 @@ open class FtpClient(
                     val completionPromise = awaitNextReply(FtpCommand.RETR)
                     channel.awaitSocket().thenCompose { dataSock ->
                         val dataDone = KNodePromise.withResolvers<Unit>(eventLoop)
-                        var dDisp: KNodeDisposable? = null
-                        var eDisp: KNodeDisposable? = null
-                        var errDisp: KNodeDisposable? = null
-                        fun cleanup() {
-                            dDisp?.dispose()
-                            eDisp?.dispose()
-                            errDisp?.dispose()
-                        }
-                        dDisp = dataSock.onData { chunk ->
-                            stream.push(chunk)
-                        }
-                        eDisp = dataSock.onEnd {
-                            cleanup()
-                            dataSock.dispose()
-                            dataDone.resolve(Unit)
-                        }
-                        errDisp = dataSock.onError { err ->
-                            cleanup()
-                            dataSock.dispose()
-                            dataDone.reject(err)
-                        }
-                        if (dataSock.isEnded) {
-                            cleanup()
-                            dataSock.dispose()
-                            dataDone.resolve(Unit)
-                        }
+                        consumeInboundDataChannel(
+                            channel = channel,
+                            dataSock = dataSock,
+                            onChunk = { chunk -> stream.push(chunk) },
+                            onDone = { dataDone.resolve(Unit) },
+                            onFail = { err -> dataDone.reject(err) }
+                        )
                         KNodePromise.all(listOf<KNodePromise<Any?>>(dataDone.promise, completionPromise)).then { results ->
                             val finalReply = results[1] as FtpReply
                             ensurePositive(finalReply, FtpCommand.RETR)
@@ -373,7 +356,7 @@ open class FtpClient(
         onProgress: ((FtpTransferProgress) -> Unit)? = null
     ): KNodePromise<Long> = enqueueSerialized {
         prepareTransferWithOffset(resumeOffset).thenCompose {
-            openDataChannel()
+            openDataChannel(bufferInbound = true)
         }.thenCompose { channel ->
             sendCommandInternal(FtpCommand.RETR, remotePath).thenCompose { preReply ->
                 if (!preReply.isPreliminary && !preReply.isPositive) {
@@ -390,38 +373,28 @@ open class FtpClient(
                 channel.awaitSocket().thenCompose { dataSock ->
                     val dataDone = KNodePromise.withResolvers<Long>(eventLoop)
                     var total = 0L
-                    var dDisp: KNodeDisposable? = null
-                    var eDisp: KNodeDisposable? = null
-                    var errDisp: KNodeDisposable? = null
-                    fun cleanup() {
-                        dDisp?.dispose()
-                        eDisp?.dispose()
-                        errDisp?.dispose()
-                    }
-                    dDisp = dataSock.onData { chunk ->
-                        total += chunk.length
-                        writable.write(chunk)
-                        if (onProgress != null) {
-                            val elapsedSec = ((eventLoop.hook.monotonicNanos() - startNanos).coerceAtLeast(1L)) / 1_000_000_000.0
-                            val snap = FtpTransferProgress(total, null, total.toDouble() / elapsedSec, resumeOffset)
-                            onProgress(snap)
-                            emit("progress", snap)
-                        }
-                    }
-                    eDisp = dataSock.onEnd {
-                        cleanup()
-                        dataSock.dispose()
-                        writable.end().then {
-                            dataDone.resolve(total)
-                        }.catchError { err ->
-                            dataDone.reject(err)
-                        }
-                    }
-                    errDisp = dataSock.onError { err ->
-                        cleanup()
-                        dataSock.dispose()
-                        dataDone.reject(err)
-                    }
+                    consumeInboundDataChannel(
+                        channel = channel,
+                        dataSock = dataSock,
+                        onChunk = { chunk ->
+                            total += chunk.length
+                            writable.write(chunk)
+                            if (onProgress != null) {
+                                val elapsedSec = ((eventLoop.hook.monotonicNanos() - startNanos).coerceAtLeast(1L)) / 1_000_000_000.0
+                                val snap = FtpTransferProgress(total, null, total.toDouble() / elapsedSec, resumeOffset)
+                                onProgress(snap)
+                                emit("progress", snap)
+                            }
+                        },
+                        onDone = {
+                            writable.end().then {
+                                dataDone.resolve(total)
+                            }.catchError { err ->
+                                dataDone.reject(err)
+                            }
+                        },
+                        onFail = { err -> dataDone.reject(err) }
+                    )
                     KNodePromise.all(listOf<KNodePromise<Any?>>(dataDone.promise, completionPromise)).then { results ->
                         val transferred = results[0] as Long
                         val finalReply = results[1] as FtpReply
@@ -560,7 +533,7 @@ open class FtpClient(
                                 val elapsedSec = ((eventLoop.hook.monotonicNanos() - startNanos).coerceAtLeast(1L)) / 1_000_000_000.0
                                 val snap = FtpTransferProgress(transferred, null, transferred.toDouble() / elapsedSec, resumeOffset)
                                 onProgress(snap)
-                                emit("progress", snap)
+                                this@FtpClient.emit("progress", snap)
                             }
                             return dataSock.flush()
                         }
@@ -609,10 +582,58 @@ open class FtpClient(
     ): Long = uploadBytes(remotePath, data, append, startOffset, onProgress).await()
 
     fun abort(): KNodePromise<FtpReply> {
-        val sock = lock.withLock { controlSocket }
+        val sock = lock.withLock { if (!connectedFlag) null else controlSocket }
             ?: return KNodePromise.reject(FtpException("FTP client is not connected"), eventLoop)
-        sock.write(KNodeBuffer.wrap(FtpControlCodec.encodeAbortSequence()))
-        return awaitNextReply(FtpCommand.ABOR)
+        if (sock.isDisposed) {
+            return KNodePromise.reject(FtpException("FTP client is not connected"), eventLoop)
+        }
+        try {
+            sock.write(KNodeBuffer.wrap(FtpControlCodec.encodeAbortSequence()))
+        } catch (t: Throwable) {
+            return KNodePromise.reject(
+                t as? FtpException ?: FtpException("FTP abort failed: ${t.message ?: t}", cause = t),
+                eventLoop
+            )
+        }
+        return awaitNextReply(FtpCommand.ABOR).thenCompose { reply ->
+            if (reply.code != FtpReplyCode.CONNECTION_CLOSED_TRANSFER_ABORTED.code) {
+                KNodePromise.resolve(reply, eventLoop)
+            } else {
+                drainPairedAbortClosingReply(reply)
+            }
+        }
+    }
+
+    private fun drainPairedAbortClosingReply(abortReply: FtpReply): KNodePromise<FtpReply> {
+        val buffered = lock.withLock {
+            if (readyReplies.isNotEmpty() && readyReplies.first().code == FtpReplyCode.CLOSING_DATA_CONNECTION.code) {
+                readyReplies.removeFirst()
+            } else {
+                null
+            }
+        }
+        if (buffered != null) return KNodePromise.resolve(abortReply, eventLoop)
+
+        val resolvers = KNodePromise.withResolvers<FtpReply>(eventLoop)
+        val out = KNodePromise.withResolvers<FtpReply>(eventLoop)
+        val timer = eventLoop.setTimeout(50L) {
+            val removed = lock.withLock { pendingReplyWaiters.remove(resolvers) }
+            if (removed) {
+                out.resolve(abortReply)
+            }
+        }
+        timer.unref()
+        resolvers.promise.then {
+            timer.cancel()
+            out.resolve(abortReply)
+        }.catchError {
+            timer.cancel()
+            out.resolve(abortReply)
+        }
+        lock.withLock {
+            pendingReplyWaiters.addLast(resolvers)
+        }
+        return out.promise
     }
 
     suspend fun abortAwait(): FtpReply = abort().await()
@@ -649,7 +670,9 @@ open class FtpClient(
         }
         detachTransportListeners()
         rejectAllPending(FtpException("FTP connection closed"))
-        return sock?.close() ?: KNodePromise.resolve(Unit, eventLoop)
+        return (sock?.close() ?: KNodePromise.resolve(Unit, eventLoop)).finallyDo {
+            emitCloseOnce()
+        }
     }
 
     suspend fun closeAwait(): Unit = close().await()
@@ -671,7 +694,6 @@ open class FtpClient(
             if (!settled) {
                 settled = true
                 connDisp?.dispose()
-                errDisp?.dispose()
                 resolvers.resolve(sock)
             }
         }
@@ -704,7 +726,6 @@ open class FtpClient(
             if (!settled) {
                 settled = true
                 secDisp?.dispose()
-                errDisp?.dispose()
                 resolvers.resolve(tlsSock)
             }
         }
@@ -821,7 +842,7 @@ open class FtpClient(
         }
     }
 
-    private fun openDataChannel(): KNodePromise<FtpDataChannelClient.PreparedDataChannel> {
+    private fun openDataChannel(bufferInbound: Boolean = false): KNodePromise<FtpDataChannelClient.PreparedDataChannel> {
         val sock = lock.withLock { controlSocket }
         val localHost = (sock as? KNodeNetSocket)?.localAddress ?: "127.0.0.1"
         val prot = lock.withLock { protectionLevelValue }
@@ -829,13 +850,74 @@ open class FtpClient(
             controlHost = options.host,
             localControlHost = localHost,
             protectionLevel = prot,
-            sendCommand = ::sendCommandInternal
+            sendCommand = ::sendCommandInternal,
+            bufferInbound = bufferInbound
         )
+    }
+
+    private fun consumeInboundDataChannel(
+        channel: FtpDataChannelClient.PreparedDataChannel,
+        dataSock: KNodeDuplex,
+        onChunk: (KNodeBuffer) -> Unit,
+        onDone: () -> Unit,
+        onFail: (Throwable) -> Unit
+    ) {
+        val buffered = channel.awaitInboundBuffer?.invoke()
+        if (buffered != null) {
+            var finished = false
+            fun closeAndDone() {
+                if (finished) return
+                finished = true
+                buffered.dispose()
+                onDone()
+            }
+            fun closeAndFail(err: Throwable) {
+                if (finished) return
+                finished = true
+                buffered.dispose()
+                onFail(err)
+            }
+            buffered.consume(
+                onData = { buf -> if (!finished) onChunk(buf) },
+                onEnd = { closeAndDone() },
+                onError = { err -> closeAndFail(err) }
+            )
+            return
+        }
+        var finished = false
+        var dDisp: KNodeDisposable? = null
+        var eDisp: KNodeDisposable? = null
+        var errDisp: KNodeDisposable? = null
+        fun cleanup() {
+            dDisp?.dispose()
+            eDisp?.dispose()
+            errDisp?.dispose()
+        }
+        fun finishOk() {
+            if (finished) return
+            finished = true
+            cleanup()
+            dataSock.dispose()
+            onDone()
+        }
+        fun finishErr(err: Throwable) {
+            if (finished) return
+            finished = true
+            cleanup()
+            dataSock.dispose()
+            onFail(err)
+        }
+        eDisp = dataSock.onEnd { finishOk() }
+        errDisp = dataSock.onError { err -> finishErr(err) }
+        dDisp = dataSock.onData { buf -> onChunk(buf) }
+        if (dataSock.isEnded && !finished) {
+            finishOk()
+        }
     }
 
     private fun executeTextDataCommand(verb: String, arg: String?): KNodePromise<String> =
         enqueueSerialized {
-            openDataChannel().thenCompose { channel ->
+            openDataChannel(bufferInbound = true).thenCompose { channel ->
                 sendCommandInternal(verb, arg).thenCompose { preReply ->
                     if (!preReply.isPreliminary && !preReply.isPositive) {
                         channel.cancel()
@@ -850,32 +932,16 @@ open class FtpClient(
                     channel.awaitSocket().thenCompose { dataSock ->
                         val dataDone = KNodePromise.withResolvers<String>(eventLoop)
                         val chunks = mutableListOf<KNodeBuffer>()
-                        var dDisp: KNodeDisposable? = null
-                        var eDisp: KNodeDisposable? = null
-                        var errDisp: KNodeDisposable? = null
-                        fun cleanup() {
-                            dDisp?.dispose()
-                            eDisp?.dispose()
-                            errDisp?.dispose()
-                        }
-                        dDisp = dataSock.onData { buf -> if (buf.length > 0) chunks.add(buf) }
-                        eDisp = dataSock.onEnd {
-                            cleanup()
-                            dataSock.dispose()
-                            val combined = if (chunks.isEmpty()) "" else KNodeBuffer.concat(chunks).toString(KNodeBufferEncoding.UTF8)
-                            dataDone.resolve(combined)
-                        }
-                        errDisp = dataSock.onError { err ->
-                            cleanup()
-                            dataSock.dispose()
-                            dataDone.reject(err)
-                        }
-                        if (dataSock.isEnded) {
-                            cleanup()
-                            dataSock.dispose()
-                            val combined = if (chunks.isEmpty()) "" else KNodeBuffer.concat(chunks).toString(KNodeBufferEncoding.UTF8)
-                            dataDone.resolve(combined)
-                        }
+                        consumeInboundDataChannel(
+                            channel = channel,
+                            dataSock = dataSock,
+                            onChunk = { buf -> if (buf.length > 0) chunks.add(buf) },
+                            onDone = {
+                                val combined = if (chunks.isEmpty()) "" else KNodeBuffer.concat(chunks).toString(KNodeBufferEncoding.UTF8)
+                                dataDone.resolve(combined)
+                            },
+                            onFail = { err -> dataDone.reject(err) }
+                        )
                         KNodePromise.all(listOf<KNodePromise<Any?>>(dataDone.promise, completionPromise)).then { results ->
                             val text = results[0] as String
                             val finalReply = results[1] as FtpReply
@@ -892,6 +958,7 @@ open class FtpClient(
         lock.withLock {
             controlSocket = sock
             connectedFlag = true
+            closeEmittedFlag = false
         }
         val d1 = sock.onData { buf ->
             try {
@@ -902,25 +969,49 @@ open class FtpClient(
                     deliverReply(reply)
                 }
             } catch (err: Throwable) {
-                rejectAllPending(err)
-                emit("error", err)
+                val ftpErr = err as? FtpException ?: FtpException("FTP control transport error: ${err.message ?: err}", cause = err)
+                rejectAllPending(ftpErr)
+                if (listenerCount("error") > 0) {
+                    emit("error", ftpErr)
+                }
             }
         }
         val d2 = sock.onError { err ->
-            rejectAllPending(err)
-            emit("error", err)
+            val ftpErr = err as? FtpException ?: FtpException("FTP control transport error: ${err.message ?: err}", cause = err)
+            rejectAllPending(ftpErr)
+            if (listenerCount("error") > 0) {
+                emit("error", ftpErr)
+            }
         }
         val d3 = sock.onEnd {
-            lock.withLock { connectedFlag = false }
+            lock.withLock {
+                connectedFlag = false
+                if (controlSocket === sock) controlSocket = null
+            }
             rejectAllPending(FtpException("FTP control connection closed by server"))
         }
         val d4 = sock.onClose {
-            lock.withLock { connectedFlag = false }
+            lock.withLock {
+                connectedFlag = false
+                if (controlSocket === sock) controlSocket = null
+            }
             rejectAllPending(FtpException("FTP control connection closed"))
-            emit("close")
+            emitCloseOnce()
         }
         lock.withLock {
             transportDisposables.addAll(listOf(d1, d2, d3, d4))
+        }
+    }
+
+    private fun emitCloseOnce() {
+        val shouldEmit = lock.withLock {
+            if (closeEmittedFlag) false else {
+                closeEmittedFlag = true
+                true
+            }
+        }
+        if (shouldEmit) {
+            emit("close")
         }
     }
 
@@ -934,12 +1025,22 @@ open class FtpClient(
     }
 
     private fun sendCommandInternal(verb: String, argument: String? = null): KNodePromise<FtpReply> {
-        val sock = lock.withLock { controlSocket }
+        val sock = lock.withLock { if (!connectedFlag) null else controlSocket }
             ?: return KNodePromise.reject(FtpException("FTP client is not connected"), eventLoop)
+        if (sock.isDisposed) {
+            return KNodePromise.reject(FtpException("FTP client is not connected"), eventLoop)
+        }
         val cmd = FtpCommand(verb, argument)
         emit("command", cmd)
         val wire = FtpControlCodec.encodeCommand(cmd)
-        sock.write(KNodeBuffer.wrap(wire))
+        try {
+            sock.write(KNodeBuffer.wrap(wire))
+        } catch (t: Throwable) {
+            return KNodePromise.reject(
+                t as? FtpException ?: FtpException("FTP send failed for $verb: ${t.message ?: t}", cause = t, command = verb),
+                eventLoop
+            )
+        }
         return awaitNextReply(cmd.canonicalVerb)
     }
 

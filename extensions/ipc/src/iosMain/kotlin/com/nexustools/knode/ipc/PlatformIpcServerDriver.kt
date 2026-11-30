@@ -12,7 +12,9 @@ internal actual class PlatformIpcServerDriver actual constructor() {
         runtimeDir: String,
         config: IpcConfig,
         onClientConnected: (IpcConnection) -> Unit
-    ): Boolean = false
+    ): Boolean {
+        throw KNodeUnsupportedCapabilityException("Desktop OS IPC servers are not supported on iOS.")
+    }
 
     actual fun startPromise(
         channelName: String,

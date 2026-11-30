@@ -38,7 +38,9 @@ class WebProcessBackend : KNodeProcessBackend {
         private val method: String
     ) : KNodeWritable {
         private val lock = KNodePlatformLock()
+        private val drainListeners = mutableListOf<() -> Unit>()
         private val finishListeners = mutableListOf<() -> Unit>()
+        private val errorListeners = mutableListOf<(Throwable) -> Unit>()
         private val closeListeners = mutableListOf<() -> Unit>()
         private var finished = false
         private var closed = false
@@ -61,21 +63,32 @@ class WebProcessBackend : KNodeProcessBackend {
 
         override fun write(buffer: KNodeBuffer): Boolean {
             if (!isWritable) {
-                throw KNodeUnsupportedCapabilityException("Cannot write to closed $method stream")
+                val err = KNodeUnsupportedCapabilityException("Cannot write to closed $method stream")
+                notifyError(err)
+                throw err
             }
             val text = buffer.toString(KNodeBufferEncoding.UTF8)
-            lock.withLock {
-                writtenBytes += buffer.length
-            }
             val consoleObj = WebPlatformBridge.consoleObject()
             if (consoleObj != null) {
                 val clean = if (text.endsWith('\n')) text.dropLast(1) else text
-                WebPlatformBridge.call1(consoleObj, method, WebPlatformBridge.fromString(clean))
+                try {
+                    WebPlatformBridge.call1(consoleObj, method, WebPlatformBridge.fromString(clean))
+                } catch (t: Throwable) {
+                    notifyError(t)
+                    throw t
+                }
+            }
+            lock.withLock {
+                writtenBytes += buffer.length
             }
             return true
         }
 
-        override fun flush(): KNodePromise<Unit> = KNodePromise.resolve(Unit)
+        override fun flush(): KNodePromise<Unit> {
+            val listeners = lock.withLock { drainListeners.toList() }
+            for (listener in listeners) listener()
+            return KNodePromise.resolve(Unit)
+        }
 
         override fun end(finalBuffer: KNodeBuffer?): KNodePromise<Unit> {
             if (finalBuffer != null && finalBuffer.length > 0) {
@@ -92,14 +105,20 @@ class WebProcessBackend : KNodeProcessBackend {
             return KNodePromise.resolve(Unit)
         }
 
-        override fun onDrain(listener: () -> Unit): KNodeDisposable = SimpleDisposable {}
+        override fun onDrain(listener: () -> Unit): KNodeDisposable {
+            lock.withLock { drainListeners.add(listener) }
+            return SimpleDisposable { lock.withLock { drainListeners.remove(listener) } }
+        }
 
         override fun onFinish(listener: () -> Unit): KNodeDisposable {
             lock.withLock { finishListeners.add(listener) }
             return SimpleDisposable { lock.withLock { finishListeners.remove(listener) } }
         }
 
-        override fun onError(listener: (Throwable) -> Unit): KNodeDisposable = SimpleDisposable {}
+        override fun onError(listener: (Throwable) -> Unit): KNodeDisposable {
+            lock.withLock { errorListeners.add(listener) }
+            return SimpleDisposable { lock.withLock { errorListeners.remove(listener) } }
+        }
 
         override fun onClose(listener: () -> Unit): KNodeDisposable {
             lock.withLock { closeListeners.add(listener) }
@@ -121,6 +140,11 @@ class WebProcessBackend : KNodeProcessBackend {
 
         override fun dispose() {
             close()
+        }
+
+        private fun notifyError(error: Throwable) {
+            val listeners = lock.withLock { errorListeners.toList() }
+            for (listener in listeners) listener(error)
         }
     }
 

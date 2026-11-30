@@ -80,8 +80,8 @@ internal class JvmZlibBackend : ZlibBackend {
             val chunk = ByteArray(maxOf(1024, options.chunkSize))
             while (!deflater.finished()) {
                 val n = deflater.deflate(chunk)
-                if (n == 0) break
-                out.write(chunk, 0, n)
+                if (n == 0 && deflater.needsInput()) break
+                if (n > 0) out.write(chunk, 0, n)
             }
             return out.toByteArray()
         } finally {

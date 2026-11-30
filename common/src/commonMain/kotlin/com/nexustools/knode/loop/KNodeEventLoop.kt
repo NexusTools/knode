@@ -3,20 +3,33 @@ package com.nexustools.knode.loop
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * Six-phase libuv-aligned event loop supporting `nextTick`, Promise microtasks,
  * ref/unref/refresh timers, pending callbacks, idle/prepare, poll, `setImmediate`,
- * close callbacks, `beforeExit`/`exit` lifecycle events, and pluggable callback dispatch.
+ * close callbacks, `beforeExit`/`exit` lifecycle events, pluggable callback dispatch,
+ * and optional coroutine auto-pumping.
  */
 class KNodeEventLoop(
     val hook: KNodeEventLoopHook = KNodeLoopPlatformSupport.createDefaultHook(),
-    callbackDispatcher: CoroutineDispatcher? = null
+    callbackDispatcher: CoroutineDispatcher? = null,
+    autoPump: Boolean = false
 ) {
+    private enum class RunnerState {
+        IDLE,
+        FOREGROUND,
+        AUTO_PUMPING,
+        HANDOFF_TO_FOREGROUND
+    }
+
     private class TimerEntry(
         override val id: Long,
         override val delayMs: Long,
@@ -91,6 +104,8 @@ class KNodeEventLoop(
     private val lock = KNodePlatformLock()
     private val waitSignal = KNodePlatformWaitSignal()
     private val asyncWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val handoffSignal = KNodePlatformWaitSignal()
+    private val handoffChannel = Channel<Unit>(Channel.CONFLATED)
 
     private val nextTickQueue = ArrayDeque<() -> Unit>()
     private val microtaskQueue = ArrayDeque<() -> Unit>()
@@ -107,29 +122,118 @@ class KNodeEventLoop(
     private var nextHandleId: Long = 1L
     private var nextTimerSeq: Long = 1L
     private var activeExternalRefs: Int = 0
-    private var runningFlag: Boolean = false
+    private var runnerState: RunnerState = RunnerState.IDLE
+    private var autoPumpEnabled: Boolean = autoPump
+    private var userWithCurrentDepth: Int = 0
+    private var activePumpGeneration: Long = 0L
+    private var inFlightPumpGeneration: Long = 0L
     private var stopRequested: Boolean = false
     private var exitCode: Int = 0
 
+    @Volatile
     var callbackDispatcher: CoroutineDispatcher = callbackDispatcher ?: hook.defaultDispatcher
+        set(value) {
+            var shouldLaunch = false
+            var generation = 0L
+            lock.withLock {
+                field = value
+                if (prepareAutoPumpLocked()) {
+                    shouldLaunch = true
+                    generation = activePumpGeneration
+                }
+            }
+            signalWakeUp()
+            if (shouldLaunch) {
+                launchAutoPump(generation, value)
+            }
+        }
+
+    @Volatile
     var uncaughtExceptionHandler: ((Throwable) -> Unit)? = null
 
+    @Volatile
     var currentPhase: KNodeEventLoopPhase? = null
         private set
 
     val isRunning: Boolean
-        get() = lock.withLock { runningFlag }
+        get() = lock.withLock { runnerState != RunnerState.IDLE }
+
+    val isAutoPumpEnabled: Boolean
+        get() = lock.withLock { autoPumpEnabled }
+
+    val isAutoPumping: Boolean
+        get() = lock.withLock { runnerState == RunnerState.AUTO_PUMPING }
 
     val isAlive: Boolean
         get() = lock.withLock { hasKeepAliveWorkLocked() }
 
+    fun setAutoPumpEnabled(enabled: Boolean) {
+        var shouldLaunch = false
+        var generation = 0L
+        var dispatcher: CoroutineDispatcher? = null
+        var shouldWake = false
+        lock.withLock {
+            if (autoPumpEnabled == enabled) {
+                if (enabled && prepareAutoPumpLocked()) {
+                    shouldLaunch = true
+                    generation = activePumpGeneration
+                    dispatcher = callbackDispatcher
+                }
+            } else {
+                autoPumpEnabled = enabled
+                if (enabled) {
+                    if (prepareAutoPumpLocked()) {
+                        shouldLaunch = true
+                        generation = activePumpGeneration
+                        dispatcher = callbackDispatcher
+                    }
+                } else if (runnerState == RunnerState.AUTO_PUMPING) {
+                    activePumpGeneration++
+                    runnerState = RunnerState.IDLE
+                    stopRequested = false
+                    shouldWake = true
+                }
+            }
+        }
+        if (shouldWake) {
+            signalWakeUp()
+        }
+        if (shouldLaunch) {
+            launchAutoPump(generation, dispatcher!!)
+        }
+    }
+
     fun <T> withCurrent(block: () -> T): T {
         val previous = KNodeLoopPlatformSupport.currentLoop()
+        val isUserFrame = KNodeLoopPlatformSupport.internalFrameDepth() == 0
+        if (isUserFrame) {
+            lock.withLock {
+                userWithCurrentDepth++
+            }
+        }
         KNodeLoopPlatformSupport.setCurrentLoop(this)
         try {
             return block()
         } finally {
             KNodeLoopPlatformSupport.setCurrentLoop(previous)
+            if (isUserFrame) {
+                var shouldLaunch = false
+                var generation = 0L
+                var dispatcher: CoroutineDispatcher? = null
+                lock.withLock {
+                    if (userWithCurrentDepth > 0) {
+                        userWithCurrentDepth--
+                    }
+                    if (userWithCurrentDepth == 0 && prepareAutoPumpLocked()) {
+                        shouldLaunch = true
+                        generation = activePumpGeneration
+                        dispatcher = callbackDispatcher
+                    }
+                }
+                if (shouldLaunch) {
+                    launchAutoPump(generation, dispatcher!!)
+                }
+            }
         }
     }
 
@@ -151,23 +255,21 @@ class KNodeEventLoop(
     }
 
     fun nextTick(callback: () -> Unit) {
-        lock.withLock {
+        enqueueAndWake {
             nextTickQueue.addLast(callback)
         }
-        signalWakeUp()
     }
 
     fun enqueueMicrotask(callback: () -> Unit) {
-        lock.withLock {
+        enqueueAndWake {
             microtaskQueue.addLast(callback)
         }
-        signalWakeUp()
     }
 
     fun setTimeout(delayMs: Long = 0L, callback: () -> Unit): KNodeTimerHandle {
         val cleanDelay = delayMs.coerceAtLeast(0L)
         val deadline = hook.monotonicNanos() + cleanDelay * 1_000_000L
-        val entry = lock.withLock {
+        return enqueueAndWakeResult {
             val created = TimerEntry(
                 id = nextHandleId++,
                 delayMs = cleanDelay,
@@ -180,14 +282,12 @@ class KNodeEventLoop(
             timers.add(created)
             created
         }
-        signalWakeUp()
-        return entry
     }
 
     fun setInterval(intervalMs: Long, callback: () -> Unit): KNodeTimerHandle {
         val cleanInterval = intervalMs.coerceAtLeast(1L)
         val deadline = hook.monotonicNanos() + cleanInterval * 1_000_000L
-        val entry = lock.withLock {
+        return enqueueAndWakeResult {
             val created = TimerEntry(
                 id = nextHandleId++,
                 delayMs = cleanInterval,
@@ -200,62 +300,50 @@ class KNodeEventLoop(
             timers.add(created)
             created
         }
-        signalWakeUp()
-        return entry
     }
 
-    fun setImmediate(callback: () -> Unit): KNodeImmediateHandle {
-        val entry = lock.withLock {
-            val created = ImmediateEntry(
-                id = nextHandleId++,
-                callback = callback,
-                loop = this
-            )
-            immediateQueue.addLast(created)
-            created
-        }
-        signalWakeUp()
-        return entry
+    fun setImmediate(callback: () -> Unit): KNodeImmediateHandle = enqueueAndWakeResult {
+        val created = ImmediateEntry(
+            id = nextHandleId++,
+            callback = callback,
+            loop = this
+        )
+        immediateQueue.addLast(created)
+        created
     }
 
     fun enqueuePendingCallback(callback: () -> Unit) {
-        lock.withLock {
+        enqueueAndWake {
             pendingCallbacks.addLast(callback)
         }
-        signalWakeUp()
     }
 
     fun enqueueIdlePrepare(callback: () -> Unit) {
-        lock.withLock {
+        enqueueAndWake {
             idlePrepareCallbacks.addLast(callback)
         }
-        signalWakeUp()
     }
 
     fun enqueuePollCallback(callback: () -> Unit) {
-        lock.withLock {
+        enqueueAndWake {
             pollCallbacks.addLast(callback)
         }
-        signalWakeUp()
     }
 
-    fun addPollWatcher(watcher: () -> Boolean): KNodeDisposable = lock.withLock {
+    fun addPollWatcher(watcher: () -> Boolean): KNodeDisposable = enqueueAndWakeResult {
         val entry = PollWatcherEntry(nextHandleId++, watcher, this)
         pollWatchers.add(entry)
         entry
     }
 
     fun enqueueCloseCallback(callback: () -> Unit) {
-        lock.withLock {
+        enqueueAndWake {
             closeCallbacks.addLast(callback)
         }
-        signalWakeUp()
     }
 
-    fun addRef(): Int {
-        val count = lock.withLock { ++activeExternalRefs }
-        signalWakeUp()
-        return count
+    fun addRef(): Int = enqueueAndWakeResult {
+        ++activeExternalRefs
     }
 
     fun removeRef(): Int {
@@ -280,13 +368,15 @@ class KNodeEventLoop(
     fun stop(exitCode: Int = 0) {
         lock.withLock {
             this.exitCode = exitCode
-            stopRequested = true
+            if (runnerState != RunnerState.IDLE) {
+                stopRequested = true
+            }
         }
         signalWakeUp()
     }
 
     fun drainMicrotasks() {
-        withCurrent {
+        withCurrentInternal {
             drainNextTickAndMicrotasks()
         }
     }
@@ -309,18 +399,29 @@ class KNodeEventLoop(
         }
     }
 
-    fun runOnce(): Boolean = withCurrent {
-        executeSingleTick()
-        lock.withLock { hasKeepAliveWorkLocked() }
+    fun runOnce(): Boolean {
+        val isReentrant = KNodeLoopPlatformSupport.currentLoop() === this &&
+            KNodeLoopPlatformSupport.internalFrameDepth() > 0
+        if (isReentrant) {
+            executeSingleTick()
+            return lock.withLock { hasKeepAliveWorkLocked() }
+        }
+        acquireForegroundBlocking(clearStop = false)
+        return try {
+            withCurrentInternal {
+                executeSingleTick()
+                lock.withLock { hasKeepAliveWorkLocked() }
+            }
+        } finally {
+            val shouldRestart = lock.withLock { !stopRequested }
+            releaseForeground(restartAutoPumpIfNeeded = shouldRestart, clearStop = false)
+        }
     }
 
     fun run(): Int {
-        lock.withLock {
-            runningFlag = true
-            stopRequested = false
-        }
+        acquireForegroundBlocking(clearStop = true)
         return try {
-            withCurrent {
+            withCurrentInternal {
                 while (true) {
                     if (lock.withLock { stopRequested }) break
                     executeSingleTick()
@@ -340,26 +441,20 @@ class KNodeEventLoop(
                 lock.withLock { exitCode }
             }
         } finally {
-            lock.withLock {
-                runningFlag = false
-                currentPhase = null
-            }
+            releaseForeground(restartAutoPumpIfNeeded = false, clearStop = true)
         }
     }
 
     suspend fun runAsync(): Int {
-        lock.withLock {
-            runningFlag = true
-            stopRequested = false
-        }
+        acquireForegroundSuspending(clearStop = true)
         return try {
             while (true) {
                 if (lock.withLock { stopRequested }) break
-                withCurrent {
+                withCurrentInternal {
                     executeSingleTick()
                 }
                 if (lock.withLock { stopRequested }) break
-                val shouldBreak = withCurrent {
+                val shouldBreak = withCurrentInternal {
                     if (!lock.withLock { hasKeepAliveWorkLocked() }) {
                         emitBeforeExit()
                         lock.withLock { stopRequested || !hasKeepAliveWorkLocked() }
@@ -368,7 +463,7 @@ class KNodeEventLoop(
                     }
                 }
                 if (shouldBreak) break
-                val waitMs = computePollWaitMs()
+                val waitMs = computePollWaitMsAsync()
                 if (waitMs < 0L) {
                     asyncWakeChannel.receive()
                 } else if (waitMs > 0L) {
@@ -377,15 +472,318 @@ class KNodeEventLoop(
                     }
                 }
             }
-            withCurrent {
+            withCurrentInternal {
                 emitExit()
             }
             lock.withLock { exitCode }
         } finally {
-            lock.withLock {
-                runningFlag = false
-                currentPhase = null
+            releaseForeground(restartAutoPumpIfNeeded = false, clearStop = true)
+        }
+    }
+
+    private inline fun <T> withCurrentInternal(block: () -> T): T {
+        val previous = KNodeLoopPlatformSupport.currentLoop()
+        val prevDepth = KNodeLoopPlatformSupport.internalFrameDepth()
+        KNodeLoopPlatformSupport.setCurrentLoop(this)
+        KNodeLoopPlatformSupport.setInternalFrameDepth(prevDepth + 1)
+        try {
+            return block()
+        } finally {
+            KNodeLoopPlatformSupport.setInternalFrameDepth(prevDepth)
+            KNodeLoopPlatformSupport.setCurrentLoop(previous)
+        }
+    }
+
+    private inline fun enqueueAndWake(crossinline mutate: () -> Unit) {
+        var shouldLaunch = false
+        var generation = 0L
+        var dispatcher: CoroutineDispatcher? = null
+        lock.withLock {
+            mutate()
+            if (prepareAutoPumpLocked()) {
+                shouldLaunch = true
+                generation = activePumpGeneration
+                dispatcher = callbackDispatcher
             }
+        }
+        signalWakeUp()
+        if (shouldLaunch) {
+            launchAutoPump(generation, dispatcher!!)
+        }
+    }
+
+    private inline fun <R> enqueueAndWakeResult(crossinline mutate: () -> R): R {
+        var shouldLaunch = false
+        var generation = 0L
+        var dispatcher: CoroutineDispatcher? = null
+        val result = lock.withLock {
+            val produced = mutate()
+            if (prepareAutoPumpLocked()) {
+                shouldLaunch = true
+                generation = activePumpGeneration
+                dispatcher = callbackDispatcher
+            }
+            produced
+        }
+        signalWakeUp()
+        if (shouldLaunch) {
+            launchAutoPump(generation, dispatcher!!)
+        }
+        return result
+    }
+
+    private fun prepareAutoPumpLocked(): Boolean {
+        if (!autoPumpEnabled) return false
+        if (userWithCurrentDepth > 0) return false
+        if (runnerState != RunnerState.IDLE) return false
+        if (inFlightPumpGeneration != 0L) return false
+        if (!hasKeepAliveWorkLocked()) return false
+        runnerState = RunnerState.AUTO_PUMPING
+        stopRequested = false
+        activePumpGeneration++
+        return true
+    }
+
+    private fun launchAutoPump(generation: Long, dispatcher: CoroutineDispatcher) {
+        try {
+            CoroutineScope(SupervisorJob() + dispatcher).launch {
+                runAutoPumpLoop(generation, dispatcher)
+            }
+        } catch (t: Throwable) {
+            val handler = lock.withLock {
+                if (runnerState == RunnerState.AUTO_PUMPING && activePumpGeneration == generation) {
+                    runnerState = RunnerState.IDLE
+                }
+                handoffSignal.signal()
+                handoffChannel.trySend(Unit)
+                uncaughtExceptionHandler
+            }
+            if (handler != null) {
+                handler(t)
+            } else {
+                throw t
+            }
+        }
+    }
+
+    private suspend fun runAutoPumpLoop(
+        initialGeneration: Long,
+        initialDispatcher: CoroutineDispatcher
+    ) {
+        val boundDispatcher = initialDispatcher
+        while (true) {
+            val currentDispatcher = callbackDispatcher
+            if (currentDispatcher !== boundDispatcher) {
+                val shouldHandOff = lock.withLock {
+                    runnerState == RunnerState.AUTO_PUMPING && activePumpGeneration == initialGeneration
+                }
+                if (shouldHandOff) {
+                    launchAutoPump(initialGeneration, currentDispatcher)
+                }
+                return
+            }
+
+            val canRunTick = lock.withLock {
+                if (runnerState != RunnerState.AUTO_PUMPING || activePumpGeneration != initialGeneration) {
+                    false
+                } else if (stopRequested || !autoPumpEnabled || !hasKeepAliveWorkLocked()) {
+                    runnerState = RunnerState.IDLE
+                    stopRequested = false
+                    false
+                } else {
+                    inFlightPumpGeneration = initialGeneration
+                    true
+                }
+            }
+            if (!canRunTick) {
+                handoffSignal.signal()
+                handoffChannel.trySend(Unit)
+                return
+            }
+
+            var tickThrew = false
+            try {
+                withCurrentInternal {
+                    executeSingleTick()
+                }
+            } catch (t: Throwable) {
+                tickThrew = true
+                throw t
+            } finally {
+                var shouldRestart = false
+                var nextGen = 0L
+                var nextDisp: CoroutineDispatcher? = null
+                lock.withLock {
+                    if (inFlightPumpGeneration == initialGeneration) {
+                        inFlightPumpGeneration = 0L
+                    }
+                    if (tickThrew && runnerState == RunnerState.AUTO_PUMPING && activePumpGeneration == initialGeneration) {
+                        runnerState = RunnerState.IDLE
+                    }
+                    if (runnerState == RunnerState.IDLE && prepareAutoPumpLocked()) {
+                        shouldRestart = true
+                        nextGen = activePumpGeneration
+                        nextDisp = callbackDispatcher
+                    }
+                }
+                handoffSignal.signal()
+                handoffChannel.trySend(Unit)
+                if (shouldRestart) {
+                    launchAutoPump(nextGen, nextDisp!!)
+                }
+            }
+
+            val waitMs = lock.withLock {
+                if (runnerState != RunnerState.AUTO_PUMPING || activePumpGeneration != initialGeneration) {
+                    return@withLock Long.MIN_VALUE
+                }
+                if (stopRequested || !autoPumpEnabled || !hasKeepAliveWorkLocked()) {
+                    runnerState = RunnerState.IDLE
+                    stopRequested = false
+                    return@withLock Long.MIN_VALUE
+                }
+                drainAsyncWakeChannelLocked()
+                computePollWaitMsLocked()
+            }
+            if (waitMs == Long.MIN_VALUE) {
+                handoffSignal.signal()
+                handoffChannel.trySend(Unit)
+                return
+            }
+            if (waitMs < 0L) {
+                asyncWakeChannel.receive()
+            } else if (waitMs > 0L) {
+                withTimeoutOrNull(waitMs) {
+                    asyncWakeChannel.receive()
+                }
+            }
+        }
+    }
+
+    private fun acquireForegroundBlocking(clearStop: Boolean) {
+        while (true) {
+            var wakePump = false
+            val acquired = lock.withLock {
+                when (runnerState) {
+                    RunnerState.IDLE,
+                    RunnerState.HANDOFF_TO_FOREGROUND -> {
+                        if (inFlightPumpGeneration == 0L) {
+                            runnerState = RunnerState.FOREGROUND
+                            if (clearStop) stopRequested = false
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    RunnerState.AUTO_PUMPING -> {
+                        runnerState = RunnerState.HANDOFF_TO_FOREGROUND
+                        activePumpGeneration++
+                        wakePump = true
+                        if (inFlightPumpGeneration == 0L) {
+                            runnerState = RunnerState.FOREGROUND
+                            if (clearStop) stopRequested = false
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    RunnerState.FOREGROUND -> false
+                }
+            }
+            if (wakePump) {
+                signalWakeUp()
+            }
+            if (acquired) return
+            handoffSignal.awaitMillis(50L)
+        }
+    }
+
+    private suspend fun acquireForegroundSuspending(clearStop: Boolean) {
+        var initiatedHandoff = false
+        try {
+            while (true) {
+                var wakePump = false
+                val acquired = lock.withLock {
+                    when (runnerState) {
+                        RunnerState.IDLE,
+                        RunnerState.HANDOFF_TO_FOREGROUND -> {
+                            if (inFlightPumpGeneration == 0L) {
+                                runnerState = RunnerState.FOREGROUND
+                                if (clearStop) stopRequested = false
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        RunnerState.AUTO_PUMPING -> {
+                            runnerState = RunnerState.HANDOFF_TO_FOREGROUND
+                            activePumpGeneration++
+                            initiatedHandoff = true
+                            wakePump = true
+                            if (inFlightPumpGeneration == 0L) {
+                                runnerState = RunnerState.FOREGROUND
+                                if (clearStop) stopRequested = false
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        RunnerState.FOREGROUND -> false
+                    }
+                }
+                if (wakePump) {
+                    signalWakeUp()
+                }
+                if (acquired) return
+                handoffChannel.receive()
+            }
+        } catch (t: Throwable) {
+            if (initiatedHandoff) {
+                var shouldLaunch = false
+                var gen = 0L
+                var disp: CoroutineDispatcher? = null
+                lock.withLock {
+                    if (runnerState == RunnerState.HANDOFF_TO_FOREGROUND) {
+                        runnerState = RunnerState.IDLE
+                        if (prepareAutoPumpLocked()) {
+                            shouldLaunch = true
+                            gen = activePumpGeneration
+                            disp = callbackDispatcher
+                        }
+                    }
+                }
+                handoffSignal.signal()
+                handoffChannel.trySend(Unit)
+                if (shouldLaunch) {
+                    launchAutoPump(gen, disp!!)
+                }
+            }
+            throw t
+        }
+    }
+
+    private fun releaseForeground(restartAutoPumpIfNeeded: Boolean, clearStop: Boolean) {
+        var shouldLaunch = false
+        var generation = 0L
+        var dispatcher: CoroutineDispatcher? = null
+        lock.withLock {
+            currentPhase = null
+            if (clearStop) {
+                stopRequested = false
+            }
+            if (runnerState == RunnerState.FOREGROUND) {
+                runnerState = RunnerState.IDLE
+            }
+            if (restartAutoPumpIfNeeded && prepareAutoPumpLocked()) {
+                shouldLaunch = true
+                generation = activePumpGeneration
+                dispatcher = callbackDispatcher
+            }
+        }
+        handoffSignal.signal()
+        handoffChannel.trySend(Unit)
+        if (shouldLaunch) {
+            launchAutoPump(generation, dispatcher!!)
         }
     }
 
@@ -545,41 +943,54 @@ class KNodeEventLoop(
         }
     }
 
-    private fun computePollWaitMs(): Long {
+    private fun computePollWaitMs(): Long = lock.withLock {
+        computePollWaitMsLocked()
+    }
+
+    private fun computePollWaitMsAsync(): Long = lock.withLock {
+        drainAsyncWakeChannelLocked()
+        computePollWaitMsLocked()
+    }
+
+    private fun drainAsyncWakeChannelLocked() {
+        while (asyncWakeChannel.tryReceive().isSuccess) {
+            // Drain stale wake signals inside lock so subsequent state mutations are not missed.
+        }
+    }
+
+    private fun computePollWaitMsLocked(): Long {
         val now = hook.monotonicNanos()
-        return lock.withLock {
-            if (stopRequested) return@withLock 0L
-            if (nextTickQueue.isNotEmpty() ||
-                microtaskQueue.isNotEmpty() ||
-                pendingCallbacks.isNotEmpty() ||
-                idlePrepareCallbacks.isNotEmpty() ||
-                pollCallbacks.isNotEmpty() ||
-                immediateQueue.any { !it.isCancelled } ||
-                closeCallbacks.isNotEmpty()
-            ) {
-                return@withLock 0L
-            }
-            var earliest: Long? = null
-            for (timer in timers) {
-                if (timer.active && !timer.isCancelled) {
-                    if (timer.deadlineNanos <= now) {
-                        return@withLock 0L
-                    }
-                    val current = earliest
-                    if (current == null || timer.deadlineNanos < current) {
-                        earliest = timer.deadlineNanos
-                    }
+        if (stopRequested) return 0L
+        if (nextTickQueue.isNotEmpty() ||
+            microtaskQueue.isNotEmpty() ||
+            pendingCallbacks.isNotEmpty() ||
+            idlePrepareCallbacks.isNotEmpty() ||
+            pollCallbacks.isNotEmpty() ||
+            immediateQueue.any { !it.isCancelled } ||
+            closeCallbacks.isNotEmpty()
+        ) {
+            return 0L
+        }
+        var earliest: Long? = null
+        for (timer in timers) {
+            if (timer.active && !timer.isCancelled) {
+                if (timer.deadlineNanos <= now) {
+                    return 0L
+                }
+                val current = earliest
+                if (current == null || timer.deadlineNanos < current) {
+                    earliest = timer.deadlineNanos
                 }
             }
-            if (earliest != null) {
-                val deltaNanos = earliest - now
-                return@withLock maxOf(1L, (deltaNanos + 999_999L) / 1_000_000L)
-            }
-            if (activeExternalRefs > 0 || pollWatchers.any { !it.isDisposed }) {
-                return@withLock -1L
-            }
-            0L
         }
+        if (earliest != null) {
+            val deltaNanos = earliest - now
+            return maxOf(1L, (deltaNanos + 999_999L) / 1_000_000L)
+        }
+        if (activeExternalRefs > 0 || pollWatchers.any { !it.isDisposed }) {
+            return -1L
+        }
+        return 0L
     }
 
     private fun hasKeepAliveWorkLocked(): Boolean {
@@ -600,16 +1011,22 @@ class KNodeEventLoop(
     }
 
     private fun updateTimerRef(entry: TimerEntry, ref: Boolean): KNodeTimerHandle {
-        lock.withLock {
-            entry.isRef = ref
+        if (ref) {
+            enqueueAndWake {
+                entry.isRef = true
+            }
+        } else {
+            lock.withLock {
+                entry.isRef = false
+            }
+            signalWakeUp()
         }
-        signalWakeUp()
         return entry
     }
 
     private fun refreshTimer(entry: TimerEntry): KNodeTimerHandle {
         val now = hook.monotonicNanos()
-        lock.withLock {
+        enqueueAndWake {
             if (!entry.isCancelled) {
                 entry.deadlineNanos = now + entry.delayMs * 1_000_000L
                 entry.sequence = nextTimerSeq++
@@ -619,7 +1036,6 @@ class KNodeEventLoop(
                 }
             }
         }
-        signalWakeUp()
         return entry
     }
 
@@ -633,10 +1049,16 @@ class KNodeEventLoop(
     }
 
     private fun updateImmediateRef(entry: ImmediateEntry, ref: Boolean): KNodeImmediateHandle {
-        lock.withLock {
-            entry.isRef = ref
+        if (ref) {
+            enqueueAndWake {
+                entry.isRef = true
+            }
+        } else {
+            lock.withLock {
+                entry.isRef = false
+            }
+            signalWakeUp()
         }
-        signalWakeUp()
         return entry
     }
 
@@ -688,7 +1110,7 @@ class KNodeEventLoop(
     }
 
     companion object {
-        val default: KNodeEventLoop by lazy { KNodeEventLoop() }
+        val default: KNodeEventLoop by lazy { KNodeEventLoop(autoPump = true) }
 
         fun currentOrNull(): KNodeEventLoop? = KNodeLoopPlatformSupport.currentLoop()
 

@@ -30,6 +30,9 @@ internal class ZlibTransformStream(
     private var finishedFlag = false
     private var disposedFlag = false
     private var drainScheduled = false
+    private var flushedInput = false
+    private var pendingFlush: KNodePromise<Unit>? = null
+    private var failureError: Throwable? = null
     private var bufferedInputBytes = 0
     private var bytesReadCount = 0L
     private var bytesWrittenCount = 0L
@@ -130,10 +133,98 @@ internal class ZlibTransformStream(
     override fun write(text: String, encoding: KNodeBufferEncoding): Boolean =
         write(KNodeBuffer.from(text, encoding))
 
-    override fun flush(): KNodePromise<Unit> = KNodePromise.resolve(Unit)
+    override fun flush(): KNodePromise<Unit> {
+        var destroyed = false
+        var empty = false
+        var combined = ByteArray(0)
+        var hadDrain = false
+        var priorFlush: KNodePromise<Unit>? = null
+        lock.withLock {
+            if (disposedFlag || finishedFlag) {
+                destroyed = true
+            } else if (inputChunks.isEmpty()) {
+                empty = true
+                priorFlush = pendingFlush
+            } else {
+                combined = mergeChunks(inputChunks)
+                inputChunks.clear()
+                bufferedInputBytes = 0
+                flushedInput = true
+                hadDrain = drainScheduled
+                drainScheduled = false
+                priorFlush = pendingFlush
+            }
+        }
+        if (destroyed) {
+            return KNodePromise.reject(
+                KNodeException("Zlib transform stream is destroyed", code = "ERR_STREAM_DESTROYED")
+            )
+        }
+        if (empty) {
+            return priorFlush ?: KNodePromise.resolve(Unit)
+        }
+
+        fun runFlush(): KNodePromise<Unit> {
+            return asyncProcessor(KNodeBuffer.from(combined)).then { out ->
+                val emitChunk = if (out.length > 0) out else null
+                val (directEmit, emitDrain) = lock.withLock {
+                    if (disposedFlag) {
+                        false to false
+                    } else {
+                        if (emitChunk != null) {
+                            bytesReadCount += emitChunk.length.toLong()
+                        }
+                        val direct = emitChunk != null && listenerCount("data") > 0 && !pausedFlag
+                        if (emitChunk != null && !direct) {
+                            outputQueue.addLast(emitChunk)
+                        }
+                        direct to (hadDrain && !finishedFlag)
+                    }
+                }
+                if (directEmit && emitChunk != null) {
+                    emit("data", emitChunk)
+                }
+                if (emitDrain) {
+                    emit("drain")
+                }
+                Unit
+            }.catchError { err ->
+                lock.withLock {
+                    failureError = err
+                }
+                emit("error", err)
+                throw err
+            }
+        }
+
+        val currentFlush = priorFlush?.thenCompose(
+            onFulfilled = { runFlush() },
+            onRejected = { runFlush() }
+        ) ?: runFlush()
+        lock.withLock {
+            pendingFlush = currentFlush
+        }
+        currentFlush.then(
+            onFulfilled = {
+                lock.withLock {
+                    if (pendingFlush === currentFlush) {
+                        pendingFlush = null
+                    }
+                }
+            },
+            onRejected = {
+                lock.withLock {
+                    if (pendingFlush === currentFlush) {
+                        pendingFlush = null
+                    }
+                }
+            }
+        )
+        return currentFlush
+    }
 
     override fun end(finalBuffer: KNodeBuffer?): KNodePromise<Unit> {
-        val combined = lock.withLock {
+        val (combined, alreadyFlushed, priorFlush) = lock.withLock {
             if (disposedFlag) throw KNodeException("Stream is disposed", code = "ERR_STREAM_DESTROYED")
             if (finalBuffer != null && finalBuffer.length > 0) {
                 inputChunks.add(finalBuffer.toByteArray())
@@ -143,30 +234,67 @@ internal class ZlibTransformStream(
             inputChunks.clear()
             bufferedInputBytes = 0
             finishedFlag = true
-            merged
+            Triple(merged, flushedInput, pendingFlush)
         }
-        return asyncProcessor(KNodeBuffer.from(combined)).then { out ->
-            val emitChunk = if (out.length > 0) out else null
-            val hasDataListeners = lock.withLock {
-                if (emitChunk != null) {
-                    bytesReadCount += emitChunk.length.toLong()
+
+        fun processEnd(): KNodePromise<Unit> {
+            if (combined.isEmpty() && alreadyFlushed) {
+                val shouldEmit = lock.withLock {
+                    if (disposedFlag) {
+                        false
+                    } else {
+                        endedFlag = true
+                        true
+                    }
                 }
-                listenerCount("data") > 0 && !pausedFlag
+                if (shouldEmit) {
+                    emit("finish")
+                    emit("end")
+                }
+                return KNodePromise.resolve(Unit)
             }
-            if (emitChunk != null) {
-                if (hasDataListeners) {
+            return asyncProcessor(KNodeBuffer.from(combined)).then { out ->
+                val emitChunk = if (out.length > 0) out else null
+                val (directEmit, emitLifecycle) = lock.withLock {
+                    if (disposedFlag) {
+                        false to false
+                    } else {
+                        if (emitChunk != null) {
+                            bytesReadCount += emitChunk.length.toLong()
+                        }
+                        val direct = emitChunk != null && listenerCount("data") > 0 && !pausedFlag
+                        if (emitChunk != null && !direct) {
+                            outputQueue.addLast(emitChunk)
+                        }
+                        endedFlag = true
+                        direct to true
+                    }
+                }
+                if (directEmit && emitChunk != null) {
                     emit("data", emitChunk)
-                } else {
-                    lock.withLock { outputQueue.addLast(emitChunk) }
                 }
+                if (emitLifecycle) {
+                    emit("finish")
+                    emit("end")
+                }
+                Unit
+            }.catchError { err ->
+                lock.withLock {
+                    failureError = err
+                    endedFlag = true
+                }
+                emit("error", err)
+                throw err
             }
-            lock.withLock { endedFlag = true }
-            emit("finish")
-            emit("end")
-            Unit
-        }.catchError { err ->
-            emit("error", err)
-            throw err
+        }
+
+        return if (priorFlush != null) {
+            priorFlush.thenCompose(
+                onFulfilled = { processEnd() },
+                onRejected = { err -> KNodePromise.reject(err) }
+            )
+        } else {
+            processEnd()
         }
     }
 
@@ -178,19 +306,24 @@ internal class ZlibTransformStream(
     }
 
     override fun readAll(): KNodePromise<KNodeBuffer> {
-        val buffered = lock.withLock {
+        val (buffered, alreadyEnded, err) = lock.withLock {
             val all = outputQueue.toList()
             outputQueue.clear()
-            all
-        }
-        if (lock.withLock { endedFlag }) {
-            return KNodePromise.resolve(
-                if (buffered.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(buffered)
-            )
+            Triple(all, endedFlag, failureError)
         }
         val loop = KNodeEventLoop.current()
+        if (err != null) {
+            return KNodePromise.reject(err, loop)
+        }
+        if (alreadyEnded) {
+            return KNodePromise.resolve(
+                if (buffered.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(buffered),
+                loop
+            )
+        }
         val resolvers = KNodePromise.withResolvers<KNodeBuffer>(loop)
         val collected = buffered.toMutableList()
+        var settled = false
         var dataDisp: KNodeDisposable? = null
         var endDisp: KNodeDisposable? = null
         var errDisp: KNodeDisposable? = null
@@ -199,14 +332,66 @@ internal class ZlibTransformStream(
             endDisp?.dispose()
             errDisp?.dispose()
         }
-        dataDisp = onData { chunk -> collected.add(chunk) }
-        endDisp = onEnd {
-            cleanup()
-            resolvers.resolve(if (collected.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(collected))
+        dataDisp = onData { chunk ->
+            lock.withLock {
+                if (!settled) {
+                    collected.add(chunk)
+                }
+            }
         }
-        errDisp = onError { err ->
+        endDisp = onEnd {
+            val result = lock.withLock {
+                if (settled) null else {
+                    settled = true
+                    while (outputQueue.isNotEmpty()) {
+                        collected.add(outputQueue.removeFirst())
+                    }
+                    if (collected.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(collected)
+                }
+            }
+            if (result != null) {
+                cleanup()
+                resolvers.resolve(result)
+            }
+        }
+        errDisp = onError { asyncErr ->
+            val shouldReject = lock.withLock {
+                if (settled) false else {
+                    settled = true
+                    true
+                }
+            }
+            if (shouldReject) {
+                cleanup()
+                resolvers.reject(asyncErr)
+            }
+        }
+        val (lateErr, lateResult) = lock.withLock {
+            if (settled) {
+                null to null
+            } else if (failureError != null) {
+                settled = true
+                failureError to null
+            } else if (endedFlag) {
+                settled = true
+                while (outputQueue.isNotEmpty()) {
+                    collected.add(outputQueue.removeFirst())
+                }
+                val buf = if (collected.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(collected)
+                null to buf
+            } else {
+                null to null
+            }
+        }
+        if (lateErr != null) {
             cleanup()
-            resolvers.reject(err)
+            resolvers.reject(lateErr)
+            return resolvers.promise
+        }
+        if (lateResult != null) {
+            cleanup()
+            resolvers.resolve(lateResult)
+            return resolvers.promise
         }
         resume()
         return resolvers.promise

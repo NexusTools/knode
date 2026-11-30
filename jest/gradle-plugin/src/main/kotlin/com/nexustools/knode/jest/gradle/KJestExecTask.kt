@@ -13,6 +13,7 @@ import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.InputFile
 import org.gradle.api.tasks.Optional
+import org.gradle.api.tasks.OutputFile
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
@@ -21,9 +22,11 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.net.URLEncoder
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.ZipFile
 import javax.inject.Inject
 
 /**
@@ -66,6 +69,18 @@ abstract class KJestExecTask : DefaultTask() {
     @get:Optional
     abstract val workingDirPath: Property<String>
 
+    @get:Input
+    @get:Optional
+    abstract val extraJvmArgs: ListProperty<String>
+
+    @get:Classpath
+    @get:Optional
+    abstract val jacocoAgentFiles: ConfigurableFileCollection
+
+    @get:OutputFile
+    @get:Optional
+    abstract val jacocoExecFile: RegularFileProperty
+
     @TaskAction
     fun executeTests() {
         val args = cliArgs.getOrElse(emptyList())
@@ -82,6 +97,8 @@ abstract class KJestExecTask : DefaultTask() {
         val mainCls = mainClassName.orNull
             ?: throw GradleException("mainClassName is required for JVM kjest execution")
         val workDir = workingDirPath.orNull?.let { File(it) }
+        val resolvedAgentArg = resolveJacocoJvmArg()
+        val extraArgs = extraJvmArgs.getOrElse(emptyList())
         execOperations.javaexec {
             classpath = jvmClasspath
             mainClass.set(mainCls)
@@ -95,10 +112,39 @@ abstract class KJestExecTask : DefaultTask() {
                     "--add-opens=java.base/java.net=ALL-UNNAMED"
                 )
             }
+            if (resolvedAgentArg != null) {
+                jvmArgs(resolvedAgentArg)
+            }
+            if (extraArgs.isNotEmpty()) {
+                jvmArgs(extraArgs)
+            }
             if (workDir != null) {
                 workingDir = workDir
             }
         }
+    }
+
+    private fun resolveJacocoJvmArg(): String? {
+        val execOut = jacocoExecFile.orNull?.asFile ?: return null
+        val agentArchive = jacocoAgentFiles.files.firstOrNull { it.isFile } ?: return null
+        execOut.parentFile?.mkdirs()
+        if (execOut.exists()) {
+            execOut.delete()
+        }
+        val agentJar = ZipFile(agentArchive).use { zip ->
+            val entry = zip.getEntry("jacocoagent.jar")
+            if (entry != null) {
+                temporaryDir.mkdirs()
+                val extracted = File(temporaryDir, "jacocoagent.jar")
+                zip.getInputStream(entry).use { input ->
+                    Files.copy(input, extracted.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                }
+                extracted
+            } else {
+                agentArchive
+            }
+        }
+        return "-javaagent:${agentJar.absolutePath}=destfile=${execOut.absolutePath},append=false"
     }
 
     private fun runNative(args: List<String>) {

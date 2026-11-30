@@ -16,8 +16,8 @@ import com.nexustools.knode.modules.net.KNodeNet
 import com.nexustools.knode.modules.stream.Duplex
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
+import com.nexustools.knode.runtime.knodeBlockingIoDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -29,7 +29,7 @@ open class TLSSocket(
     allowHalfOpen: Boolean = false
 ) : Duplex(KNodeStreamOptions(autoDestroy = false), allowHalfOpen = allowHalfOpen), KNodeTlsSocket {
     private val socketLock = KNodePlatformLock()
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val ioScope = CoroutineScope(SupervisorJob() + knodeBlockingIoDispatcher)
     private var ownerLoop: KNodeEventLoop = KNodeEventLoop.current()
     private var backendRef: TlsPlatformBackend? = null
     private var transport: TlsTransportConnection? = null
@@ -44,7 +44,10 @@ open class TLSSocket(
     private var writingActive = false
     private var shutdownPending = false
 
-    internal constructor(accepted: TlsTransportConnection) : this(allowHalfOpen = false) {
+    internal constructor(
+        accepted: TlsTransportConnection,
+        allowHalfOpen: Boolean = false
+    ) : this(allowHalfOpen = allowHalfOpen) {
         transport = accepted
         acquireLoopRef()
         startReadLoop()
@@ -163,7 +166,7 @@ open class TLSSocket(
             reffedFlag = true
             if (!destroyedFlag && !activeRefHeld) {
                 activeRefHeld = true
-                KNodeEventLoop.current().addRef()
+                ownerLoop.addRef()
             }
         }
         return this
@@ -174,7 +177,7 @@ open class TLSSocket(
             reffedFlag = false
             if (activeRefHeld) {
                 activeRefHeld = false
-                KNodeEventLoop.current().removeRef()
+                ownerLoop.removeRef()
             }
         }
         return this
@@ -253,8 +256,14 @@ open class TLSSocket(
                 if (pendingWrites.isEmpty() && !writingActive) transport else null
             }
         }
-        conn?.shutdownWrite()
-        return KNodePromise.resolve(Unit, KNodeEventLoop.current())
+        if (conn != null) {
+            val halfClosed = conn.shutdownWrite()
+            val shouldDestroy = (!allowHalfOpen && (isEnded || !halfClosed)) || (isEnded && !halfClosed)
+            if (shouldDestroy) {
+                destroy()
+            }
+        }
+        return KNodePromise.resolve(Unit, ownerLoop)
     }
 
     override fun constructRead(size: Int) {
@@ -347,7 +356,11 @@ open class TLSSocket(
             val conn = socketLock.withLock { transport }
             if (shouldShutdown && conn != null) {
                 try {
-                    conn.shutdownWrite()
+                    val halfClosed = conn.shutdownWrite()
+                    val shouldDestroy = (!allowHalfOpen && (isEnded || !halfClosed)) || (isEnded && !halfClosed)
+                    if (shouldDestroy) {
+                        loop.enqueuePendingCallback { destroy() }
+                    }
                 } catch (err: Throwable) {
                     loop.enqueuePendingCallback { destroy(err) }
                 }

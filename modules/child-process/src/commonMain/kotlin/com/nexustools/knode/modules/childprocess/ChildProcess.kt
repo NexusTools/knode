@@ -17,8 +17,8 @@ import com.nexustools.knode.modules.stream.Writable
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.runtime.KNodeProcess
+import com.nexustools.knode.runtime.knodeBlockingIoDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -34,7 +34,7 @@ open class ChildProcess internal constructor(
     private val ipcEnabled: Boolean = false
 ) : KNodeEventEmitter(), KNodeChildProcess {
     private val stateLock = KNodePlatformLock()
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val ioScope = CoroutineScope(SupervisorJob() + knodeBlockingIoDispatcher)
     private val loop = KNodeEventLoop.current()
 
     private var handle: ChildProcessBackendHandle? = null

@@ -804,7 +804,9 @@ class FtpServerSession internal constructor(
         if (timeout <= 0L || lock.withLock { closedFlag }) return
         val handle = eventLoop.setTimeout(timeout) {
             sendReply(FtpReply.of(FtpReplyCode.SERVICE_NOT_AVAILABLE, "Idle timeout"))
-            close()
+            controlSocket.flush().finallyDo {
+                controlSocket.end().finallyDo { close() }
+            }
         }
         handle.unref()
         idleTimer = handle

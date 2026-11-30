@@ -28,13 +28,13 @@ open class KNodeMultiplatformConfigurator {
         if (!modulePath.startsWith(":")) {
             return modulePath
         }
-        val direct = project.rootProject.findProject(modulePath)
-        if (direct != null) {
-            return direct
-        }
         val segments = modulePath.split(':').filter { it.isNotEmpty() }
         if (segments.isEmpty()) {
             throw GradleException("Invalid KNode module path: '$modulePath'")
+        }
+        val direct = project.rootProject.findProject(modulePath)
+        if (direct != null) {
+            return direct
         }
         val artifactId = segments.last()
         val groupSuffix = segments.dropLast(1).joinToString(".")
@@ -354,7 +354,7 @@ open class KNodeMultiplatformConfigurator {
                 addKotlinSrcDirIfExists(kotlinExt, ssName, srcDir)
             }
             for (depAction in spec.configuredDependencyActions()) {
-                configureSourceSetDependenciesAction(kotlinExt, ssName, depAction)
+                configureSourceSetDependenciesAction(project, kotlinExt, ssName, depAction)
             }
         }
     }
@@ -562,21 +562,13 @@ open class KNodeMultiplatformConfigurator {
     }
 
     private fun configureSourceSetDependenciesAction(
+        project: Project,
         kotlinExt: Any,
         sourceSetName: String,
         action: org.gradle.api.Action<org.gradle.api.artifacts.dsl.DependencyHandler>
     ) {
-        val ss = findNamedSourceSet(kotlinExt, sourceSetName) ?: return
-        val depsMethod = ss.javaClass.methods.firstOrNull {
-            it.name == "dependencies" &&
-                it.parameterCount == 1 &&
-                it.parameterTypes[0].isAssignableFrom(action.javaClass)
-        } ?: ss.javaClass.methods.firstOrNull {
-            it.name == "dependencies" && it.parameterCount == 1
-        } ?: return
-        if (true) {
-            depsMethod.invoke(ss, action)
-        }
+        findNamedSourceSet(kotlinExt, sourceSetName) ?: return
+        action.execute(project.dependencies)
     }
 
     private fun findNoArgMethod(clazz: Class<*>, name: String): Method? =

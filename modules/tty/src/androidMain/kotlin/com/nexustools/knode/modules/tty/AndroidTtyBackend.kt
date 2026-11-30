@@ -7,6 +7,7 @@ import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.runtime.KNodeProcess
 import java.io.FileDescriptor
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class AndroidTtyBackend : TtyPlatformBackend {
     override fun isatty(fd: Int): Boolean {
@@ -47,5 +48,35 @@ internal class AndroidTtyBackend : TtyPlatformBackend {
         }
     }
 
-    override fun startReadFd(fd: Int, onChunk: (ByteArray?) -> Unit): KNodeDisposable? = null
+    override fun startReadFd(fd: Int, onChunk: (ByteArray?) -> Unit): KNodeDisposable? {
+        if (fd != 0) return null
+        val running = AtomicBoolean(true)
+        val thread = Thread({
+            val buf = ByteArray(4096)
+            try {
+                while (running.get()) {
+                    val n = System.`in`.read(buf)
+                    if (n < 0) {
+                        onChunk(null)
+                        break
+                    }
+                    if (n > 0) {
+                        onChunk(buf.copyOf(n))
+                    }
+                }
+            } catch (_: IOException) {
+                onChunk(null)
+            }
+        }, "knode-tty-read-$fd").apply {
+            isDaemon = true
+            start()
+        }
+        return object : KNodeDisposable {
+            override val isDisposed: Boolean get() = !running.get()
+            override fun dispose() {
+                running.set(false)
+                thread.interrupt()
+            }
+        }
+    }
 }

@@ -261,7 +261,9 @@ internal class AppleTlsBackend : TlsPlatformBackend {
                         val st = SSLHandshake(ctx)
                         if (st == 0) break
                         if (st == errSSLWouldBlock) continue
-                        throw KNodeException("SecureTransport server handshake failed (OSStatus=$st)", code = "ERR_TLS_HANDSHAKE")
+                        throw TlsClientHandshakeException(
+                            KNodeException("SecureTransport server handshake failed (OSStatus=$st)", code = "ERR_TLS_HANDSHAKE")
+                        )
                     }
                     ok = true
                     return AppleTlsConnection(clientFd, ctx, connRef, peerCertDer = null, authorized = true, authorizationError = null)
@@ -390,11 +392,12 @@ internal class AppleTlsBackend : TlsPlatformBackend {
             }
         }
 
-        override fun shutdownWrite() {
+        override fun shutdownWrite(): Boolean {
             if (!closeLock.withLock { closed }) {
                 SSLClose(ctx)
                 shutdown(fd, SHUT_WR)
             }
+            return true
         }
 
         override fun close() {

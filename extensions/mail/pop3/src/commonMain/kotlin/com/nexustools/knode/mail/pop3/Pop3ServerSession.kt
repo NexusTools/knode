@@ -347,23 +347,26 @@ class Pop3ServerSession internal constructor(
             return
         }
         pausedForTls = true
-        sendLine("+OK Begin TLS negotiation")
         val rawSock = socket
+        rawSock.pause()
         detachSocket()
         val leftover = drainLeftoverBytes()
-        Pop3TlsUpgrader.upgradeServer(rawSock, leftover, options.tlsOptions, eventLoop)
-            .then { upgraded ->
-                lock.withLock {
-                    tlsActiveFlag = true
-                    pausedForTls = false
-                    pendingUser = null
-                    authStep = AuthStep.NONE
+        sendLine("+OK Begin TLS negotiation")
+        rawSock.flush().finallyDo {
+            Pop3TlsUpgrader.upgradeServer(rawSock, leftover, options.tlsOptions, eventLoop)
+                .then { upgraded ->
+                    lock.withLock {
+                        tlsActiveFlag = true
+                        pausedForTls = false
+                        pendingUser = null
+                        authStep = AuthStep.NONE
+                    }
+                    attachSocket(upgraded)
                 }
-                attachSocket(upgraded)
-            }
-            .catchError { _ ->
-                close()
-            }
+                .catchError { _ ->
+                    close()
+                }
+        }
     }
 
     private fun handleQuit() {
@@ -378,12 +381,24 @@ class Pop3ServerSession internal constructor(
                 } catch (err: Throwable) {
                     sendLine("-ERR failed to update maildrop: ${err.message}")
                 }
+                try {
+                    socket.flush().await()
+                    socket.end().await()
+                } catch (_: Throwable) {
+                }
                 close()
             }
         } else {
             state = SessionState.UPDATE
             sendLine("+OK ${options.bannerHost} POP3 server signing off")
-            close()
+            sessionScope.launch {
+                try {
+                    socket.flush().await()
+                    socket.end().await()
+                } catch (_: Throwable) {
+                }
+                close()
+            }
         }
     }
 

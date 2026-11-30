@@ -62,27 +62,35 @@ val socketIoClientUnitSuite: JestSuiteNode = jestSuite("SocketIoClientUnitSuite"
             )
             expect(client.defaultSocket.namespace).toBe("/admin")
             expect(client.isConnected).toBe(false)
+            expect(client.defaultSocket.disconnected).toBe(true)
             expect(client.volatile().emit("ephemeral", "ignored")).toBe(false)
 
             client.emit("queued", "buffered-payload")
             expect.suspending {
-                val loop = KNodeEventLoop.current()
-                val p = client.volatile().emitWithAckPromise("ephemeral-ack")
-                if (loop.isRunning) {
-                    p.await()
-                } else {
-                    var done = false
-                    var err: Throwable? = null
-                    p.then(
-                        onFulfilled = { done = true },
-                        onRejected = { e -> err = e; done = true }
-                    )
-                    while (!done) {
-                        if (!loop.runOnce()) delay(2)
-                    }
-                    err?.let { throw it }
-                }
+                client.volatile().emitWithAckPromise("ephemeral-ack").await()
             }.rejects.toThrow(Regex("VOLATILE|not ready"))
+
+            // Verify EngineIoClient falls back cleanly for unrecognized transports and closes cleanly
+            val fallbackEngine = EngineIoClient(
+                "http://127.0.0.1:19999",
+                SocketIoClientOptions(transports = listOf("carrier-pigeon"))
+            )
+            var closeReason: String? = null
+            fallbackEngine.onError { }
+            fallbackEngine.onClose { reason, _ -> closeReason = reason }
+            fallbackEngine.close()
+            expect(closeReason).toBe("forced close")
+
+            // Verify SocketIoClient multiplexing cache & dispose eviction
+            val c1 = SocketIoClient("http://127.0.0.1:19998/ns1")
+            val c2 = SocketIoClient("http://127.0.0.1:19998/ns2")
+            expect(c1.manager === c2.manager).toBe(true)
+            c1.dispose()
+            expect(c1.isDisposed).toBe(true)
+            val c3 = SocketIoClient("http://127.0.0.1:19998/ns3")
+            expect(c3.manager !== c1.manager).toBe(true)
+            c3.dispose()
+
             client.dispose()
         }
     }

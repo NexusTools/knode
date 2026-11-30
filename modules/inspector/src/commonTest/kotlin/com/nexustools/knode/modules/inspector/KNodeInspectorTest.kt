@@ -13,6 +13,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -72,32 +73,68 @@ class KNodeInspectorTest {
     @Test
     fun inspectorFailsFastWithoutBackendAndRoutesSessionWithBackend() {
         assertNull(KNodeInspector.url())
+        KNodeInspector.close() // safe no-op without backend
         assertFailsWith<KNodeUnsupportedCapabilityException> {
             KNodeInspector.open()
+        }
+        assertFailsWith<KNodeUnsupportedCapabilityException> {
+            KNodeInspector.waitForDebugger()
         }
 
         val loop = KNodeEventLoop()
         var disconnectedErr: Throwable? = null
+        var unsupportedPostErr: Throwable? = null
+        var localHandlerErr: Throwable? = null
+        var localHandlerRes: String? = null
         loop.withCurrent {
             val unconn = Session()
             unconn.post("Runtime.evaluate").catchError { err ->
                 disconnectedErr = err
                 null
             }
+            unconn.connect()
+            assertFailsWith<KNodeException> { unconn.connect() } // already connected
+            unconn.post("Unknown.method").catchError { err ->
+                unsupportedPostErr = err
+                null
+            }
+            unconn.registerMethodHandler("Local.echo") { params ->
+                KNodePromise.resolve("echo:${params.orEmpty()}")
+            }
+            unconn.registerMethodHandler("Local.boom") { _ ->
+                throw IllegalStateException("handler-boom")
+            }
+            unconn.post("Local.echo", "ping").then { localHandlerRes = it }
+            unconn.post("Local.boom").catchError { err ->
+                localHandlerErr = err
+                null
+            }
+            unconn.dispose()
+            assertTrue(unconn.isDisposed)
+            assertFailsWith<KNodeException> { unconn.connect() } // disposed
         }
         loop.run()
         assertEquals("ERR_INSPECTOR_NOT_CONNECTED", (disconnectedErr as? KNodeException)?.code)
+        assertTrue(unsupportedPostErr is KNodeUnsupportedCapabilityException)
+        assertEquals("echo:ping", localHandlerRes)
+        assertEquals("handler-boom", localHandlerErr?.message)
 
         val backend = StubInspectorBackend()
         KNodeInspector.registerBackend(backend)
-        KNodeInspector.open(9229, "127.0.0.1", wait = true)
+        KNodeInspector.open(9229, "127.0.0.1", wait = false)
+        assertFalse(backend.waited)
+        KNodeInspector.waitForDebugger()
         assertEquals("ws://127.0.0.1:9229/session-1", KNodeInspector.url())
         assertTrue(backend.waited)
 
-        val session = KNodeInspector.createSession()
-        val notifications = mutableListOf<String>()
-        val notifDisp = session.onNotification { method, _ -> notifications.add(method) }
+        val session = KNodeInspector.createSession() as Session
+        val notifications = mutableListOf<Pair<String, String?>>()
+        val notifDisp = session.onNotification { method, params -> notifications.add(method to params) }
+        session.emitNotification("Ignored.beforeConnect", null)
+        assertEquals(0, notifications.size)
+
         session.connect()
+        session.emitNotification("Local.event", "{\"v\":1}")
 
         var response: String? = null
         loop.withCurrent {
@@ -108,10 +145,15 @@ class KNodeInspectorTest {
         loop.run()
 
         assertEquals("{\"result\":{\"ok\":true}}", response)
-        assertEquals(listOf("Runtime.consoleAPICalled"), notifications)
+        assertEquals<List<Pair<String, String?>>>(
+            listOf("Local.event" to "{\"v\":1}", "Runtime.consoleAPICalled" to "{\"method\":\"Runtime.evaluate\"}"),
+            notifications.toList()
+        )
 
         notifDisp.dispose()
+        assertTrue(notifDisp.isDisposed)
         session.disconnect()
+        session.disconnect() // idempotent
         KNodeInspector.close()
         assertNull(KNodeInspector.url())
 

@@ -99,7 +99,9 @@ class SmtpServerSession internal constructor(
             onRawBytes(buf.toByteArray())
         }
         val d2 = sock.onError { err ->
-            server.emit("error", err)
+            if (server.listenerCount("error") > 0) {
+                server.emit("error", err)
+            }
             close()
         }
         val d3 = sock.onEnd { close() }
@@ -215,17 +217,26 @@ class SmtpServerSession internal constructor(
                 } else if (options.security == MailSecurityMode.PLAIN) {
                     sendResponse(SmtpResponse.single(502, "5.5.1 STARTTLS not supported"))
                 } else {
-                    sendResponse(SmtpResponse.single(220, "2.0.0 Ready to start TLS"))
-                    socket.flush().await()
-                    detachSocket()
                     val leftover = ByteArray(lineBytes.size) { i -> lineBytes[i] }
                     lineBytes.clear()
-                    val upgraded = SmtpTlsUpgrader.upgradeServer(
-                        socket = socket,
-                        initialBufferedBytes = leftover,
-                        tlsOptions = options.tlsOptions,
-                        eventLoop = eventLoop
-                    ).await()
+                    socket.pause()
+                    detachSocket()
+                    sendResponse(SmtpResponse.single(220, "2.0.0 Ready to start TLS"))
+                    socket.flush().await()
+                    val upgraded = try {
+                        SmtpTlsUpgrader.upgradeServer(
+                            socket = socket,
+                            initialBufferedBytes = leftover,
+                            tlsOptions = options.tlsOptions,
+                            eventLoop = eventLoop
+                        ).await()
+                    } catch (err: Throwable) {
+                        if (server.listenerCount("error") > 0) {
+                            server.emit("error", err)
+                        }
+                        close()
+                        return
+                    }
                     tlsActiveFlag = true
                     greeted = false
                     authenticatedUser = null
@@ -256,6 +267,11 @@ class SmtpServerSession internal constructor(
             "VRFY" -> sendResponse(SmtpResponse.single(252, "2.5.0 Cannot VRFY user, but will accept message"))
             "QUIT" -> {
                 sendResponse(SmtpResponse.single(221, "2.0.0 ${options.domain} closing connection"))
+                try {
+                    socket.flush().await()
+                    socket.end().await()
+                } catch (_: Throwable) {
+                }
                 close()
             }
             else -> sendResponse(SmtpResponse.single(502, "5.5.1 Unrecognized command '$verb'"))

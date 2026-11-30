@@ -273,8 +273,20 @@ class KNodePromise<out T> private constructor(
         }
     }
 
-    private fun scheduleUnhandledRejectionCheck() {
+    private fun activeTargetLoop(): KNodeEventLoop? {
         val targetLoop = KNodeEventLoop.currentOrNull() ?: boundLoop
+        return if (
+            targetLoop != null &&
+            (targetLoop.isRunning || targetLoop.isAutoPumpEnabled || targetLoop !== KNodeEventLoop.default)
+        ) {
+            targetLoop
+        } else {
+            null
+        }
+    }
+
+    private fun scheduleUnhandledRejectionCheck() {
+        val targetLoop = activeTargetLoop()
         if (targetLoop != null) {
             targetLoop.enqueueMicrotask {
                 checkAndNotifyUnhandledRejection()
@@ -310,7 +322,7 @@ class KNodePromise<out T> private constructor(
     }
 
     private fun scheduleMicrotask(task: () -> Unit) {
-        val targetLoop = KNodeEventLoop.currentOrNull() ?: boundLoop
+        val targetLoop = activeTargetLoop()
         if (targetLoop != null) {
             targetLoop.enqueueMicrotask(task)
         } else {

@@ -16,5 +16,6 @@ data class KNodeTlsOptions(
     val minVersion: String? = null,
     val maxVersion: String? = null,
     val requestCert: Boolean = false,
-    val rejectUnauthorized: Boolean = true
+    val rejectUnauthorized: Boolean = true,
+    val allowHalfOpen: Boolean = false
 )

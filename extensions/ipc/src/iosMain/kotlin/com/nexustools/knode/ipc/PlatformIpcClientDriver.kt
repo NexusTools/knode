@@ -8,7 +8,9 @@ internal actual object PlatformIpcClientDriver {
         address: IpcChannelAddress,
         timeoutMs: Int,
         config: IpcConfig
-    ): IpcConnection? = null
+    ): IpcConnection? {
+        throw KNodeUnsupportedCapabilityException("Desktop OS IPC endpoints are not supported on iOS.")
+    }
 
     actual fun connectPromise(
         address: IpcChannelAddress,

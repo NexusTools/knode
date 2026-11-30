@@ -186,6 +186,14 @@ class KNodeWebRuntimeTest {
             digest = "sha256"
         ).await()
         assertEquals(32, derived.length)
+
+        var drainFired = 0
+        val drainDisp = KNodeProcess.stdout.onDrain { drainFired++ }
+        KNodeProcess.stdout.flush().await()
+        assertEquals(1, drainFired)
+        drainDisp.dispose()
+        KNodeProcess.stdout.flush().await()
+        assertEquals(1, drainFired)
         null
     }
 }

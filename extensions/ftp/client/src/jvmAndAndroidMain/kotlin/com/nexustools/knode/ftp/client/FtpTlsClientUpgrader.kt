@@ -485,11 +485,17 @@ internal actual object FtpTlsClientUpgrader {
         private fun failUpgradeOrStream(err: Throwable) {
             val res = handshakePromise
             handshakePromise = null
-            if (res != null && !handshakeCompleted) {
-                res.reject(err)
-            } else {
-                destroyStream(err)
+            if (!handshakeCompleted) {
+                if (res != null) {
+                    res.reject(err)
+                }
+                for (d in disposables) {
+                    d.dispose()
+                }
+                disposables.clear()
+                return
             }
+            destroyStream(err)
         }
 
         companion object {

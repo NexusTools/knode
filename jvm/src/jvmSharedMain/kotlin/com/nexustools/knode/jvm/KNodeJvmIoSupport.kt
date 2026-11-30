@@ -131,7 +131,15 @@ object KNodeJvmIoSupport {
             val openMethod = SocketChannel::class.java.getMethod("open", ProtocolFamily::class.java)
             val channel = openMethod.invoke(null, family) as SocketChannel
             if (path != null) {
-                channel.connect(createUnixDomainSocketAddress(path))
+                try {
+                    channel.connect(createUnixDomainSocketAddress(path))
+                } catch (err: Throwable) {
+                    try {
+                        channel.close()
+                    } catch (_: IOException) {
+                    }
+                    throw err
+                }
             }
             channel
         } catch (err: NoSuchMethodException) {
@@ -150,6 +158,15 @@ object KNodeJvmIoSupport {
                 message = cause.message ?: "Failed to open/connect UNIX SocketChannel",
                 cause = cause
             )
+        } catch (err: IOException) {
+            throw KNodeSystemException(
+                code = "ECONNREFUSED",
+                errno = -111,
+                syscall = "connect",
+                path = path,
+                message = err.message ?: "Failed to open/connect UNIX SocketChannel",
+                cause = err
+            )
         }
     }
 
@@ -159,7 +176,15 @@ object KNodeJvmIoSupport {
             val openMethod = ServerSocketChannel::class.java.getMethod("open", ProtocolFamily::class.java)
             val server = openMethod.invoke(null, family) as ServerSocketChannel
             if (bindPath != null) {
-                server.bind(createUnixDomainSocketAddress(bindPath))
+                try {
+                    server.bind(createUnixDomainSocketAddress(bindPath))
+                } catch (err: Throwable) {
+                    try {
+                        server.close()
+                    } catch (_: IOException) {
+                    }
+                    throw err
+                }
             }
             server
         } catch (err: NoSuchMethodException) {
@@ -177,6 +202,15 @@ object KNodeJvmIoSupport {
                 path = bindPath,
                 message = cause.message ?: "Failed to bind UNIX ServerSocketChannel",
                 cause = cause
+            )
+        } catch (err: IOException) {
+            throw KNodeSystemException(
+                code = "EADDRINUSE",
+                errno = -98,
+                syscall = "bind",
+                path = bindPath,
+                message = err.message ?: "Failed to bind UNIX ServerSocketChannel",
+                cause = err
             )
         }
     }

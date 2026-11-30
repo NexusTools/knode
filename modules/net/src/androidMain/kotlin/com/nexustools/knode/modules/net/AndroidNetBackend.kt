@@ -9,6 +9,7 @@ import com.nexustools.knode.model.KNodeNetConnectOptions
 import com.nexustools.knode.model.KNodeNetListenOptions
 import com.nexustools.knode.model.KNodeSocketAddress
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class AndroidNetBackend : NetPlatformBackend {
     override fun connectTcp(host: String, port: Int, options: KNodeNetConnectOptions): NetTransportConnection =
@@ -119,23 +120,29 @@ internal class AndroidNetBackend : NetPlatformBackend {
         private val server: LocalServerSocket,
         private val path: String
     ) : NetTransportListener {
+        private val closed = AtomicBoolean(false)
+
         override val boundAddress: KNodeSocketAddress =
             KNodeSocketAddress(address = path, family = "UNIX", port = 0)
 
         override fun acceptNext(): NetTransportConnection? {
+            if (closed.get()) return null
             val client = try {
                 server.accept()
             } catch (err: IOException) {
+                if (closed.get()) return null
                 throw JvmCommonNetSupport.mapIoException("accept", err, path)
             }
             return AndroidLocalConnection(client)
         }
 
         override fun close() {
-            try {
-                server.close()
-            } catch (err: IOException) {
-                throw JvmCommonNetSupport.mapIoException("close", err, path)
+            if (closed.compareAndSet(false, true)) {
+                try {
+                    server.close()
+                } catch (err: IOException) {
+                    throw JvmCommonNetSupport.mapIoException("close", err, path)
+                }
             }
         }
     }

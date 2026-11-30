@@ -80,7 +80,9 @@ internal class EngineIoWebSocketTransport(
             }
         }
 
-        client.connect()
+        client.connect().catchError {
+            // Connection failures are already routed via client.onError / client.onClose
+        }
     }
 
     override fun send(packets: List<EioPacket>) {

@@ -12,8 +12,8 @@ import com.nexustools.knode.model.KNodeSocketAddress
 import com.nexustools.knode.model.KNodeTlsOptions
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
+import com.nexustools.knode.runtime.knodeBlockingIoDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -26,7 +26,7 @@ open class TlsServer internal constructor(
     private val tlsOptions: KNodeTlsOptions
 ) : KNodeEventEmitter(), KNodeNetServer {
     private val lock = KNodePlatformLock()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + knodeBlockingIoDispatcher)
     private var ownerLoop: KNodeEventLoop = KNodeEventLoop.current()
     private var listenerHandle: TlsTransportListener? = null
     private var listeningFlag = false
@@ -82,6 +82,16 @@ open class TlsServer internal constructor(
             while (lock.withLock { listeningFlag && !closedFlag }) {
                 val conn = try {
                     bound.acceptNext()
+                } catch (err: TlsClientHandshakeException) {
+                    if (lock.withLock { listeningFlag && !closedFlag }) {
+                        val cause = err.cause ?: err
+                        loop.enqueuePendingCallback {
+                            if (listenerCount("tlsClientError") > 0) {
+                                emit("tlsClientError", cause)
+                            }
+                        }
+                    }
+                    continue
                 } catch (err: Throwable) {
                     if (lock.withLock { listeningFlag && !closedFlag }) {
                         loop.enqueuePendingCallback { emit("error", err) }
@@ -96,7 +106,7 @@ open class TlsServer internal constructor(
                 }
                 loop.enqueuePendingCallback {
                     lock.withLock { activeConnections++ }
-                    val socket = TLSSocket(conn)
+                    val socket = TLSSocket(conn, allowHalfOpen = tlsOptions.allowHalfOpen)
                     socket.onClose {
                         lock.withLock { activeConnections = (activeConnections - 1).coerceAtLeast(0) }
                     }

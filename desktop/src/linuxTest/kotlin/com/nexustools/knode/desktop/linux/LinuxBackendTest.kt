@@ -30,6 +30,16 @@ class LinuxBackendTest {
             KNodeProcess.chdir("/definitely_missing_knode_dir_987654")
         }
 
+        assertTrue(KNodeProcess.stdin is PosixFdReadable)
+        assertTrue(KNodeProcess.stdout is PosixFdWritable)
+        assertTrue(KNodeProcess.stderr is PosixFdWritable)
+        assertTrue(KNodeProcess.stdout.isWritable)
+        var drainCount = 0
+        val disp = KNodeProcess.stdout.onDrain { drainCount++ }
+        KNodeProcess.stdout.flush()
+        assertEquals(1, drainCount)
+        disp.dispose()
+
         val hook = LinuxEpollEventLoopHook()
         try {
             hook.wakeUp()

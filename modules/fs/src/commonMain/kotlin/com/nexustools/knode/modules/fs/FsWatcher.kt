@@ -36,31 +36,47 @@ internal class FsWatcher(
                 refHeld = true
                 loop.addRef()
             }
-            options.signal?.addAbortListener { close() }
-            session = backend.startWatch(
-                filename = filename,
-                options = options,
-                onEvent = { ev ->
-                    if (!lock.withLock { closed }) {
-                        loop.dispatchCallback {
-                            if (!lock.withLock { closed }) {
-                                emit("change", ev)
+            try {
+                session = backend.startWatch(
+                    filename = filename,
+                    options = options,
+                    onEvent = { ev ->
+                        if (!lock.withLock { closed }) {
+                            loop.enqueuePendingCallback {
+                                if (!lock.withLock { closed }) {
+                                    emit("change", ev)
+                                }
                             }
+                            loop.hook.wakeUp()
                         }
-                        loop.hook.wakeUp()
-                    }
-                },
-                onError = { err ->
-                    if (!lock.withLock { closed }) {
-                        loop.dispatchCallback {
-                            if (!lock.withLock { closed }) {
-                                emit("error", err)
+                    },
+                    onError = { err ->
+                        if (!lock.withLock { closed }) {
+                            loop.enqueuePendingCallback {
+                                if (!lock.withLock { closed }) {
+                                    emit("error", err)
+                                }
                             }
+                            loop.hook.wakeUp()
                         }
-                        loop.hook.wakeUp()
                     }
+                )
+            } catch (t: Throwable) {
+                val releaseRef = lock.withLock {
+                    closed = true
+                    val rel = refHeld
+                    refHeld = false
+                    rel
                 }
-            )
+                if (releaseRef) {
+                    loop.removeRef()
+                }
+                throw t
+            }
+            options.signal?.addAbortListener { close() }
+            if (options.signal?.aborted == true) {
+                close()
+            }
         }
     }
 
@@ -121,7 +137,7 @@ internal class FsWatcher(
             loop.removeRef()
         }
         if (activeSession != null || releaseRef) {
-            loop.dispatchCallback { emit("close") }
+            loop.enqueuePendingCallback { emit("close") }
             loop.hook.wakeUp()
         }
     }

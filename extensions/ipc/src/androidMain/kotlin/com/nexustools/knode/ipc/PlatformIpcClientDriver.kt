@@ -8,7 +8,11 @@ internal actual object PlatformIpcClientDriver {
         address: IpcChannelAddress,
         timeoutMs: Int,
         config: IpcConfig
-    ): IpcConnection? = null
+    ): IpcConnection? {
+        throw KNodeUnsupportedCapabilityException(
+            "Android uses AndroidServiceIpcClient / AndroidServiceIpcBinder instead of desktop pipe/socket drivers."
+        )
+    }
 
     actual fun connectPromise(
         address: IpcChannelAddress,

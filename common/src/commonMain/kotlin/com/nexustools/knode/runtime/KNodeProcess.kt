@@ -266,7 +266,7 @@ object KNodeProcess : KNodeEventEmitter() {
     }
 
     fun nextTick(callback: () -> Unit) {
-        eventLoop.nextTick(callback)
+        KNodeEventLoop.current().nextTick(callback)
     }
 
     fun hrtimeNanos(): Long = currentBackend().hrtimeNanos()

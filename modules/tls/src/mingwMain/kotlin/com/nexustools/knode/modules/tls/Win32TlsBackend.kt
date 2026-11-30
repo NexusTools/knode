@@ -115,6 +115,7 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                 }
             }
             if (statusCred != SEC_E_OK) {
+                credHandle.freePin()
                 throw KNodeException("AcquireCredentialsHandleW failed: 0x${statusCred.toUInt().toString(16)}", code = "ERR_TLS_CRED")
             }
 
@@ -152,52 +153,57 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                             null
                         }
 
-                        val secStatus = inRaw.usePinned { inPin ->
-                            val alpnPin = alpnWire?.pin()
-                            try {
-                                val inBufDesc = if (inRaw.isNotEmpty() || alpnWire != null) {
-                                    val count = (if (inRaw.isNotEmpty()) 2 else 0) + (if (alpnWire != null) 1 else 0)
-                                    val inBufs = allocArray<ByteVar>(count * SECBUFFER_SIZE)
-                                    var bIdx = 0
-                                    if (alpnWire != null && alpnPin != null) {
-                                        writeSecBuffer(inBufs, alpnWire.size.toUInt(), SECBUFFER_APPLICATION_PROTOCOLS, alpnPin.addressOf(0), bIdx++)
+                        val secStatus = try {
+                            inRaw.usePinned { inPin ->
+                                val alpnPin = alpnWire?.pin()
+                                try {
+                                    val inBufDesc = if (inRaw.isNotEmpty() || alpnWire != null) {
+                                        val count = (if (inRaw.isNotEmpty()) 2 else 0) + (if (alpnWire != null) 1 else 0)
+                                        val inBufs = allocArray<ByteVar>(count * SECBUFFER_SIZE)
+                                        var bIdx = 0
+                                        if (alpnWire != null && alpnPin != null) {
+                                            writeSecBuffer(inBufs, alpnWire.size.toUInt(), SECBUFFER_APPLICATION_PROTOCOLS, alpnPin.addressOf(0), bIdx++)
+                                        }
+                                        if (inRaw.isNotEmpty()) {
+                                            writeSecBuffer(inBufs, inRaw.size.toUInt(), SECBUFFER_TOKEN, inPin.addressOf(0), bIdx++)
+                                            writeSecBuffer(inBufs, 0u, SECBUFFER_EMPTY, null, bIdx++)
+                                        }
+                                        val desc = allocArray<ByteVar>(SECBUFFER_DESC_SIZE)
+                                        writeSecBufferDesc(desc, count.toUInt(), inBufs)
+                                        Pair(desc, inBufs)
+                                    } else {
+                                        null
                                     }
-                                    if (inRaw.isNotEmpty()) {
-                                        writeSecBuffer(inBufs, inRaw.size.toUInt(), SECBUFFER_TOKEN, inPin.addressOf(0), bIdx++)
-                                        writeSecBuffer(inBufs, 0u, SECBUFFER_EMPTY, null, bIdx++)
+
+                                    val res = fnInitializeSecurityContextW(
+                                        credHandle.ptr(),
+                                        curCtxt?.ptr(),
+                                        targetNameW,
+                                        reqFlags,
+                                        0u,
+                                        SECURITY_NATIVE_DREP,
+                                        inBufDesc?.first,
+                                        0u,
+                                        newCtxt.ptr(),
+                                        outBufDesc,
+                                        outAttrVar.ptr,
+                                        tsExpiry
+                                    )
+
+                                    // Inspect SECBUFFER_EXTRA inside inBufs
+                                    val outTokenBytes = readSecBufferBytes(outBuf, freeAfterRead = true)
+                                    val extraBytes = inBufDesc?.let { (_, bufs) ->
+                                        val totalCount = (if (inRaw.isNotEmpty()) 2 else 0) + (if (alpnWire != null) 1 else 0)
+                                        findExtraBytes(inRaw, bufs, totalCount)
                                     }
-                                    val desc = allocArray<ByteVar>(SECBUFFER_DESC_SIZE)
-                                    writeSecBufferDesc(desc, count.toUInt(), inBufs)
-                                    Pair(desc, inBufs)
-                                } else {
-                                    null
+                                    Triple(res, outTokenBytes, extraBytes)
+                                } finally {
+                                    alpnPin?.unpin()
                                 }
-
-                                val res = fnInitializeSecurityContextW(
-                                    credHandle.ptr(),
-                                    curCtxt?.ptr(),
-                                    targetNameW,
-                                    reqFlags,
-                                    0u,
-                                    SECURITY_NATIVE_DREP,
-                                    inBufDesc?.first,
-                                    0u,
-                                    newCtxt.ptr(),
-                                    outBufDesc,
-                                    outAttrVar.ptr,
-                                    tsExpiry
-                                )
-
-                                // Inspect SECBUFFER_EXTRA inside inBufs
-                                val outTokenBytes = readSecBufferBytes(outBuf, freeAfterRead = true)
-                                val extraBytes = inBufDesc?.let { (_, bufs) ->
-                                    val totalCount = (if (inRaw.isNotEmpty()) 2 else 0) + (if (alpnWire != null) 1 else 0)
-                                    findExtraBytes(inRaw, bufs, totalCount)
-                                }
-                                Triple(res, outTokenBytes, extraBytes)
-                            } finally {
-                                alpnPin?.unpin()
                             }
+                        } catch (err: Throwable) {
+                            if (curCtxt == null) newCtxt.freePin()
+                            throw err
                         }
 
                         val status = secStatus.first
@@ -205,6 +211,8 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                         val extra = secStatus.third
                         if (ctxtHandle == null && (status == SEC_E_OK || status == SEC_I_CONTINUE_NEEDED || status == SEC_I_INCOMPLETE_CREDENTIALS)) {
                             ctxtHandle = newCtxt
+                        } else if (curCtxt == null) {
+                            newCtxt.freePin()
                         }
                         firstRound = false
 
@@ -285,8 +293,12 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                     certResources = null
                 )
             } catch (err: Throwable) {
-                ctxtHandle?.let { fnDeleteSecurityContext(it.ptr()) }
+                ctxtHandle?.let {
+                    fnDeleteSecurityContext(it.ptr())
+                    it.freePin()
+                }
                 fnFreeCredentialsHandle(credHandle.ptr())
+                credHandle.freePin()
                 throw err
             }
         } finally {
@@ -376,6 +388,7 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                     }
                 }
                 if (statusCred != SEC_E_OK) {
+                    credHandle.freePin()
                     throw KNodeException("Server AcquireCredentialsHandleW failed: 0x${statusCred.toUInt().toString(16)}", code = "ERR_TLS_CRED")
                 }
 
@@ -414,37 +427,42 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                             val curCtxt = ctxtHandle
                             val newCtxt = curCtxt ?: allocSecHandle()
 
-                            val secRes = inRaw.usePinned { inPin ->
-                                val alpnPin = alpnWire?.pin()
-                                try {
-                                    val count = 2 + (if (alpnWire != null) 1 else 0)
-                                    val inBufs = allocArray<ByteVar>(count * SECBUFFER_SIZE)
-                                    var bIdx = 0
-                                    writeSecBuffer(inBufs, inRaw.size.toUInt(), SECBUFFER_TOKEN, inPin.addressOf(0), bIdx++)
-                                    writeSecBuffer(inBufs, 0u, SECBUFFER_EMPTY, null, bIdx++)
-                                    if (alpnWire != null && alpnPin != null) {
-                                        writeSecBuffer(inBufs, alpnWire.size.toUInt(), SECBUFFER_APPLICATION_PROTOCOLS, alpnPin.addressOf(0), bIdx++)
-                                    }
-                                    val inDesc = allocArray<ByteVar>(SECBUFFER_DESC_SIZE)
-                                    writeSecBufferDesc(inDesc, count.toUInt(), inBufs)
+                            val secRes = try {
+                                inRaw.usePinned { inPin ->
+                                    val alpnPin = alpnWire?.pin()
+                                    try {
+                                        val count = 2 + (if (alpnWire != null) 1 else 0)
+                                        val inBufs = allocArray<ByteVar>(count * SECBUFFER_SIZE)
+                                        var bIdx = 0
+                                        writeSecBuffer(inBufs, inRaw.size.toUInt(), SECBUFFER_TOKEN, inPin.addressOf(0), bIdx++)
+                                        writeSecBuffer(inBufs, 0u, SECBUFFER_EMPTY, null, bIdx++)
+                                        if (alpnWire != null && alpnPin != null) {
+                                            writeSecBuffer(inBufs, alpnWire.size.toUInt(), SECBUFFER_APPLICATION_PROTOCOLS, alpnPin.addressOf(0), bIdx++)
+                                        }
+                                        val inDesc = allocArray<ByteVar>(SECBUFFER_DESC_SIZE)
+                                        writeSecBufferDesc(inDesc, count.toUInt(), inBufs)
 
-                                    val rc = fnAcceptSecurityContext(
-                                        credHandle.ptr(),
-                                        curCtxt?.ptr(),
-                                        inDesc,
-                                        reqFlags,
-                                        SECURITY_NATIVE_DREP,
-                                        newCtxt.ptr(),
-                                        outBufDesc,
-                                        outAttrVar.ptr,
-                                        tsExpiry
-                                    )
-                                    val outToken = readSecBufferBytes(outBuf, freeAfterRead = true)
-                                    val extra = findExtraBytes(inRaw, inBufs, count)
-                                    Triple(rc, outToken, extra)
-                                } finally {
-                                    alpnPin?.unpin()
+                                        val rc = fnAcceptSecurityContext(
+                                            credHandle.ptr(),
+                                            curCtxt?.ptr(),
+                                            inDesc,
+                                            reqFlags,
+                                            SECURITY_NATIVE_DREP,
+                                            newCtxt.ptr(),
+                                            outBufDesc,
+                                            outAttrVar.ptr,
+                                            tsExpiry
+                                        )
+                                        val outToken = readSecBufferBytes(outBuf, freeAfterRead = true)
+                                        val extra = findExtraBytes(inRaw, inBufs, count)
+                                        Triple(rc, outToken, extra)
+                                    } finally {
+                                        alpnPin?.unpin()
+                                    }
                                 }
+                            } catch (err: Throwable) {
+                                if (curCtxt == null) newCtxt.freePin()
+                                throw err
                             }
 
                             val rc = secRes.first
@@ -452,6 +470,8 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                             val extra = secRes.third
                             if (ctxtHandle == null && (rc == SEC_E_OK || rc == SEC_I_CONTINUE_NEEDED)) {
                                 ctxtHandle = newCtxt
+                            } else if (curCtxt == null) {
+                                newCtxt.freePin()
                             }
                             if (rc != SEC_E_INCOMPLETE_MESSAGE) {
                                 firstRound = false
@@ -514,9 +534,13 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                         certResources = null
                     )
                 } catch (err: Throwable) {
-                    ctxtHandle?.let { fnDeleteSecurityContext(it.ptr()) }
+                    ctxtHandle?.let {
+                        fnDeleteSecurityContext(it.ptr())
+                        it.freePin()
+                    }
                     fnFreeCredentialsHandle(credHandle.ptr())
-                    throw err
+                    credHandle.freePin()
+                    throw TlsClientHandshakeException(err)
                 }
             } finally {
                 if (closeSocketOnError) closesocket(sock)
@@ -641,8 +665,8 @@ internal class Win32TlsBackend : TlsPlatformBackend {
             }
         }
 
-        override fun shutdownWrite() {
-            if (lock.withLock { closed }) return
+        override fun shutdownWrite(): Boolean {
+            if (lock.withLock { closed }) return true
             try {
                 memScoped {
                     val tokVar = alloc<UIntVar>()
@@ -684,6 +708,7 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                 // Socket may already be closed by peer during close_notify
             }
             shutdown(sock, SD_SEND)
+            return true
         }
 
         override fun close() {
@@ -697,7 +722,9 @@ internal class Win32TlsBackend : TlsPlatformBackend {
                 shutdown(sock, SD_BOTH)
                 closesocket(sock)
                 fnDeleteSecurityContext(ctxtHandle.ptr())
+                ctxtHandle.freePin()
                 fnFreeCredentialsHandle(credHandle.ptr())
+                credHandle.freePin()
                 certResources?.dispose()
             }
         }
@@ -795,9 +822,13 @@ internal class Win32TlsBackend : TlsPlatformBackend {
 
     private class SecHandleHolder(private val storage: ByteArray) {
         private val pinned = storage.pin()
+        private var freed = false
         fun ptr(): COpaquePointer = pinned.addressOf(0)
         fun freePin() {
-            pinned.unpin()
+            if (!freed) {
+                freed = true
+                pinned.unpin()
+            }
         }
     }
 

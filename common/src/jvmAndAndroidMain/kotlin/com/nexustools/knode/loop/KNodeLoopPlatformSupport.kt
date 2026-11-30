@@ -2,7 +2,6 @@ package com.nexustools.knode.loop
 
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 
 internal actual class KNodePlatformWaitSignal actual constructor() {
@@ -47,6 +46,7 @@ internal actual class KNodePlatformWaitSignal actual constructor() {
 
 internal actual object KNodeLoopPlatformSupport {
     private val currentLoopLocal = ThreadLocal<KNodeEventLoop?>()
+    private val internalFrameDepthLocal = ThreadLocal<Int>()
 
     actual fun currentLoop(): KNodeEventLoop? = currentLoopLocal.get()
 
@@ -55,6 +55,16 @@ internal actual object KNodeLoopPlatformSupport {
             currentLoopLocal.remove()
         } else {
             currentLoopLocal.set(loop)
+        }
+    }
+
+    actual fun internalFrameDepth(): Int = internalFrameDepthLocal.get() ?: 0
+
+    actual fun setInternalFrameDepth(depth: Int) {
+        if (depth <= 0) {
+            internalFrameDepthLocal.remove()
+        } else {
+            internalFrameDepthLocal.set(depth)
         }
     }
 

@@ -12,7 +12,11 @@ internal actual class PlatformIpcServerDriver actual constructor() {
         runtimeDir: String,
         config: IpcConfig,
         onClientConnected: (IpcConnection) -> Unit
-    ): Boolean = false
+    ): Boolean {
+        throw KNodeUnsupportedCapabilityException(
+            "Android exposes Binder services via AndroidServiceIpcBinder rather than desktop IpcServer."
+        )
+    }
 
     actual fun startPromise(
         channelName: String,

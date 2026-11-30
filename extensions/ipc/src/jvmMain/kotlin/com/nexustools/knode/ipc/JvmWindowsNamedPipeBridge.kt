@@ -1,5 +1,6 @@
 package com.nexustools.knode.ipc
 
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import java.lang.invoke.MethodHandle
 import java.lang.reflect.Array as ReflectArray
 import java.lang.reflect.InvocationTargetException
@@ -456,8 +457,9 @@ internal object JvmWindowsNamedPipeBridge {
     }
 
     private fun requireImpl(): BridgeImpl =
-        implOrNull ?: throw UnsupportedOperationException(
-            "Win32 Named Pipe FFM bridge is unavailable on this JVM runtime."
+        implOrNull ?: throw KNodeUnsupportedCapabilityException(
+            capability = "ipc.windowsNamedPipe",
+            message = "Win32 Named Pipe FFM bridge is unavailable on this JVM runtime."
         )
 
     private fun isWindowsOs(): Boolean =

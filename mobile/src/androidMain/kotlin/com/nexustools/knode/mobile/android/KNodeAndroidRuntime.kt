@@ -62,4 +62,12 @@ object KNodeAndroidRuntime {
 
     fun createEventLoop(): KNodeEventLoop =
         KNodeEventLoop(hook = eventLoopHook)
+
+    internal fun reset() {
+        lock.withLock {
+            appContextRef.set(null)
+            initializedFlag = false
+            KNodeProcess.resetBackend()
+        }
+    }
 }

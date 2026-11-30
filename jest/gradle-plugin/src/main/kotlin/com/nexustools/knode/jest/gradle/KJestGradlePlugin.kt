@@ -5,6 +5,9 @@ import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.TaskProvider
+import org.gradle.testing.jacoco.plugins.JacocoPlugin
+import org.gradle.testing.jacoco.plugins.JacocoPluginExtension
+import org.gradle.testing.jacoco.tasks.JacocoReport
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
@@ -64,6 +67,75 @@ class KJestGradlePlugin : Plugin<Project> {
                     }
                 }
             }
+
+            val coverageProp = project.providers.gradleProperty("kjestCoverage")
+                .orNull
+                ?.equals("true", ignoreCase = true) == true
+            if (coverageProp || extension.coverage.getOrElse(false)) {
+                configureKJestJacocoCoverage(project)
+            }
+        }
+    }
+
+    private fun configureKJestJacocoCoverage(project: Project) {
+        project.plugins.apply(JacocoPlugin::class.java)
+        project.extensions.getByType(JacocoPluginExtension::class.java).toolVersion = JACOCO_VERSION
+
+        val jacocoAgentConfig = project.configurations.getByName("jacocoAgent")
+        val jvmExecTasks = mutableListOf<TaskProvider<KJestExecTask>>()
+        val execDataFiles = mutableListOf<Provider<org.gradle.api.file.RegularFile>>()
+
+        project.tasks.withType(KJestExecTask::class.java).forEach { task ->
+            if (task.executionMode.orNull == KJestExecTask.MODE_JVM) {
+                val execOut = project.layout.buildDirectory.file("jacoco/${task.name}.exec")
+                task.jacocoAgentFiles.from(jacocoAgentConfig)
+                task.jacocoExecFile.set(execOut)
+                jvmExecTasks.add(project.tasks.named(task.name, KJestExecTask::class.java))
+                execDataFiles.add(execOut)
+            }
+        }
+
+        if (jvmExecTasks.isEmpty()) return
+
+        val kmp = project.extensions.findByType(KotlinMultiplatformExtension::class.java)
+        val mainComp: KotlinCompilation<*>? = if (kmp != null) {
+            val jvmTarget = kmp.targets.findByName("jvm")
+            jvmTarget?.compilations?.findByName("main")
+                ?: kmp.targets.findByName("android")?.compilations?.findByName("main")
+        } else {
+            project.extensions.findByType(KotlinJvmProjectExtension::class.java)
+                ?.target
+                ?.compilations
+                ?.findByName("main")
+        }
+        if (mainComp == null) return
+
+        val classTrees = mainComp.output.classesDirs.map { dir ->
+            project.fileTree(dir) {
+                exclude(
+                    "**/R.class",
+                    "**/R\$*.class",
+                    "**/BuildConfig.*",
+                    "**/Manifest*.*",
+                    "**/*Test*.*",
+                    "**/GeneratedKJestMainKt*"
+                )
+            }
+        }
+        val srcDirs = mainComp.allKotlinSourceSets.flatMap { it.kotlin.srcDirs }.distinct()
+
+        project.tasks.register("kjestCoverageReport", JacocoReport::class.java) {
+            group = VERIFICATION_GROUP
+            description = "Generates JaCoCo XML/CSV coverage reports for knode:jest JVM/AndroidHost tests"
+            executionData.from(execDataFiles)
+            classDirectories.from(classTrees)
+            sourceDirectories.from(srcDirs)
+            reports {
+                xml.required.set(true)
+                csv.required.set(true)
+                html.required.set(false)
+            }
+            mustRunAfter(jvmExecTasks)
         }
     }
 
@@ -571,6 +643,7 @@ class KJestGradlePlugin : Plugin<Project> {
 
     companion object {
         private const val VERIFICATION_GROUP: String = "verification"
+        private const val JACOCO_VERSION: String = "0.8.14"
         private const val GENERATED_MAIN_CLASS: String =
             "com.nexustools.knode.jest.generated.GeneratedKJestMainKt"
         private const val GENERATED_MAIN_ENTRY: String =

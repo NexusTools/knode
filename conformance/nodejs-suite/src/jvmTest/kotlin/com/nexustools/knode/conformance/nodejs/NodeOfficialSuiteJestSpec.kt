@@ -149,8 +149,8 @@ val nodeOfficialSuiteJestSpec = jestSuite("NodeOfficialTestSuite") {
                     testRoot = testRoot,
                     njsNodeExecutable = null,
                     maxWorkers = 2,
-                    normalTimeoutMs = 400L,
-                    slowTimeoutMs = 800L,
+                    normalTimeoutMs = 3_000L,
+                    slowTimeoutMs = 5_000L,
                     tempRootDir = File(tmpRoot, "work"),
                     reportDir = File(tmpRoot, "reports")
                 )

@@ -23,4 +23,5 @@ abstract class KJestExtension @Inject constructor(objects: ObjectFactory) {
     val timeoutMs: Property<Long> = objects.property(Long::class.java).convention(5000L)
     val outputFile: Property<String> = objects.property(String::class.java)
     val snapshotDir: Property<String> = objects.property(String::class.java)
+    val coverage: Property<Boolean> = objects.property(Boolean::class.java).convention(false)
 }

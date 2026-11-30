@@ -65,7 +65,8 @@ internal class FsReadStream(
                     backend.closeSync(opened)
                     return@submitAsync null
                 }
-                loop.dispatchCallback { emit("open", opened) }
+                loop.enqueuePendingCallback { emit("open", opened) }
+                loop.hook.wakeUp()
             }
 
             val pos = ioLock.withLock { currentPos }

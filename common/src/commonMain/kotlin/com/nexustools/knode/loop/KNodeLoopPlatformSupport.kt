@@ -8,5 +8,7 @@ internal expect class KNodePlatformWaitSignal() {
 internal expect object KNodeLoopPlatformSupport {
     fun currentLoop(): KNodeEventLoop?
     fun setCurrentLoop(loop: KNodeEventLoop?)
+    fun internalFrameDepth(): Int
+    fun setInternalFrameDepth(depth: Int)
     fun createDefaultHook(): KNodeEventLoopHook
 }

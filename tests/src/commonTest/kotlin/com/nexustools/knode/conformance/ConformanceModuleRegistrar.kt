@@ -9,10 +9,13 @@ import com.nexustools.knode.modules.crypto.KNodeCryptoModuleProvider
 import com.nexustools.knode.modules.dgram.KNodeDgramModuleProvider
 import com.nexustools.knode.modules.diagnosticschannel.KNodeDiagnosticsChannelModuleProvider
 import com.nexustools.knode.modules.dns.KNodeDnsModuleProvider
+import com.nexustools.knode.modules.fetch.KNodeFetchModuleProvider
 import com.nexustools.knode.modules.fs.KNodeFsModuleProvider
 import com.nexustools.knode.modules.http.KNodeHttpModuleProvider
 import com.nexustools.knode.modules.http2.KNodeHttp2ModuleProvider
 import com.nexustools.knode.modules.https.KNodeHttpsModuleProvider
+import com.nexustools.knode.modules.inspector.KNodeInspectorModuleProvider
+import com.nexustools.knode.modules.module.KNodeModuleModuleProvider
 import com.nexustools.knode.modules.net.KNodeNetModuleProvider
 import com.nexustools.knode.modules.os.KNodeOsModuleProvider
 import com.nexustools.knode.modules.path.KNodePathModuleProvider
@@ -24,8 +27,13 @@ import com.nexustools.knode.modules.stream.KNodeStreamModuleProvider
 import com.nexustools.knode.modules.stringdecoder.KNodeStringDecoderModuleProvider
 import com.nexustools.knode.modules.timers.KNodeTimersModuleProvider
 import com.nexustools.knode.modules.tls.KNodeTlsModuleProvider
+import com.nexustools.knode.modules.tty.KNodeTtyModuleProvider
 import com.nexustools.knode.modules.url.KNodeUrlModuleProvider
 import com.nexustools.knode.modules.util.KNodeUtilModuleProvider
+import com.nexustools.knode.modules.v8.KNodeV8ModuleProvider
+import com.nexustools.knode.modules.vm.KNodeVmModuleProvider
+import com.nexustools.knode.modules.webstreams.KNodeWebstreamsModuleProvider
+import com.nexustools.knode.modules.workerthreads.KNodeWorkerThreadsModuleProvider
 import com.nexustools.knode.modules.zlib.KNodeZlibModuleProvider
 import com.nexustools.knode.runtime.KNodeModuleRegistry
 
@@ -43,10 +51,13 @@ internal object ConformanceModuleRegistrar {
         KNodeModuleRegistry.registerProvider(KNodeDgramModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeDiagnosticsChannelModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeDnsModuleProvider)
+        KNodeModuleRegistry.registerProvider(KNodeFetchModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeFsModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeHttpModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeHttp2ModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeHttpsModuleProvider)
+        KNodeModuleRegistry.registerProvider(KNodeInspectorModuleProvider)
+        KNodeModuleRegistry.registerProvider(KNodeModuleModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeNetModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeOsModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodePathModuleProvider)
@@ -58,8 +69,13 @@ internal object ConformanceModuleRegistrar {
         KNodeModuleRegistry.registerProvider(KNodeStringDecoderModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeTimersModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeTlsModuleProvider)
+        KNodeModuleRegistry.registerProvider(KNodeTtyModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeUrlModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeUtilModuleProvider)
+        KNodeModuleRegistry.registerProvider(KNodeV8ModuleProvider)
+        KNodeModuleRegistry.registerProvider(KNodeVmModuleProvider)
+        KNodeModuleRegistry.registerProvider(KNodeWebstreamsModuleProvider)
+        KNodeModuleRegistry.registerProvider(KNodeWorkerThreadsModuleProvider)
         KNodeModuleRegistry.registerProvider(KNodeZlibModuleProvider)
     }
 }
