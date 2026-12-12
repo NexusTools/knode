@@ -17,7 +17,7 @@ import kotlin.js.JsException
 import kotlin.js.Promise
 
 
-@JsFun("(id) => (globalThis.process && typeof globalThis.process.getBuiltinModule === 'function') ? globalThis.process.getBuiltinModule(id) : require(id)")
+@JsFun("(id) => (globalThis.process && typeof globalThis.process.getBuiltinModule === 'function') ? globalThis.process.getBuiltinModule(id) : (() => { try { return require(id); } catch (e) { if (e && e.code === 'ERR_UNKNOWN_BUILTIN_MODULE') return null; throw e; } })()")
 private external fun wasmRequireBuiltin(id: String): JsAny?
 
 @JsFun("() => globalThis")

@@ -2,6 +2,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
+    id("com.nexustools.knode.jest")
 }
 
 kotlin {
@@ -32,7 +33,6 @@ kotlin {
     linuxArm64()
 
     macosArm64()
-    macosX64()
 
     sourceSets {
         val commonMain by getting {
@@ -84,54 +84,50 @@ kotlin {
             dependsOn(macosMain)
         }
 
-        val macosX64Main by getting {
-            dependsOn(macosMain)
-        }
-
-        val commonTest by getting {
+        val commonJest = maybeCreate("commonJest").apply {
             dependencies {
-                implementation(libs.kotlin.test)
+                implementation(project(":jest:core"))
             }
         }
 
-        val jvmTest by getting {
-            dependsOn(commonTest)
+        val jvmJest = maybeCreate("jvmJest").apply {
+            dependsOn(commonJest)
         }
 
-        val nativeDesktopTest by creating {
-            dependsOn(commonTest)
+        val nativeDesktopJest = maybeCreate("nativeDesktopJest").apply {
+            dependsOn(commonJest)
         }
 
-        val mingwTest = maybeCreate("mingwTest").apply {
-            dependsOn(nativeDesktopTest)
+        val mingwJest = maybeCreate("mingwJest").apply {
+            dependsOn(nativeDesktopJest)
         }
 
-        val mingwX64Test by getting {
-            dependsOn(mingwTest)
+        val mingwX64Jest = maybeCreate("mingwX64Jest").apply {
+            dependsOn(mingwJest)
         }
 
-        val linuxTest = maybeCreate("linuxTest").apply {
-            dependsOn(nativeDesktopTest)
+        val linuxJest = maybeCreate("linuxJest").apply {
+            dependsOn(nativeDesktopJest)
         }
 
-        val linuxX64Test by getting {
-            dependsOn(linuxTest)
+        val linuxX64Jest = maybeCreate("linuxX64Jest").apply {
+            dependsOn(linuxJest)
         }
 
-        val linuxArm64Test by getting {
-            dependsOn(linuxTest)
+        val linuxArm64Jest = maybeCreate("linuxArm64Jest").apply {
+            dependsOn(linuxJest)
         }
 
-        val macosTest = maybeCreate("macosTest").apply {
-            dependsOn(nativeDesktopTest)
+        val macosJest = maybeCreate("macosJest").apply {
+            dependsOn(nativeDesktopJest)
         }
 
-        val macosArm64Test by getting {
-            dependsOn(macosTest)
-        }
-
-        val macosX64Test by getting {
-            dependsOn(macosTest)
+        val macosArm64Jest = maybeCreate("macosArm64Jest").apply {
+            dependsOn(macosJest)
         }
     }
+}
+
+kjest {
+    timeoutMs.set(120_000L)
 }

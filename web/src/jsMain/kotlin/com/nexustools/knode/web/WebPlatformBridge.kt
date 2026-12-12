@@ -738,7 +738,8 @@ internal actual object WebPlatformBridge {
         headers: Map<String, String>,
         body: KNodeBuffer?,
         redirect: String,
-        signal: KNodeAbortSignal?
+        signal: KNodeAbortSignal?,
+        cache: String
     ): KNodePromise<JsAny> {
         val supported = js("typeof globalThis.fetch === 'function'") as Boolean
         if (!supported) {
@@ -755,6 +756,7 @@ internal actual object WebPlatformBridge {
             init.body = toUint8Array(body)
         }
         init.redirect = redirect
+        init.cache = cache
         val disp = attachAbort(signal) { ac -> init.signal = ac.signal }
         val p = js("globalThis.fetch")(url, init) as Promise<JsAny?>
         return promiseToKNodeFinally((p as Any).unsafeCast<JsAny>(), syscall = "fetch", path = url, onFinally = { disp?.dispose() }) { resp ->

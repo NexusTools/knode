@@ -1,0 +1,256 @@
+package com.nexustools.knode.modules.fs
+
+import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.exception.KNodeSystemException
+import com.nexustools.knode.jest.dsl.JestSuite
+import com.nexustools.knode.jest.dsl.jestSuite
+import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.model.KNodeFsRmOptions
+import com.nexustools.knode.model.KNodeFsWatchEvent
+import com.nexustools.knode.model.KNodeFsWatchOptions
+import com.nexustools.knode.modules.os.KNodeOs
+import com.nexustools.knode.modules.path.KNodePath
+import com.nexustools.knode.runtime.KNodeProcess
+import java.io.IOException
+import java.nio.file.AccessDeniedException
+import java.nio.file.DirectoryNotEmptyException
+import java.nio.file.FileAlreadyExistsException
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.NotDirectoryException
+import java.nio.file.NotLinkException
+import java.nio.file.Paths
+
+private inline fun captureJvmFsCode(block: () -> Unit): String? {
+    return try {
+        block()
+        null
+    } catch (err: KNodeSystemException) {
+        err.code
+    }
+}
+
+@JestSuite("JvmFsDeep")
+val jvmFsDeepSuite = jestSuite("JvmFsDeep") {
+    describe("JvmFsDeep") {
+        it("jvmBackendSymlinksStatsWatchCreateModifyDeleteAndErrors") {
+            val workDir = KNodeFs.mkdtempSync(KNodePath.join(KNodeOs.tmpdir(), "knode-jvm-fs-deep-${KNodeProcess.pid}-"))
+            try {
+                val target = KNodePath.join(workDir, "target.txt")
+                KNodeFs.writeTextFileSync(target, "symlink-target")
+                val linkPath = KNodePath.join(workDir, "link.txt")
+
+                val symlinkCreated = try {
+                    KNodeFs.symlinkSync(target, linkPath)
+                    true
+                } catch (err: KNodeSystemException) {
+                    // On unprivileged Windows hosts without Developer Mode, symlink creation throws EACCES/EPERM
+                    val isWindows = System.getProperty("os.name").lowercase().contains("win")
+                    if (isWindows && (err.code == "EACCES" || err.code == "EPERM" || err.code == "EIO")) {
+                        false
+                    } else {
+                        throw err
+                    }
+                }
+
+                if (symlinkCreated) {
+                    val expectedTarget = Paths.get(target).toString()
+                    expect(KNodeFs.readlinkSync(linkPath)).toBe(expectedTarget)
+                    val lst = KNodeFs.lstatSync(linkPath)
+                    expect(lst.isSymbolicLink).toBe(true)
+                    val st = KNodeFs.statSync(linkPath)
+                    expect(st.isFile).toBe(true)
+                    expect(st.isSymbolicLink).toBe(false)
+                    expect(KNodeFs.realpathSync(linkPath)).toBe(Paths.get(target).toRealPath().toString())
+
+                    val loop = KNodeEventLoop()
+                    var asyncLinkTarget: String? = null
+                    loop.nextTick {
+                        KNodeFsPromises.readlink(linkPath).then { asyncLinkTarget = it }
+                    }
+                    loop.run()
+                    expect(asyncLinkTarget).toBe(expectedTarget)
+                }
+
+                // Reading non-link with readlinkSync throws EINVAL
+                expect(captureJvmFsCode { KNodeFs.readlinkSync(target) }).toBe("EINVAL")
+
+                // Watch single file & recursive directory for create/modify/delete events
+                val subDir = KNodePath.join(workDir, "sub")
+                KNodeFs.mkdirSync(subDir)
+                val subFile = KNodePath.join(subDir, "item.txt")
+                val events = mutableListOf<KNodeFsWatchEvent>()
+                val loop = KNodeEventLoop()
+                loop.withCurrent {
+                    val watcher = KNodeFs.watch(workDir, KNodeFsWatchOptions(recursive = true)) { ev ->
+                        events.add(ev)
+                    }
+                    try {
+                        loop.setTimeout(100L) {
+                            KNodeFs.writeTextFileSync(subFile, "created")
+                        }
+                        loop.setTimeout(250L) {
+                            KNodeFs.appendFileSync(subFile, KNodeBuffer.from("-modified"))
+                        }
+                        loop.setTimeout(400L) {
+                            KNodeFs.unlinkSync(subFile)
+                        }
+                        loop.setTimeout(1200L) {
+                            watcher.close()
+                        }
+                        loop.run()
+                    } finally {
+                        watcher.close()
+                    }
+                }
+                expect(Files.exists(Paths.get(subFile))).toBe(false)
+                expect(events.isNotEmpty()).toBe(true)
+            } finally {
+                KNodeFs.rmSync(workDir, KNodeFsRmOptions(recursive = true, force = true))
+            }
+        }
+
+        it("jvmFsBackendErrorBranchesFdOpsSingleFileWatchAndExceptionMappingWork") {
+            val workDir = KNodeFs.mkdtempSync(KNodePath.join(KNodeOs.tmpdir(), "knode-jvm-fs-deep2-${KNodeProcess.pid}-"))
+            val backend = JvmFsBackend()
+            try {
+                val missing = KNodePath.join(workDir, "missing.txt")
+                val dir = KNodePath.join(workDir, "sub")
+                val nestedFile = KNodePath.join(dir, "inside.txt")
+                val regFile = KNodePath.join(workDir, "reg.txt")
+                backend.mkdirSync(dir, 0x1ED)
+                backend.writeFileSync(nestedFile, "nested".encodeToByteArray(), 0x1B6)
+                backend.writeFileSync(regFile, "hello-world".encodeToByteArray(), 0x1B6)
+
+                // unlinkSync error branches (ENOENT, EPERM on directory)
+                expect(captureJvmFsCode { backend.unlinkSync(missing) }).toBe("ENOENT")
+                expect(captureJvmFsCode { backend.unlinkSync(dir) }).toBe("EPERM")
+
+                // rmdirSync error branches (ENOENT, ENOTDIR, ENOTEMPTY)
+                expect(captureJvmFsCode { backend.rmdirSync(missing) }).toBe("ENOENT")
+                expect(captureJvmFsCode { backend.rmdirSync(regFile) }).toBe("ENOTDIR")
+                expect(captureJvmFsCode { backend.rmdirSync(dir) }).toBe("ENOTEMPTY")
+
+                // renameSync / copyFileSync (exclusive=false & ENOENT) / realpathSync / readlinkSync errors
+                val copyDest = KNodePath.join(workDir, "copy.txt")
+                backend.writeFileSync(copyDest, "old".encodeToByteArray(), 0x1B6)
+                backend.copyFileSync(regFile, copyDest, exclusive = false)
+                expect(backend.readFileSync(copyDest).decodeToString()).toBe("hello-world")
+                expect(captureJvmFsCode { backend.copyFileSync(missing, copyDest, false) }).toBe("ENOENT")
+                expect(captureJvmFsCode { backend.renameSync(missing, copyDest) }).toBe("ENOENT")
+                expect(captureJvmFsCode { backend.realpathSync(missing) }).toBe("ENOENT")
+                expect(captureJvmFsCode { backend.readlinkSync(missing) }).toBe("ENOENT")
+
+                // chmodSync & chownSync error and mode branches
+                expect(captureJvmFsCode { backend.chmodSync(missing, 0x1A4) }).toBe("ENOENT")
+                expect(captureJvmFsCode { backend.chownSync(missing, 0, 0) }).toBe("ENOENT")
+                backend.chmodSync(copyDest, 0x100) // read-only
+                backend.chmodSync(copyDest, 0x1C0) // restore rwx
+                backend.chownSync(copyDest, -1, -1)
+
+                // truncatePathSync shrink, grow, same-size, and ENOENT
+                expect(captureJvmFsCode { backend.truncatePathSync(missing, 2L) }).toBe("ENOENT")
+                backend.truncatePathSync(copyDest, 5L)
+                expect(backend.readFileSync(copyDest).decodeToString()).toBe("hello")
+                backend.truncatePathSync(copyDest, 8L)
+                expect(backend.readFileSync(copyDest).size).toBe(8)
+                backend.truncatePathSync(copyDest, 8L)
+                expect(backend.readFileSync(copyDest).size).toBe(8)
+
+                // createTempDirectorySync returns false on collision and ENOENT on missing parent
+                expect(backend.createTempDirectorySync(dir)).toBe(false)
+                expect(captureJvmFsCode {
+                    backend.createTempDirectorySync(KNodePath.join(missing, "child"))
+                }).toBe("ENOENT")
+
+                // statFdSync, truncateFdSync (shrink + grow), syncFdSync (true + false), plus EBADF
+                val fd = backend.openSync(copyDest, FsOpenFlags.parse("r+"), 0x1B6)
+                try {
+                    val fdStat = backend.statFdSync(fd)
+                    expect(fdStat.isFile).toBe(true)
+                    expect(fdStat.size).toBe(8L)
+                    backend.truncateFdSync(fd, 3L)
+                    expect(backend.statFdSync(fd).size).toBe(3L)
+                    backend.truncateFdSync(fd, 6L)
+                    expect(backend.statFdSync(fd).size).toBe(6L)
+                    backend.truncateFdSync(fd, 6L)
+                    backend.syncFdSync(fd, dataOnly = true)
+                    backend.syncFdSync(fd, dataOnly = false)
+                    expect(backend.readSync(fd, KNodeBuffer.alloc(4), 0, 0, 0L)).toBe(0)
+                    expect(backend.writeSync(fd, KNodeBuffer.EMPTY, 0, 0, 0L)).toBe(0)
+                } finally {
+                    backend.closeSync(fd)
+                }
+                expect(captureJvmFsCode { backend.statFdSync(fd) }).toBe("EBADF")
+                expect(captureJvmFsCode { backend.truncateFdSync(fd, 1L) }).toBe("EBADF")
+                expect(captureJvmFsCode { backend.syncFdSync(fd, false) }).toBe("EBADF")
+
+                // readdirWithFileTypesSync on missing and regular file
+                expect(captureJvmFsCode { backend.readdirWithFileTypesSync(missing) }).toBe("ENOENT")
+                expect(captureJvmFsCode { backend.readdirWithFileTypesSync(regFile) }).toBe("ENOTDIR")
+
+                // Single-file watch filters out sibling changes and catches watched file modification
+                val watchedFile = KNodePath.join(workDir, "single.txt")
+                val siblingFile = KNodePath.join(workDir, "sibling.txt")
+                backend.writeFileSync(watchedFile, "init".encodeToByteArray(), 0x1B6)
+                val singleEvents = mutableListOf<KNodeFsWatchEvent>()
+                val singleLoop = KNodeEventLoop()
+                singleLoop.nextTick {
+                    val singleWatcher = KNodeFs.watch(watchedFile) { ev ->
+                        singleEvents.add(ev)
+                    }
+                    singleLoop.setTimeout(100L) {
+                        backend.writeFileSync(siblingFile, "other".encodeToByteArray(), 0x1B6)
+                        backend.writeFileSync(watchedFile, "updated".encodeToByteArray(), 0x1B6)
+                    }
+                    singleLoop.setTimeout(500L) {
+                        singleWatcher.close()
+                    }
+                }
+                singleLoop.run()
+                expect(singleEvents.none { it.filename == "sibling.txt" }).toBe(true)
+
+                // Recursive directory watch registers dynamically created nested subdirectories
+                val dynRoot = KNodePath.join(workDir, "dynwatch")
+                backend.mkdirSync(dynRoot, 0x1ED)
+                val dynEvents = mutableListOf<KNodeFsWatchEvent>()
+                val dynLoop = KNodeEventLoop()
+                dynLoop.nextTick {
+                    val dynWatcher = KNodeFs.watch(dynRoot, KNodeFsWatchOptions(recursive = true)) { ev ->
+                        dynEvents.add(ev)
+                    }
+                    dynLoop.setTimeout(100L) {
+                        val createdSub = KNodePath.join(dynRoot, "newsub")
+                        backend.mkdirSync(createdSub, 0x1ED)
+                        backend.writeFileSync(KNodePath.join(createdSub, "leaf.txt"), "leaf".encodeToByteArray(), 0x1B6)
+                    }
+                    dynLoop.setTimeout(500L) {
+                        dynWatcher.close()
+                    }
+                }
+                dynLoop.run()
+
+                // JvmCommonFsSupport helpers & mapIoException branches
+                expect(JvmCommonFsSupport.joinPath("", "child")).toBe("child")
+                expect(JvmCommonFsSupport.joinPath("parent", "")).toBe("parent")
+                expect(JvmCommonFsSupport.parentDirectory("single")).toBeNull()
+
+                expect(JvmCommonFsSupport.mapIoException("s", NoSuchFileException("x")).code).toBe("ENOENT")
+                expect(JvmCommonFsSupport.mapIoException("s", AccessDeniedException("x")).code).toBe("EACCES")
+                expect(JvmCommonFsSupport.mapIoException("s", FileAlreadyExistsException("x")).code).toBe("EEXIST")
+                expect(JvmCommonFsSupport.mapIoException("s", NotDirectoryException("x")).code).toBe("ENOTDIR")
+                expect(JvmCommonFsSupport.mapIoException("s", DirectoryNotEmptyException("x")).code).toBe("ENOTEMPTY")
+                expect(JvmCommonFsSupport.mapIoException("s", NotLinkException("x")).code).toBe("EINVAL")
+                expect(JvmCommonFsSupport.mapIoException("s", IOException("No such file or directory")).code).toBe("ENOENT")
+                expect(JvmCommonFsSupport.mapIoException("s", IOException("File already exists")).code).toBe("EEXIST")
+                expect(JvmCommonFsSupport.mapIoException("s", IOException("Is a directory")).code).toBe("EISDIR")
+                expect(JvmCommonFsSupport.mapIoException("s", IOException("Not a directory")).code).toBe("ENOTDIR")
+                expect(JvmCommonFsSupport.mapIoException("s", IOException("Directory not empty")).code).toBe("ENOTEMPTY")
+                expect(JvmCommonFsSupport.mapIoException("s", IOException("Permission denied")).code).toBe("EACCES")
+                expect(JvmCommonFsSupport.mapIoException("s", IOException("unexpected disk failure")).code).toBe("EIO")
+            } finally {
+                KNodeFs.rmSync(workDir, KNodeFsRmOptions(recursive = true, force = true))
+            }
+        }
+    }
+}

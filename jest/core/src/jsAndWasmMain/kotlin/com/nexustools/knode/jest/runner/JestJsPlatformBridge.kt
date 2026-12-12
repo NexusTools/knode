@@ -17,4 +17,5 @@ internal expect object JestJsPlatformBridge {
     fun fsDelete(path: String): Boolean?
     fun fsResolveSnapshotPath(testFilePath: String, customDir: String?): String?
     fun patchGlobalClocks(nowMsFn: () -> Double, perfNowFn: () -> Double): (() -> Unit)?
+    fun shouldDeferMainExecution(): Boolean
 }

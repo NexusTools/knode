@@ -23,7 +23,8 @@ Defined in [`plugin.xml`](../idea-plugin/src/main/resources/META-INF/plugin.xml)
   - `MOBILE_BRIDGE` (Mobile & Desktop KNode App)
   - `LIBRARY` (KNode Reusable Library)
 - **Target Backends (`KNodeTargetBackend`)**: `JVM`, `WINDOWS`, `MACOS`, `LINUX`, `ANDROID` (enables `knode.android.companion.*` properties), `IOS`, `IPADOS`, `WEB`, `NODEJS`.
-- **Extensions (`KNodeExtensionModule`)**: `ipc`, `binaryCodecs`, `htmlparser`, `websockets`, `websocketsServer`, `socketIo`, `socketIoServer`, `ftp`, `ftpServer`, `smtp`, `imap`, `pop3`, `mysql`, with automatic dependency expansion (`expandDependencies`) and target compatibility filtering (`KNodeExtensionCheckboxPanel`).
+- **Extensions (`KNodeExtensionModule`)**: All 19 extension families (`ipc`, `binaryCodecs`, `htmlparser`, `websockets`, `websocketsServer`, `socketIo`, `socketIoServer`, `ftp`, `ftpServer`, `smtp`, `imap`, `pop3`, `mysql`, `webrtc`, `gamepad`, `nulllogger`, `fetchcache`, `aitooling`, `daemon`, `location`, `usb`, `bluetooth`, `webAuthn`, `schema`), with automatic dependency expansion (`expandDependencies`) and target compatibility filtering (`KNodeExtensionCheckboxPanel`).
+- **Starter Tests (`KNodeStarterSourceGenerator`)**: Generates idiomatic `knode:jest` suites in `src/commonJest/kotlin/<pkg>/KNodeAppJestSuite.kt` (`@JestSuite` + `jestSuite(...)` and `expect(...)`, zero JUnit / zero `kotlin.test`).
 - **Lazy Mode Toggle**: `KNodeNewProjectWizardDialog` and `KNodeManageTargetsDialog` default `lazyLoadModules = false` (immediate consumer loading) while letting host/NJS projects opt in.
 
 ---

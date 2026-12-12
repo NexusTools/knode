@@ -3,10 +3,12 @@ package com.nexustools.knode.jest.gradle
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.ListProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.CacheableTask
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
@@ -30,8 +32,20 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
     @get:Input
     abstract val autoDiscoverSuites: Property<Boolean>
 
+    @get:Input
+    @get:Optional
+    abstract val mainPrologueLines: ListProperty<String>
+
+    @get:Input
+    @get:Optional
+    abstract val generatedPackage: Property<String>
+
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
+
+    init {
+        generatedPackage.convention("com.nexustools.knode.jest.generated")
+    }
 
     private enum class SymbolKind {
         PROPERTY,
@@ -48,7 +62,9 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
     @TaskAction
     fun generate() {
         val outRoot = outputDir.get().asFile
-        val pkgDir = File(outRoot, "com/nexustools/knode/jest/generated")
+        val pkgName = generatedPackage.orNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "com.nexustools.knode.jest.generated"
+        val pkgDir = File(outRoot, pkgName.replace('.', '/'))
         if (outRoot.exists()) {
             outRoot.deleteRecursively()
         }
@@ -61,7 +77,7 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
         }
 
         val generatedFile = File(pkgDir, "GeneratedKJestMain.kt")
-        generatedFile.writeText(renderMainFile(symbols), Charsets.UTF_8)
+        generatedFile.writeText(renderMainFile(symbols, pkgName), Charsets.UTF_8)
     }
 
     private fun discoverSymbols(files: Set<File>): List<DiscoveredSymbol> {
@@ -157,8 +173,18 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
         buildString {
             val end = minOf(lines.size, startIndex + maxLines)
             for (idx in startIndex until end) {
+                val trimmed = lines[idx].trim()
+                if (idx > startIndex && (
+                        TOP_LEVEL_VAL_REGEX.containsMatchIn(trimmed) ||
+                            TOP_LEVEL_FUN_REGEX.containsMatchIn(trimmed) ||
+                            TOP_LEVEL_OBJECT_REGEX.containsMatchIn(trimmed) ||
+                            TOP_LEVEL_CLASS_REGEX.containsMatchIn(trimmed)
+                        )
+                ) {
+                    break
+                }
                 if (idx > startIndex) append(' ')
-                append(lines[idx].trim())
+                append(trimmed)
             }
         }
 
@@ -269,8 +295,8 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
         return out.toString()
     }
 
-    private fun renderMainFile(symbols: List<DiscoveredSymbol>): String = buildString {
-        appendLine("package com.nexustools.knode.jest.generated")
+    private fun renderMainFile(symbols: List<DiscoveredSymbol>, pkgName: String): String = buildString {
+        appendLine("package $pkgName")
         appendLine()
         appendLine("import com.nexustools.knode.jest.dsl.JestSuiteNode")
         appendLine("import com.nexustools.knode.jest.dsl.JestSuiteRegistry")
@@ -288,6 +314,12 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
         appendLine("}")
         appendLine()
         appendLine("fun main(args: Array<String>) {")
+        for (stmt in mainPrologueLines.orNull.orEmpty()) {
+            val trimmed = stmt.trim()
+            if (trimmed.isNotEmpty()) {
+                appendLine("    $trimmed")
+            }
+        }
         appendLine("    val discovered = mutableListOf<JestSuiteNode>()")
         for (sym in symbols) {
             when (sym.kind) {
@@ -326,6 +358,7 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
             Regex("""^(?:(public|internal|private)\s+)?object\s+([A-Za-z_][A-Za-z0-9_]*)\b""")
         private val TOP_LEVEL_CLASS_REGEX =
             Regex("""^(?:(public|internal|private)\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\b""")
-        private val JEST_SUITE_CALL_REGEX = Regex("""=\s*jestSuite\s*[({]""")
+        private val JEST_SUITE_CALL_REGEX =
+            Regex("""=\s*(?:jestSuite|JestElectricRunner\s*\.\s*suite)\s*[({]""")
     }
 }

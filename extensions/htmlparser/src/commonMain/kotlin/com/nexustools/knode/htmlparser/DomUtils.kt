@@ -388,6 +388,37 @@ object DomUtils {
     }
 
     /**
+     * Inserts [child] immediately before [referenceNode] inside [parent] (or appends at the end
+     * when [referenceNode] is `null`), detaching [child] from any prior parent and maintaining
+     * `parent`, `prev`, `next`, and `children` invariants.
+     */
+    fun insertBefore(parent: DomNode, child: DomNode, referenceNode: DomNode?) {
+        if (referenceNode == null) {
+            appendChild(parent, child)
+            return
+        }
+        if (child === referenceNode) return
+        if (child.parent != null) {
+            removeElement(child)
+        }
+        val children = requireMutableChildren(parent)
+        val refIdx = children.indexOfFirst { it === referenceNode }
+        if (refIdx < 0) {
+            throw HtmlParseException(
+                "Reference node is not a child of target parent",
+                code = "ERR_HTMLPARSER_DOM_REF"
+            )
+        }
+        val oldPrev = referenceNode.prev
+        child.prev = oldPrev
+        child.next = referenceNode
+        child.parent = parent
+        oldPrev?.next = child
+        referenceNode.prev = child
+        children.add(refIdx, child)
+    }
+
+    /**
      * Inserts [child] as the first child of [parent], detaching [child] from any prior parent
      * and maintaining `parent`, `prev`, `next`, and `children` invariants.
      */

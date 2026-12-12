@@ -1,12 +1,11 @@
 package com.nexustools.knode.gradle
 
+import com.nexustools.knode.jest.gradle.KJestExecTask
 import org.gradle.api.Action
-import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.attributes.Attribute
 import org.gradle.api.attributes.AttributeContainer
-import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.TaskProvider
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.mpp.DisableCacheInKotlinVersion
@@ -17,15 +16,16 @@ import org.jetbrains.kotlin.gradle.utils.NativeCompilerDownloader
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
-import java.util.Locale
 
 /**
- * Hooks desktop Kotlin/Native `EXECUTABLE` and `TEST` [KotlinNativeLink] tasks to build KNode modular
- * shared libraries via [KNodeBuildNativeSharedLibsTask], inject `-Xcached-library` flags for directly
- * linked groups, invoke patched `konanc`, and stage shared libraries (without `.dll.a`) beside the
- * output binary.
+ * Hooks desktop Kotlin/Native `EXECUTABLE` [KotlinNativeLink] tasks (including `jestRunner` test
+ * executables) to build KNode modular shared libraries via [KNodeBuildNativeSharedLibsTask],
+ * inject `-Xcached-library` flags for directly linked groups, invoke patched `konanc`, stage
+ * shared libraries (without `.dll.a`) beside the output binary, and attach native [KJestExecTask]s.
  */
 internal class KNodeNativeSharedLinkHook {
+    private val dynamicLinker = KNodeDynamicSharedLinker()
+
     @OptIn(KotlinNativeCacheApi::class)
     fun configureProject(
         project: Project,
@@ -58,12 +58,12 @@ internal class KNodeNativeSharedLinkHook {
             nativeTarget.binaries.configureEach {
                 val binary = this
                 val kindName = binary.outputKind.name
-                if (kindName != "EXECUTABLE" && kindName != "TEST") {
+                if (kindName != "EXECUTABLE") {
                     return@configureEach
                 }
 
                 binary.disableNativeCache(
-                    DisableCacheInKotlinVersion.`2_4_20`,
+                    DisableCacheInKotlinVersion.`2_5_0`,
                     "KNode links core, desktop, module, extension, and jest klibs as modular native shared libraries",
                     null
                 )
@@ -157,8 +157,8 @@ internal class KNodeNativeSharedLinkHook {
                     }
                     taskExtras.set(EXTRA_TASK_CONFIGURED, true)
 
-                    val konanHomeProvider = readKonanHomeProvider(linkTask)
-                    val konanDataDirProvider = readKonanDataDirProvider(linkTask)
+                    val konanHomeProvider = dynamicLinker.readKonanHomeProvider(linkTask, resolvedKonanHomeProvider)
+                    val konanDataDirProvider = dynamicLinker.readKonanDataDirProvider(linkTask, resolvedKonanDataDirProvider)
 
                     linkTask.dependsOn(sharedLibsTask)
                     linkTask.inputs.files(sharedLibsDirProvider)
@@ -172,7 +172,7 @@ internal class KNodeNativeSharedLinkHook {
                     linkTask.doLast(
                         Action<Task> {
                             val resolvedTask = this as KotlinNativeLink
-                            executeDynamicSharedLink(
+                            dynamicLinker.executeDynamicSharedLink(
                                 linkTask = resolvedTask,
                                 targetName = targetName,
                                 isOptimized = isOptimized,
@@ -182,10 +182,48 @@ internal class KNodeNativeSharedLinkHook {
                                 sharedLibsDir = sharedLibsDirProvider.get().asFile,
                                 manifestFile = manifestFileProvider.get().asFile,
                                 outFile = outFileProvider.get(),
-                                destDir = destDirProvider.get().asFile
+                                destDir = destDirProvider.get().asFile,
+                                stageSharedLibraries = true
                             )
                         }
                     )
+                }
+            }
+        }
+
+        project.tasks.withType(KJestExecTask::class.java).configureEach {
+            if (executionMode.orNull == KJestExecTask.MODE_NATIVE) {
+                val execTask = this
+                val targetBinProvider = execTask.executableFile
+                execTask.doFirst {
+                    val binFile = targetBinProvider.orNull?.asFile ?: return@doFirst
+                    val destDir = binFile.parentFile ?: return@doFirst
+                    val targetSub = destDir.parentFile?.name ?: return@doFirst
+                    val sharedLibsOut = buildDirProp.dir("knode/sharedLibs/$targetSub").get().asFile
+                    if (sharedLibsOut.isDirectory) {
+                        val isMac = KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(targetSub)
+                        val isWin = KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(targetSub)
+                        sharedLibsOut.listFiles()
+                            ?.filter {
+                                val p = it.toPath()
+                                (Files.isSymbolicLink(p) || Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) &&
+                                    KNodeBuildNativeSharedLibsTask.isManagedSharedLibraryFileName(it.name)
+                            }
+                            ?.forEach { src ->
+                                val dst = File(destDir, src.name)
+                                if (!dst.exists()) {
+                                    KNodeSymlinkPreservingCopy.copyEntryPreservingSymlinks(
+                                        src = src,
+                                        dst = dst,
+                                        sourceRoot = sharedLibsOut,
+                                        setExecutableOnBinaries = !isWin
+                                    )
+                                    if (isMac && !Files.isSymbolicLink(dst.toPath())) {
+                                        KNodeNativeLinkerSupport.signMacBinary(dst)
+                                    }
+                                }
+                            }
+                    }
                 }
             }
         }
@@ -201,191 +239,6 @@ internal class KNodeNativeSharedLinkHook {
         if (value != null) {
             dst.attribute(key, value)
         }
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun readKonanHomeProvider(linkTask: KotlinNativeLink): Provider<String> =
-        linkTask.javaClass.getMethod("getKonanHome").invoke(linkTask) as Provider<String>
-
-    private fun readKonanDataDirProvider(linkTask: KotlinNativeLink): Provider<String> {
-        val raw = linkTask.javaClass.getMethod("getKonanDataDir").invoke(linkTask) as Provider<*>
-        return raw.map { it.toString() }.orElse("")
-    }
-
-    private fun executeDynamicSharedLink(
-        linkTask: KotlinNativeLink,
-        targetName: String,
-        isOptimized: Boolean,
-        konanHomeDir: File,
-        konanDataDir: File?,
-        gradleUserHomePathValue: String,
-        sharedLibsDir: File,
-        manifestFile: File,
-        outFile: File,
-        destDir: File
-    ) {
-        val baseArgs = buildBaseCompilerArgs(linkTask)
-        val externalArgs = readExternalDependencyBuildArgs(linkTask)
-
-        val filteredArgs = mutableListOf<String>()
-        var skipNext = false
-        for (arg in baseArgs + externalArgs) {
-            if (skipNext) {
-                skipNext = false
-                continue
-            }
-            when {
-                arg == "-Xcached-library" ||
-                    arg == "-Xcache-directory" ||
-                    arg == "-Xauto-cache-from" ||
-                    arg == "-Xoverride-konan-properties" -> {
-                    skipNext = true
-                }
-                arg.startsWith("-Xcached-library=") ||
-                    arg.startsWith("-Xcache-directory=") ||
-                    arg.startsWith("-Xauto-cache-from=") ||
-                    arg.startsWith("-Xoverride-konan-properties=") ||
-                    arg == "-Xmake-per-file-cache" -> {
-                    // Managed explicitly below.
-                }
-                else -> filteredArgs.add(arg)
-            }
-        }
-
-        if (manifestFile.isFile) {
-            manifestFile.readLines(Charsets.UTF_8)
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .forEach { line ->
-                    val parts = line.split('\t', limit = 2)
-                    if (parts.size == 2) {
-                        filteredArgs.add("-Xcached-library=${parts[0]},${parts[1]}")
-                    }
-                }
-        }
-
-        val shim = KNodeKonanCompilerShim()
-        val hostKonan = KNodeKonanCompilerShim.hostKonanTargetName()
-        filteredArgs.add(
-            "-Xoverride-konan-properties=${shim.buildKonanOverrideArg(hostKonan, targetName, includeLinuxLinkerOverride = true)}"
-        )
-        if (KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName)) {
-            filteredArgs.add("-linker-option")
-            filteredArgs.add("-Wl,--allow-multiple-definition")
-            filteredArgs.add("-linker-option")
-            filteredArgs.add("-Wl,--gc-sections")
-            filteredArgs.add("-linker-option")
-            filteredArgs.add("-lbcrypt")
-            for (winLib in KNodeNativeLinkerSupport.WINDOWS_SYSTEM_LIBS) {
-                filteredArgs.add("-linker-option")
-                filteredArgs.add("-l$winLib")
-            }
-        }
-        if (isOptimized) {
-            filteredArgs.add("-Xbinary=enableReleaseBinaryCache=true")
-        }
-
-        outFile.parentFile?.mkdirs()
-        destDir.mkdirs()
-        if (outFile.exists()) {
-            outFile.delete()
-        }
-
-        val shimDir = File(gradleUserHomePathValue, "caches/knode-native-shared/shims/${konanHomeDir.name}")
-        val shimJar = shim.ensureShimJar(konanHomeDir, shimDir)
-        shim.runKonanc(
-            konanHomeDir = konanHomeDir,
-            shimJar = shimJar,
-            konanDataDir = konanDataDir,
-            args = filteredArgs
-        )
-
-        val activeNames = sharedLibsDir.listFiles()
-            ?.filter {
-                val p = it.toPath()
-                (Files.isSymbolicLink(p) || Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) &&
-                    KNodeBuildNativeSharedLibsTask.isManagedSharedLibraryFileName(it.name)
-            }
-            ?.map { it.name }
-            ?.toSet()
-            .orEmpty()
-
-        destDir.listFiles()?.forEach { existing ->
-            val ep = existing.toPath()
-            if ((Files.isSymbolicLink(ep) || Files.isRegularFile(ep, LinkOption.NOFOLLOW_LINKS)) &&
-                (existing.name.lowercase(Locale.ROOT).endsWith(".dll.a") ||
-                    (KNodeBuildNativeSharedLibsTask.isManagedSharedLibraryFileName(existing.name) &&
-                        existing.name !in activeNames))
-            ) {
-                KNodeSymlinkPreservingCopy.deletePathNoFollow(ep)
-            }
-        }
-
-        val isMac = KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(targetName)
-        val isWin = KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName)
-        sharedLibsDir.listFiles()
-            ?.filter {
-                val p = it.toPath()
-                (Files.isSymbolicLink(p) || Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) &&
-                    KNodeBuildNativeSharedLibsTask.isManagedSharedLibraryFileName(it.name)
-            }
-            ?.sortedWith(
-                compareBy<File> { if (Files.isSymbolicLink(it.toPath())) 1 else 0 }
-                    .thenBy { it.name }
-            )
-            ?.forEach { src ->
-                val dst = File(destDir, src.name)
-                KNodeSymlinkPreservingCopy.copyEntryPreservingSymlinks(
-                    src = src,
-                    dst = dst,
-                    sourceRoot = sharedLibsDir,
-                    setExecutableOnBinaries = !isWin
-                )
-                if (isMac && !Files.isSymbolicLink(dst.toPath())) {
-                    KNodeNativeLinkerSupport.signMacBinary(dst)
-                }
-            }
-
-        if (isMac && outFile.isFile) {
-            KNodeNativeLinkerSupport.signMacBinary(outFile)
-        }
-    }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun buildBaseCompilerArgs(linkTask: KotlinNativeLink): List<String> {
-        val ctxClass = Class.forName(
-            "org.jetbrains.kotlin.gradle.plugin.KotlinCompilerArgumentsProducer\$CreateCompilerArgumentsContext"
-        )
-        val companionObj = ctxClass.getField("Companion").get(null)
-        val defaultCtx = companionObj.javaClass.getMethod("getDefault").invoke(companionObj)
-        val argsObj = linkTask.javaClass
-            .getMethod("createCompilerArguments", ctxClass)
-            .invoke(linkTask, defaultCtx)
-        val commonToolArgsClass = Class.forName("org.jetbrains.kotlin.cli.common.arguments.CommonToolArguments")
-        val argUtilsClass = Class.forName("org.jetbrains.kotlin.compilerRunner.ArgumentUtils")
-        return argUtilsClass
-            .getMethod("convertArgumentsToStringList", commonToolArgsClass)
-            .invoke(null, argsObj) as List<String>
-    }
-
-    private fun readExternalDependencyBuildArgs(linkTask: KotlinNativeLink): List<String> {
-        val getter = linkTask.javaClass.methods.firstOrNull {
-            it.name.startsWith("getExternalDependenciesBuildCompilerArgs") && it.parameterCount == 0
-        } ?: return emptyList()
-        val prop = try {
-            getter.invoke(linkTask)
-        } catch (_: Throwable) {
-            null
-        } ?: return emptyList()
-        val orNullMethod = prop.javaClass.methods.firstOrNull {
-            it.name == "getOrNull" && it.parameterCount == 0
-        } ?: return emptyList()
-        val raw = try {
-            orNullMethod.invoke(prop) as? List<*>
-        } catch (_: Throwable) {
-            null
-        } ?: return emptyList()
-        return raw.mapNotNull { it?.toString() }
     }
 
     companion object {

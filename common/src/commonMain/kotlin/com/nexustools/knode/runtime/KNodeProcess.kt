@@ -253,7 +253,7 @@ object KNodeProcess : KNodeEventEmitter() {
         }
     }
 
-    internal fun resetBackend() {
+    fun resetBackend() {
         backendLock.withLock {
             activeBackend = defaultBackend
         }

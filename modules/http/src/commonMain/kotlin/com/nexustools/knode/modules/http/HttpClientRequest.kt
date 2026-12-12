@@ -183,11 +183,19 @@ open class HttpClientRequest internal constructor(
         return sock.flush()
     }
 
+    private fun isChunkedTransferEncoding(value: String?): Boolean =
+        value?.split(',')?.lastOrNull()?.trim()?.equals("chunked", ignoreCase = true) == true
+
     private fun buildRequestHeadLocked(expectBody: Boolean): ByteArray {
         headersSentFlag = true
         val hasContentLength = headerMap.containsKey("content-length")
         val hasTransferEncoding = headerMap.containsKey("transfer-encoding")
-        if (expectBody && !hasContentLength && !hasTransferEncoding) {
+        if (hasTransferEncoding) {
+            if (isChunkedTransferEncoding(headerMap["transfer-encoding"]?.second)) {
+                chunkedMode = true
+                headerMap.remove("content-length")
+            }
+        } else if (expectBody && !hasContentLength) {
             chunkedMode = true
             headerMap["transfer-encoding"] = "Transfer-Encoding" to "chunked"
         }

@@ -24,7 +24,12 @@ kotlin {
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+        }
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_11
@@ -35,7 +40,6 @@ kotlin {
     iosSimulatorArm64()
 
     macosArm64()
-    macosX64()
 
     mingwX64 {
         binaries.all {
@@ -94,9 +98,16 @@ kotlin {
             api(project(":modules:stream"))
             api(libs.kotlinx.coroutines.core)
         }
-        commonTest.dependencies {
-            implementation(project(":jest:core"))
+        val commonJest = maybeCreate("commonJest").apply {
+            dependencies {
+                implementation(project(":jest:core"))
+            }
         }
+        val jsAndWasmJest = maybeCreate("jsAndWasmJest").apply {
+            dependsOn(commonJest)
+        }
+        maybeCreate("jsJest").apply { dependsOn(jsAndWasmJest) }
+        maybeCreate("wasmJsJest").apply { dependsOn(jsAndWasmJest) }
         named("jvmAndAndroidMain").dependencies {
             implementation(project(":system"))
             implementation(project(":jvm"))

@@ -21,14 +21,18 @@ tasks.withType<KotlinCompile>().configureEach {
     }
 }
 
+kotlin.target.compilations.maybeCreate("jest")
+
 dependencies {
     implementation(libs.kotlin.gradle.plugin)
+    api("com.nexustools.knode.jest:knode-jest-gradle-plugin:0.1.0-SNAPSHOT")
     implementation(gradleApi())
-    testImplementation(project(":jest:core"))
-    testImplementation(gradleTestKit())
+    "jestImplementation"(project(":jest:core"))
+    "jestImplementation"(gradleTestKit())
 }
 
 gradlePlugin {
+    testSourceSets(sourceSets.getByName("jest"))
     plugins {
         create("knodePlugin") {
             id = "com.nexustools.knode"

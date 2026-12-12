@@ -24,7 +24,12 @@ kotlin {
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+        }
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_11
@@ -35,7 +40,6 @@ kotlin {
     iosSimulatorArm64()
 
     macosArm64()
-    macosX64()
 
     mingwX64()
     linuxX64()
@@ -84,9 +88,11 @@ kotlin {
             api(project(":modules:url"))
             implementation(libs.kotlinx.coroutines.core)
         }
-        commonTest.dependencies {
-            implementation(project(":jest:core"))
-            implementation(project(":extensions:socket.io:client"))
+        val commonJest = maybeCreate("commonJest").apply {
+            dependencies {
+                implementation(project(":jest:core"))
+                implementation(project(":extensions:socket.io:client"))
+            }
         }
     }
 }

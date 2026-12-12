@@ -1,6 +1,6 @@
 # Upstream Node.js Conformance Suite (`:conformance:nodejs-suite`)
 
-[`:conformance:nodejs-suite`](../conformance/nodejs-suite) discovers and executes upstream Node.js self-test scripts from `extern/node/test` directly against the NJS + `knode` launcher.
+[`:conformance:nodejs-suite`](../conformance/nodejs-suite) discovers and executes upstream Node.js self-test scripts from `extern/node/test` directly against the NJS + `knode` launcher through unified `knode:jest` (`jestJvm`).
 
 ---
 
@@ -16,12 +16,12 @@
 
 ## 2. Three-Tier Suite Discovery (`NodeTestDiscovery`)
 
-`NodeTestDiscovery` scans all 21 executable directories under `extern/node/test` with zero silent drops:
+`NodeTestDiscovery` scans all 21 executable directories (3,915 scripts) under `extern/node/test` with zero silent drops:
 
 | Tier | Upstream Directories | Execution Behavior |
 | :--- | :--- | :--- |
 | **`TIER_1_CORE`** | `parallel`, `sequential`, `es-module`, `async-hooks`, `message`, `wpt`, `report`, `abort`, `pseudo-tty`, `wasi`, `known_issues` | Executed (`parallel`/`es-module`/`async-hooks`/`message`/`pseudo-tty`/`report`/`wasi` run concurrently; `sequential` and serial suites run 1-at-a-time) |
-| **`TIER_2_AUXILIARY`** | `pummel`, `internet`, `benchmark`, `doctool` | Executed under `runNodejsAllConformance` |
+| **`TIER_2_AUXILIARY`** | `pummel`, `internet`, `benchmark`, `doctool` | Executed when `-Pknode.nodejs.tier=all` |
 | **`TIER_3_ABI_EXTERNAL`** | `addons`, `node-api`, `js-native-api`, `tick-processor`, `v8-updates`, `embedding` | Classified explicitly as `NodeTestOutcomeKind.ABI_EXTERNAL` (native C++/V8/N-API ABI suites) |
 
 Additional `tools/test.py` mechanics replicated by `NodeOfficialTestSuiteRunner`:
@@ -33,18 +33,32 @@ Additional `tools/test.py` mechanics replicated by `NodeOfficialTestSuiteRunner`
 
 ---
 
-## 3. Running Conformance Suites
+## 3. Running Conformance Suites via `jestJvm`
+
+`:conformance:nodejs-suite` runs `NodeOfficialSuiteJestSpec` (`@JestSuite("NodeOfficialTestSuite")`) via `jestJvm`. The `syncNodejsSuiteConfig` task forwards Gradle properties into `build/nodejs-conformance-config.properties`:
 
 ```bash
-# Run Tier 1 core conformance suites
-./gradlew :conformance:nodejs-suite:runNodejsTier1Conformance \
+# Default sample mode (validates discovery/parsers + 5-test smoke sample when NJS launcher is present)
+./gradlew :conformance:nodejs-suite:jestJvm
+
+# Run Tier 1 core conformance suites against NJS
+./gradlew :conformance:nodejs-suite:jestJvm \
+  -Pknode.nodejs.tier=tier1 \
   -Pknode.njs.executable=/path/to/njs-node \
   -Pknode.nodejs.testRoot=/path/to/extern/node/test
 
 # Run Tier 1 + Tier 2 and classify Tier 3 ABI_EXTERNAL
-./gradlew :conformance:nodejs-suite:runNodejsAllConformance \
+./gradlew :conformance:nodejs-suite:jestJvm \
+  -Pknode.nodejs.tier=all \
   -Pknode.njs.executable=/path/to/njs-node \
   -Pknode.nodejs.testRoot=/path/to/extern/node/test
 ```
 
-Supported Gradle properties: `knode.nodejs.tier`, `knode.njs.executable`, `knode.nodejs.testRoot`, `knode.nodejs.workers`, and `knode.nodejs.baseline`.
+Supported Gradle properties:
+- `knode.nodejs.tier` (`sample` default, `tier1`, or `all`)
+- `knode.njs.executable` (path to NJS launcher script, binary, or standalone JAR)
+- `knode.nodejs.testRoot` (path to `extern/node/test`)
+- `knode.nodejs.workers`
+- `knode.nodejs.baseline` (baseline JSON for `NodeTestManifestReporter.checkRegressionRatchet`)
+
+Reports are written to `conformance/nodejs-suite/build/reports/nodejs-conformance/manifest.json`, and JUnit XML results are written to `conformance/nodejs-suite/build/test-results/jestJvm/`.

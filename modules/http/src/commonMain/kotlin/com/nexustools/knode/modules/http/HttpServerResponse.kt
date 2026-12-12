@@ -28,6 +28,10 @@ open class HttpServerResponse internal constructor(
     private var headersSentFlag = false
     private var chunkedMode = false
     private var bodylessMode = false
+    private var wireCompleteFlag = false
+
+    internal val isWireComplete: Boolean
+        get() = lock.withLock { wireCompleteFlag }
 
     override var statusCode: Int
         get() = lock.withLock { statusCodeValue }
@@ -92,6 +96,11 @@ open class HttpServerResponse internal constructor(
     }
 
     override fun writeChunk(chunk: KNodeBuffer): KNodePromise<Unit> {
+        val loop = KNodeEventLoop.current()
+        if (socket.destroyed || socket.isDisposed) {
+            dispose()
+            return KNodePromise.reject(KNodeException("Socket closed", code = "ERR_STREAM_DESTROYED"), loop)
+        }
         val raw = chunk.toByteArray()
         val headBytes = lock.withLock {
             if (!headersSentFlag) buildHeadBytesLocked() else null
@@ -105,13 +114,31 @@ open class HttpServerResponse internal constructor(
             headBytes != null && bodyBytes.isNotEmpty() -> headBytes + bodyBytes
             headBytes != null -> headBytes
             bodyBytes.isNotEmpty() -> bodyBytes
-            else -> return KNodePromise.resolve(Unit, KNodeEventLoop.current())
+            else -> return KNodePromise.resolve(Unit, loop)
         }
-        socket.write(KNodeBuffer.wrap(combined))
-        return KNodePromise.resolve(Unit, KNodeEventLoop.current())
+        val drainedImmediately = try {
+            socket.write(KNodeBuffer.wrap(combined))
+        } catch (err: Throwable) {
+            dispose()
+            return KNodePromise.reject(err, loop)
+        }
+        if (drainedImmediately) {
+            return KNodePromise.resolve(Unit, loop)
+        }
+        return socket.flush().then {
+            if (socket.destroyed || socket.isDisposed) {
+                dispose()
+                throw KNodeException("Socket closed before drain", code = "ERR_STREAM_DESTROYED")
+            }
+        }
     }
 
     override fun finalWrite(): KNodePromise<Unit> {
+        val loop = KNodeEventLoop.current()
+        if (socket.destroyed || socket.isDisposed) {
+            dispose()
+            return KNodePromise.resolve(Unit, loop)
+        }
         val headBytes = lock.withLock {
             if (!headersSentFlag) buildHeadBytesLocked() else null
         }
@@ -125,9 +152,17 @@ open class HttpServerResponse internal constructor(
             else -> ByteArray(0)
         }
         if (finalPayload.isNotEmpty()) {
-            socket.write(KNodeBuffer.wrap(finalPayload))
+            try {
+                socket.write(KNodeBuffer.wrap(finalPayload))
+            } catch (err: Throwable) {
+                dispose()
+                return KNodePromise.reject(err, loop)
+            }
         }
-        return socket.flush().then {
+        lock.withLock { wireCompleteFlag = true }
+        return socket.flush().catchError {
+            // Peer may close the TCP socket immediately after receiving the final response bytes.
+        }.then {
             onFinishComplete(shouldCloseAfterResponse())
         }
     }
@@ -137,6 +172,9 @@ open class HttpServerResponse internal constructor(
         return closeAfterResponse || connVal.equals("close", ignoreCase = true)
     }
 
+    private fun isChunkedTransferEncoding(value: String?): Boolean =
+        value?.split(',')?.lastOrNull()?.trim()?.equals("chunked", ignoreCase = true) == true
+
     private fun buildHeadBytesLocked(): ByteArray {
         headersSentFlag = true
         val code = statusCodeValue
@@ -144,9 +182,16 @@ open class HttpServerResponse internal constructor(
             requestMethod.equals("HEAD", ignoreCase = true)
         val hasContentLength = headerMap.containsKey("content-length")
         val hasTransferEncoding = headerMap.containsKey("transfer-encoding")
-        if (!bodylessMode && !hasContentLength && !hasTransferEncoding) {
-            chunkedMode = true
-            headerMap["transfer-encoding"] = "Transfer-Encoding" to "chunked"
+        if (!bodylessMode) {
+            if (hasTransferEncoding) {
+                if (isChunkedTransferEncoding(headerMap["transfer-encoding"]?.second)) {
+                    chunkedMode = true
+                    headerMap.remove("content-length")
+                }
+            } else if (!hasContentLength) {
+                chunkedMode = true
+                headerMap["transfer-encoding"] = "Transfer-Encoding" to "chunked"
+            }
         }
         if (closeAfterResponse && !headerMap.containsKey("connection")) {
             headerMap["connection"] = "Connection" to "close"

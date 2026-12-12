@@ -8,15 +8,17 @@ On native desktop targets (`mingwX64`, `linuxX64`, `linuxArm64`, `macosArm64`, `
 
 | Group | Tier | Windows (`mingw*`) | Linux (`linux*`) | macOS (`macos*`) |
 | :--- | :--- | :--- | :--- | :--- |
-| Core runtime (`stdlib`, `common`, `system`, `apple`, coroutines) | `TIER_CORE` (10) | `knode.dll` | `libknode.so` | `libknode.dylib` |
+| Kotlin/Native runtime (`stdlib`, `platform.*`, coroutines) | `TIER_KLIB` (0) | `klib.dll` | `libklib.so` | `libklib.dylib` |
+| Core runtime (`:common`, `:system`, `:apple`) | `TIER_CORE` (10) | `knode.dll` | `libknode.so` | `libknode.dylib` |
 | Desktop host runtime (`:desktop`) | `TIER_DESKTOP` (20) | `knode-windows.dll` | `libknode-linux.so` | `libknode-macos.dylib` |
 | Built-in Node.js modules (`:modules:<mod>`) | `TIER_MODULES` (30) | `knode-mod-<mod>.dll` | `libknode-mod-<mod>.so` | `libknode-mod-<mod>.dylib` |
 | First-party extensions (`:extensions:<ext>`) | `TIER_EXTENSIONS` (40) | `knode-ext-<ext>.dll` | `libknode-ext-<ext>.so` | `libknode-ext-<ext>.dylib` |
 | Jest testing framework (`:jest:core`, `:jest:cli`) | `TIER_TESTING` (50) | `knode-jest.dll` | `libknode-jest.so` | `libknode-jest.dylib` |
 
 Notes:
-- Windows DLLs intentionally omit the `lib` prefix (`knode.dll`, `knode-mod-fs.dll`) and pair with `.dll.a` import libraries during linking (`.dll.a` files are excluded when staging runtime binaries).
-- `KNodeBuildNativeSharedLibsTask` compiles klibs through Stage A (`dynamic_cache` / `static_cache` for `platform.*`) and Stage B group linking (`clang++` / `ld.lld` / `xcrun ld`), cached under `<gradleUserHome>/caches/knode-native-shared/`.
+- Windows DLLs intentionally omit the `lib` prefix (`klib.dll`, `knode.dll`, `knode-mod-fs.dll`) and pair with `.dll.a` import libraries during linking (`.dll.a` files are excluded when staging runtime binaries).
+- `KNodeBuildNativeSharedLibsTask` compiles klibs through Stage A (`dynamic_cache` / `static_cache` for `platform.*`) and Stage B group linking (`clang++` / `ld.lld` / `xcrun ld`), cached under `<gradleUserHome>/caches/knode-native-shared/`. `KNodeWindowsCoffObjectPartitioner` and `KNodeKonanCompilerShim` handle Windows COFF object partitioning and Konan compiler caching.
+- `KNodeNativeSharedLinkHook` attaches both native app executables and `jestRunner` (`KJestExecTask`) native test executables, using `KNodeSymlinkPreservingCopy` so POSIX symlinks are preserved and Windows directory junctions are never traversed during staging or cleanup.
 
 ---
 

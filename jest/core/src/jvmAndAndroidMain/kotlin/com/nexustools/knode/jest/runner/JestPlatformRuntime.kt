@@ -2,7 +2,6 @@ package com.nexustools.knode.jest.runner
 
 import com.nexustools.knode.jest.mock.FakeTimersController
 import com.nexustools.knode.loop.KNodeEventLoop
-import com.nexustools.knode.loop.KNodeLoopPlatformSupport
 import kotlinx.coroutines.ThreadContextElement
 import kotlinx.coroutines.runBlocking
 import java.io.File
@@ -21,11 +20,11 @@ internal actual object JestPlatformRuntime {
         override val key: CoroutineContext.Key<*> = Key
 
         override fun updateThreadContext(context: CoroutineContext): Pair<KNodeEventLoop?, Any?> {
-            val prevLoop = KNodeLoopPlatformSupport.currentLoop()
+            val prevLoop = KNodeEventLoop.currentOrNull()
             val prevCtx = activeTestContextLocal.get()
             val desiredLoop = loopProvider()
             if (desiredLoop != null) {
-                KNodeLoopPlatformSupport.setCurrentLoop(desiredLoop)
+                KNodeEventLoop.setCurrent(desiredLoop)
             }
             if (testContext != null) {
                 activeTestContextLocal.set(testContext)
@@ -37,7 +36,7 @@ internal actual object JestPlatformRuntime {
             context: CoroutineContext,
             oldState: Pair<KNodeEventLoop?, Any?>
         ) {
-            KNodeLoopPlatformSupport.setCurrentLoop(oldState.first)
+            KNodeEventLoop.setCurrent(oldState.first)
             if (oldState.second == null) {
                 activeTestContextLocal.remove()
             } else {
@@ -126,4 +125,6 @@ internal actual object JestPlatformRuntime {
     }
 
     actual fun tryPatchGlobalFakeTimers(controller: FakeTimersController): (() -> Unit)? = null
+
+    actual fun shouldDeferMainExecution(): Boolean = false
 }

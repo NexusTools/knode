@@ -88,12 +88,17 @@ class WritableStreamDefaultWriter internal constructor(
     }
 
     internal fun rejectReady(reason: Throwable) {
-        val r = lock.withLock { readyResolvers }
-        if (r.promise.state.name == "PENDING") {
-            r.reject(reason)
-        } else {
-            readyResolvers = KNodePromise.withResolvers<Unit>().also { it.reject(reason) }
+        val target = lock.withLock {
+            val r = readyResolvers
+            if (r.promise.state.name == "PENDING") {
+                r
+            } else {
+                KNodePromise.withResolvers<Unit>().also { readyResolvers = it }
+            }
         }
+        // WHATWG WritableStreamDefaultWriterEnsureReadyPromiseRejected: mark [[PromiseIsHandled]] = true
+        target.promise.catchError { }
+        target.reject(reason)
     }
 
     internal fun resolveClosed() {

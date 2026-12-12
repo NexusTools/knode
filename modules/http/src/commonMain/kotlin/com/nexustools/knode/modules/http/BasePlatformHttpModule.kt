@@ -86,7 +86,7 @@ internal class BasePlatformHttpModule(
         callback: ((KNodeHttpIncomingMessage) -> Unit)?
     ): KNodeHttpClientRequest {
         val req = request(url, options.copy(method = "GET"), callback)
-        req.end()
+        req.end().then(onFulfilled = {}, onRejected = {})
         return req
     }
 }

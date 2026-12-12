@@ -21,9 +21,21 @@ tasks.withType<KotlinCompile>().configureEach {
     }
 }
 
+tasks.named<org.gradle.language.jvm.tasks.ProcessResources>("processResources") {
+    val agentsTemplate = layout.projectDirectory.file("../templates/AGENTS.md").asFile
+    require(agentsTemplate.isFile) {
+        "Missing KNode consumer template: ${agentsTemplate.absolutePath}"
+    }
+    from(agentsTemplate) {
+        into("META-INF/knode/templates")
+    }
+}
+
+kotlin.target.compilations.maybeCreate("jest")
+
 dependencies {
     implementation(kotlin("stdlib"))
-    testImplementation(project(":jest:core"))
+    "jestImplementation"(project(":jest:core"))
 }
 
 tasks.jar {

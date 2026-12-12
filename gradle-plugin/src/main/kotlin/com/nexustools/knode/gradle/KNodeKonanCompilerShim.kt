@@ -431,13 +431,27 @@ open class KNodeKonanCompilerShim {
             memberName = "append",
             memberDesc = "(Ljava/lang/String;)Ljava/lang/StringBuilder;"
         )
-        val cpFileChild = findMemberRefIndex(
+        val cpFileChild = findMemberRefIndexOrNull(
             cp = cp,
             tag = 10,
             ownerInternalName = "org/jetbrains/kotlin/konan/file/File",
             memberName = "child",
             memberDesc = "(Ljava/lang/String;)Lorg/jetbrains/kotlin/konan/file/File;"
         )
+        val cpPathResolve = findMemberRefIndexOrNull(
+            cp = cp,
+            tag = 11,
+            ownerInternalName = "java/nio/file/Path",
+            memberName = "resolve",
+            memberDesc = "(Ljava/lang/String;)Ljava/nio/file/Path;"
+        )
+        val (cpChildOrResolve, childOrResolveOpcode) = when {
+            cpFileChild != null -> cpFileChild to 0xB6
+            cpPathResolve != null -> cpPathResolve to 0xB9
+            else -> error(
+                "Constant pool entry not found for org/jetbrains/kotlin/konan/file/File.child (tag=10) or java/nio/file/Path.resolve (tag=11)"
+            )
+        }
 
         val baseIdx = cp.size
         val idxStrClassUtf8 = baseIdx
@@ -508,7 +522,8 @@ open class KNodeKonanCompilerShim {
                 methodName == "getPerFileCachedLibraryName" &&
                     methodDesc == "(Lorg/jetbrains/kotlin/library/KotlinLibrary;)Ljava/lang/String;" -> 2
                 methodName == "computeLibraryCacheDirectory" &&
-                    methodDesc?.startsWith("(Lorg/jetbrains/kotlin/konan/file/File;Lorg/jetbrains/kotlin/library/KotlinLibrary;") == true -> 3
+                    (methodDesc?.startsWith("(Lorg/jetbrains/kotlin/konan/file/File;Lorg/jetbrains/kotlin/library/KotlinLibrary;") == true ||
+                        methodDesc?.startsWith("(Ljava/nio/file/Path;Lorg/jetbrains/kotlin/library/KotlinLibrary;") == true) -> 3
                 else -> 0
             }
 
@@ -532,7 +547,8 @@ open class KNodeKonanCompilerShim {
                         patchMode = patchMode,
                         cpGetUniqueName = cpGetUniqueName,
                         cpSbAppend = cpSbAppend,
-                        cpFileChild = cpFileChild,
+                        cpFileChild = cpChildOrResolve,
+                        childOrResolveOpcode = childOrResolveOpcode,
                         sanitizeInstr = sanitizeInstr
                     )
                     val newMaxStack = maxOf(maxStack + 2, 4)
@@ -564,6 +580,7 @@ open class KNodeKonanCompilerShim {
         cpGetUniqueName: Int,
         cpSbAppend: Int,
         cpFileChild: Int,
+        childOrResolveOpcode: Int,
         sanitizeInstr: ByteArray
     ): ByteArray {
         val getUniqueHi = ((cpGetUniqueName ushr 8) and 0xFF).toByte()
@@ -607,7 +624,7 @@ open class KNodeKonanCompilerShim {
                     if ((code[i].toInt() and 0xFF) == 0xB8 &&
                         code[i + 1] == getUniqueHi &&
                         code[i + 2] == getUniqueLo &&
-                        (code[i + 3].toInt() and 0xFF) == 0xB6 &&
+                        (code[i + 3].toInt() and 0xFF) == childOrResolveOpcode &&
                         code[i + 4] == childHi &&
                         code[i + 5] == childLo
                     ) {
@@ -817,13 +834,13 @@ open class KNodeKonanCompilerShim {
         return ParsedConstantPool(entries = entries, cpEndOffset = pos)
     }
 
-    private fun findMemberRefIndex(
+    private fun findMemberRefIndexOrNull(
         cp: Array<CpEntry?>,
         tag: Int,
         ownerInternalName: String,
         memberName: String,
         memberDesc: String
-    ): Int {
+    ): Int? {
         for (idx in 1 until cp.size) {
             val entry = cp[idx] ?: continue
             if (entry.tag != tag) continue
@@ -836,10 +853,25 @@ open class KNodeKonanCompilerShim {
                 return idx
             }
         }
-        error(
+        return null
+    }
+
+    private fun findMemberRefIndex(
+        cp: Array<CpEntry?>,
+        tag: Int,
+        ownerInternalName: String,
+        memberName: String,
+        memberDesc: String
+    ): Int =
+        findMemberRefIndexOrNull(
+            cp = cp,
+            tag = tag,
+            ownerInternalName = ownerInternalName,
+            memberName = memberName,
+            memberDesc = memberDesc
+        ) ?: error(
             "Constant pool entry (tag=$tag) not found for $ownerInternalName.$memberName:$memberDesc"
         )
-    }
 
     private fun readU2(bytes: ByteArray, offset: Int): Int =
         ((bytes[offset].toInt() and 0xFF) shl 8) or (bytes[offset + 1].toInt() and 0xFF)

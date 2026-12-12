@@ -348,7 +348,7 @@ internal object KNodeNativeLinkerSupport {
             add("-ldl")
             add("-lm")
             add("-lpthread")
-            if (groupId == KNodeNativeSharedLibraryCatalog.CORE_STEM) {
+            if (groupId == KNodeNativeSharedLibraryCatalog.KLIB_STEM) {
                 add("--defsym")
                 add("__cxa_demangle=Konan_cxa_demangle")
             }
@@ -367,6 +367,183 @@ internal object KNodeNativeLinkerSupport {
             outSo.delete()
         }
         runProcess(cmd)
+    }
+
+    fun linkWindowsSharedLibraryOrShards(
+        llvmHomeDir: File,
+        dependenciesDir: File,
+        konanProps: Properties,
+        konanTarget: String,
+        groupId: String,
+        objectFiles: List<File>,
+        staticArchives: List<File>,
+        platformStaticArchives: List<File>,
+        upstreamLibraries: List<File>,
+        extraLinkerOpts: List<String>,
+        forcedExportSymbols: List<String>,
+        weakExportsDefFile: File?,
+        libDir: File,
+        implibDir: File,
+        strip: Boolean,
+        workDir: File,
+        partitioner: KNodeWindowsCoffObjectPartitioner = KNodeWindowsCoffObjectPartitioner()
+    ) {
+        val primaryDll = File(libDir, "$groupId.dll")
+        val primaryImplib = File(implibDir, "$groupId.dll.a")
+        val winShardsDir = File(workDir, "winShards")
+        val shards = partitioner.partitionObjectsIntoExportShards(
+            objectFiles = objectFiles,
+            outputDir = winShardsDir
+        )
+        if (shards.size <= 1) {
+            val cleanedObjectFiles = partitioner.stripExcludeSymbolsDirectives(
+                objectFiles = objectFiles,
+                destDir = File(workDir, "winCleanedObjs")
+            )
+            linkWindowsSharedLibrary(
+                llvmHomeDir = llvmHomeDir,
+                dependenciesDir = dependenciesDir,
+                konanProps = konanProps,
+                konanTarget = konanTarget,
+                objectFiles = cleanedObjectFiles,
+                staticArchives = staticArchives,
+                platformStaticArchives = platformStaticArchives,
+                upstreamLibraries = upstreamLibraries,
+                extraLinkerOpts = extraLinkerOpts,
+                forcedExportSymbols = forcedExportSymbols,
+                weakExportsDefFile = weakExportsDefFile,
+                outDll = primaryDll,
+                outImplib = primaryImplib,
+                strip = strip
+            )
+            return
+        }
+
+        val clangPlusPlus = resolveLlvmTool(llvmHomeDir, "clang++")
+        val ldLld = resolveLlvmTool(llvmHomeDir, "ld.lld")
+        val lldExe = resolveLlvmTool(llvmHomeDir, "lld")
+        val sysRootRel = resolveTargetKonanProperty(konanProps, "targetSysRoot", host = null, target = konanTarget)
+            ?: throw GradleException("targetSysRoot.$konanTarget missing in konan.properties")
+        val sysRoot = File(dependenciesDir, sysRootRel)
+
+        val shard0MergedExports = LinkedHashMap<String, Boolean>()
+        for (sym in shards[0].exportedSymbols) {
+            shard0MergedExports[sym.name] = sym.isData
+        }
+        val extraDefExports = KNodeWindowsCoffObjectPartitioner.parseWindowsModuleDefExports(weakExportsDefFile)
+        for (sym in extraDefExports) {
+            shard0MergedExports.putIfAbsent(sym.name, sym.isData)
+        }
+        for (archive in staticArchives) {
+            for (sym in partitioner.collectDefinedExternalSymbolsFromArchive(archive)) {
+                shard0MergedExports.putIfAbsent(sym.name, sym.isData)
+            }
+        }
+        for (forcedSym in forcedExportSymbols) {
+            val bare = forcedSym.trim().removePrefix("_")
+            if (bare.isNotEmpty()) {
+                shard0MergedExports.putIfAbsent(bare, false)
+            }
+        }
+
+        val stems = shards.map { if (it.shardIndex == 0) groupId else "$groupId-p${it.shardIndex}" }
+        val defFiles = shards.mapIndexed { idx, shard ->
+            val stem = stems[idx]
+            val defFile = File(winShardsDir, "$stem.def")
+            val exports = if (idx == 0) {
+                shard0MergedExports.entries.map {
+                    KNodeWindowsCoffObjectPartitioner.WindowsExportedSymbol(it.key, it.value)
+                }
+            } else {
+                shard.exportedSymbols
+            }
+            KNodeWindowsCoffObjectPartitioner.writeWindowsModuleDefFile(
+                libraryName = "$stem.dll",
+                exports = exports,
+                defFile = defFile
+            )
+            defFile
+        }
+
+        val preImplibs = shards.mapIndexed { idx, _ ->
+            val stem = stems[idx]
+            val preImplib = File(winShardsDir, "$stem.pre.dll.a")
+            if (preImplib.exists()) {
+                preImplib.delete()
+            }
+            runProcess(
+                listOf(
+                    lldExe.absolutePath,
+                    "-flavor",
+                    "link",
+                    "/lib",
+                    "/machine:x64",
+                    "/def:${defFiles[idx].absolutePath}",
+                    "/out:${preImplib.absolutePath}"
+                )
+            )
+            preImplib
+        }
+
+        for (idx in shards.indices) {
+            val stem = stems[idx]
+            val shard = shards[idx]
+            val outDll = File(libDir, "$stem.dll")
+            val outImplib = File(implibDir, "$stem.dll.a")
+            if (outDll.exists()) outDll.delete()
+            if (outImplib.exists()) outImplib.delete()
+
+            val cmd = buildList {
+                add(clangPlusPlus.absolutePath)
+                add("--sysroot")
+                add(sysRoot.absolutePath)
+                add("-target")
+                add("x86_64-pc-windows-gnu")
+                add("-shared")
+                add("-fuse-ld=${ldLld.absolutePath}")
+                add("-Wl,--allow-multiple-definition")
+                add("-Wl,--out-implib,${outImplib.absolutePath}")
+                if (idx == 0) {
+                    for (sym in forcedExportSymbols) {
+                        add("-Wl,-u,$sym")
+                    }
+                }
+                if (strip) {
+                    add("-Wl,-S")
+                }
+                add("-o")
+                add(outDll.absolutePath)
+                shard.objectFiles.forEach { add(it.absolutePath) }
+                add(defFiles[idx].absolutePath)
+                if (idx == 0 && staticArchives.isNotEmpty()) {
+                    add("-Wl,--whole-archive")
+                    staticArchives.forEach { add(it.absolutePath) }
+                    add("-Wl,--no-whole-archive")
+                }
+                for (j in preImplibs.indices) {
+                    if (j != idx) {
+                        add(preImplibs[j].absolutePath)
+                    }
+                }
+                if (platformStaticArchives.isNotEmpty()) {
+                    add("-Wl,--start-group")
+                    platformStaticArchives.forEach { add(it.absolutePath) }
+                    add("-Wl,--end-group")
+                }
+                upstreamLibraries.forEach { add(it.absolutePath) }
+                addAll(extraLinkerOpts)
+                add("-static-libgcc")
+                add("-static-libstdc++")
+                add("-lbcrypt")
+                add("-Wl,--dynamicbase")
+                add("-Wl,--gc-sections")
+                add("-Wl,-Bstatic,--whole-archive")
+                add("-lwinpthread")
+                add("-Wl,--no-whole-archive,-Bdynamic")
+                WINDOWS_SYSTEM_LIBS.forEach { add("-l$it") }
+            }
+            runProcess(cmd)
+        }
     }
 
     fun linkWindowsSharedLibrary(

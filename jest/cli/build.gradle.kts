@@ -22,14 +22,6 @@ kotlin {
         }
     }
 
-    macosX64 {
-        binaries {
-            executable("kjest") {
-                entryPoint = "com.nexustools.knode.jest.cli.main"
-            }
-        }
-    }
-
     mingwX64 {
         binaries {
             executable("kjest") {

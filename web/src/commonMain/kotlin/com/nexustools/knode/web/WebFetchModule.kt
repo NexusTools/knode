@@ -16,15 +16,20 @@ import kotlin.js.JsAny
  * 1:1 Web `globalThis.fetch` / `Request` / `Response` / `Headers` implementation for `node:fetch`.
  */
 class WebFetchModule : KNodeFetchModule {
-    override fun fetch(url: String, init: KNodeFetchRequestInit): KNodePromise<KNodeFetchResponse> =
-        WebPlatformBridge.webFetch(
+    override fun fetch(url: String, init: KNodeFetchRequestInit): KNodePromise<KNodeFetchResponse> {
+        KNodeFetchRequestInit.invalidCacheModeException(init.cache)?.let { err ->
+            return KNodePromise.reject(err, WebHelpers.activeEventLoop())
+        }
+        return WebPlatformBridge.webFetch(
             url = url,
             method = init.method,
             headers = init.headers,
             body = init.body,
             redirect = init.redirect,
-            signal = init.signal
+            signal = init.signal,
+            cache = init.cache
         ).then { rawResp -> BrowserFetchResponse(rawResp) }
+    }
 
     override fun createHeaders(init: Map<String, String>): KNodeFetchHeaders =
         BrowserFetchHeaders(WebPlatformBridge.createHeaders(init))

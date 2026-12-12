@@ -285,6 +285,10 @@ class ReadableStream(
 
         val reader = getReader()
         val writer = destination.getWriter()
+        // WHATWG ReadableStreamPipeTo sets [[PromiseIsHandled]] = true on internal reader/writer promises
+        reader.closed.catchError { }
+        writer.closed.catchError { }
+        writer.ready.catchError { }
         val resolvers = KNodePromise.withResolvers<Unit>(eventLoop)
         val pipeLock = KNodePlatformLock()
         var shuttingDown = false
@@ -399,6 +403,8 @@ class ReadableStream(
 
     override fun tee(): Pair<KNodeWebReadableStream, KNodeWebReadableStream> {
         val reader = getReader()
+        // WHATWG ReadableStreamTee tracks source errors via branch1/branch2; internal reader.closed is handled
+        reader.closed.catchError { }
         val teeLock = KNodePlatformLock()
         var canceled1 = false
         var canceled2 = false

@@ -18,6 +18,7 @@ import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.runtime.KNodeProcess
 import com.nexustools.knode.runtime.knodeBlockingIoDispatcher
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -52,6 +53,20 @@ open class ChildProcess internal constructor(
     private var stderrEnded = false
     private var processExited = false
     private var closeEmitted = false
+    private var stdoutBackpressureGate: CompletableDeferred<Unit>? = null
+    private var stdoutPushSettledGate: CompletableDeferred<Boolean>? = null
+
+    private fun releaseStdoutBackpressureGate() {
+        val (settled, gate) = stateLock.withLock {
+            val s = stdoutPushSettledGate
+            val g = stdoutBackpressureGate
+            stdoutPushSettledGate = null
+            stdoutBackpressureGate = null
+            s to g
+        }
+        settled?.complete(false)
+        gate?.complete(Unit)
+    }
 
     private val stdinStream = object : Writable(KNodeStreamOptions(autoDestroy = false)) {
         override fun writeChunk(chunk: KNodeBuffer): KNodePromise<Unit> {
@@ -86,7 +101,11 @@ open class ChildProcess internal constructor(
         }
     }
 
-    private val stdoutStream = object : Readable(KNodeStreamOptions(autoDestroy = true)) {}
+    private val stdoutStream = object : Readable(KNodeStreamOptions(autoDestroy = true)) {
+        override fun constructRead(size: Int) {
+            releaseStdoutBackpressureGate()
+        }
+    }
     private val stderrStream = object : Readable(KNodeStreamOptions(autoDestroy = true)) {}
 
     override val pid: Int?
@@ -163,25 +182,79 @@ open class ChildProcess internal constructor(
         }
 
         ioScope.launch {
-            while (true) {
-                val chunk = try {
-                    launched.readStdoutChunk(65536)
-                } catch (_: Throwable) {
-                    null
+            try {
+                while (!stateLock.withLock { killedFlag || disposedFlag }) {
+                    val chunk = try {
+                        launched.readStdoutChunk(65536)
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (chunk == null) {
+                        break
+                    }
+                    if (chunk.isNotEmpty()) {
+                        val pushSettled = CompletableDeferred<Boolean>()
+                        val gate = CompletableDeferred<Unit>()
+                        stateLock.withLock {
+                            stdoutPushSettledGate = pushSettled
+                            stdoutBackpressureGate = gate
+                        }
+                        loop.enqueuePendingCallback {
+                            val keepReading = stdoutStream.push(KNodeBuffer.from(chunk))
+                            val shouldPause = !keepReading &&
+                                !stdoutStream.isDisposed &&
+                                !stdoutStream.isEnded &&
+                                !stateLock.withLock { killedFlag || disposedFlag }
+                            if (!shouldPause) {
+                                stateLock.withLock {
+                                    if (stdoutBackpressureGate === gate) {
+                                        stdoutBackpressureGate = null
+                                    }
+                                    if (stdoutPushSettledGate === pushSettled) {
+                                        stdoutPushSettledGate = null
+                                    }
+                                }
+                                gate.complete(Unit)
+                            }
+                            stateLock.withLock {
+                                if (stdoutPushSettledGate === pushSettled) {
+                                    stdoutPushSettledGate = null
+                                }
+                            }
+                            pushSettled.complete(shouldPause)
+                        }
+                        loop.hook.wakeUp()
+                        val shouldPause = try {
+                            pushSettled.await()
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        if (shouldPause && !stateLock.withLock { killedFlag || disposedFlag }) {
+                            try {
+                                gate.await()
+                            } catch (_: Throwable) {
+                                break
+                            }
+                        } else {
+                            stateLock.withLock {
+                                if (stdoutBackpressureGate === gate) {
+                                    stdoutBackpressureGate = null
+                                }
+                            }
+                            gate.complete(Unit)
+                        }
+                    }
                 }
-                if (chunk == null) {
-                    loop.enqueuePendingCallback {
+            } finally {
+                releaseStdoutBackpressureGate()
+                loop.enqueuePendingCallback {
+                    if (!stdoutEnded) {
                         stdoutStream.push(null)
                         stdoutEnded = true
                         maybeEmitClose()
                     }
-                    break
                 }
-                if (chunk.isNotEmpty()) {
-                    loop.enqueuePendingCallback {
-                        stdoutStream.push(KNodeBuffer.from(chunk))
-                    }
-                }
+                loop.hook.wakeUp()
             }
         }
 
@@ -237,6 +310,7 @@ open class ChildProcess internal constructor(
         val killedNow = h.kill(signal)
         if (killedNow) {
             stateLock.withLock { killedFlag = true }
+            releaseStdoutBackpressureGate()
         }
         return killedNow
     }
@@ -323,6 +397,7 @@ open class ChildProcess internal constructor(
             }
         }
         if (alreadyDisposed) return
+        releaseStdoutBackpressureGate()
         cancelGuards()
         h?.close()
         releaseLoopRef()
@@ -344,6 +419,7 @@ open class ChildProcess internal constructor(
                 Triple(true, exitCodeValue, signalCodeValue)
             }
         }
+        releaseStdoutBackpressureGate()
         if (shouldEmit) {
             emit("close", code, sig)
         }

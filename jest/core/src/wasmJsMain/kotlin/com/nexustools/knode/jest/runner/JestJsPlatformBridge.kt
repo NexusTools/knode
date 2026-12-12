@@ -45,8 +45,11 @@ private external fun wSetNodeExitCode(code: Int)
 @JsFun("(line) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { globalThis.fetch(cb + '/__kjest_log', { method: 'POST', body: line + '\\n', keepalive: true }); } } } catch(e) {} }")
 private external fun wPostBrowserLog(line: String)
 
-@JsFun("(code) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { globalThis.fetch(cb + '/__kjest_done?code=' + code, { method: 'POST', keepalive: true }); } } } catch(e) {} }")
+@JsFun("(code) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { const pending = Array.isArray(globalThis.__kjestPendingPosts) ? globalThis.__kjestPendingPosts : []; Promise.allSettled(pending).then(() => globalThis.fetch(cb + '/__kjest_done?code=' + code, { method: 'POST', keepalive: true })); } } } catch(e) {} }")
 private external fun wPostBrowserDone(code: Int)
+
+@JsFun("(path, body) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { if (!Array.isArray(globalThis.__kjestPendingPosts)) globalThis.__kjestPendingPosts = []; const req = globalThis.fetch(cb + '/__kjest_report?path=' + encodeURIComponent(path), { method: 'POST', body: body, keepalive: true }); globalThis.__kjestPendingPosts.push(req); return true; } } } catch(e) {} return false; }")
+private external fun wPostBrowserReport(path: String, body: String): Boolean
 
 @JsFun("(n) => { if (typeof globalThis.process !== 'undefined' && typeof globalThis.process.getBuiltinModule === 'function') { try { return globalThis.process.getBuiltinModule('node:' + n) || globalThis.process.getBuiltinModule(n); } catch(e) {} } if (typeof require === 'function') { try { return require(n); } catch(e) {} } if (typeof globalThis.process !== 'undefined' && globalThis.process.mainModule && typeof globalThis.process.mainModule.require === 'function') { try { return globalThis.process.mainModule.require(n); } catch(e) {} } return null; }")
 private external fun wResolveNodeModule(name: String): JsAny?
@@ -71,6 +74,9 @@ private external fun wPatchGlobalClocks(nowFn: () -> Double, perfFn: () -> Doubl
 
 @JsFun("(fn) => { fn(); }")
 private external fun wInvokeFn0(fn: JsAny)
+
+@JsFun("() => typeof globalThis !== 'undefined' && globalThis.__GENERICUI_DEFER_MAIN_RUNNER__ === true")
+private external fun wShouldDeferMainExecution(): Boolean
 
 internal actual object JestJsPlatformBridge {
     private val stdoutBuffer = StringBuilder()
@@ -144,7 +150,13 @@ internal actual object JestJsPlatformBridge {
     }
 
     actual fun fsWriteText(path: String, content: String): Boolean {
-        val fs = wResolveNodeModule("fs") ?: return false
+        val fs = wResolveNodeModule("fs")
+        if (fs == null) {
+            if (!isNodeJs()) {
+                return wPostBrowserReport(path, content)
+            }
+            return false
+        }
         val pathMod = wResolveNodeModule("path")
         wFsWriteUtf8(fs, pathMod, path, content)
         return true
@@ -172,6 +184,8 @@ internal actual object JestJsPlatformBridge {
         val handle = wPatchGlobalClocks(nowMsFn, perfNowFn)
         return { wInvokeFn0(handle) }
     }
+
+    actual fun shouldDeferMainExecution(): Boolean = wShouldDeferMainExecution()
 
     private fun drainLines(buf: StringBuilder, isErr: Boolean) {
         while (true) {

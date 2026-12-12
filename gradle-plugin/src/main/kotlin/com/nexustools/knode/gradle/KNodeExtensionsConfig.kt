@@ -18,6 +18,17 @@ open class KNodeExtensionsConfig {
     open var mailImapEnabled: Boolean = false
     open var mailPop3Enabled: Boolean = false
     open var mysqlEnabled: Boolean = false
+    open var webrtcEnabled: Boolean = false
+    open var gamepadEnabled: Boolean = false
+    open var nullloggerEnabled: Boolean = false
+    open var fetchcacheEnabled: Boolean = false
+    open var aitoolingEnabled: Boolean = false
+    open var daemonEnabled: Boolean = false
+    open var locationEnabled: Boolean = false
+    open var usbEnabled: Boolean = false
+    open var bluetoothEnabled: Boolean = false
+    open var webAuthnEnabled: Boolean = false
+    open var schemaEnabled: Boolean = false
 
     /**
      * Propagate transitive KNode core module requirements (e.g. `net`, `tls`, `http`) into [KNodeModulesConfig].
@@ -122,6 +133,54 @@ open class KNodeExtensionsConfig {
         mysqlEnabled = enabled
     }
 
+    open fun webrtc(enabled: Boolean = true) {
+        webrtcEnabled = enabled
+    }
+
+    open fun gamepad(enabled: Boolean = true) {
+        gamepadEnabled = enabled
+    }
+
+    open fun nulllogger(enabled: Boolean = true) {
+        nullloggerEnabled = enabled
+    }
+
+    open fun fetchcache(enabled: Boolean = true) {
+        fetchcacheEnabled = enabled
+    }
+
+    open fun aitooling(enabled: Boolean = true) {
+        aitoolingEnabled = enabled
+    }
+
+    open fun daemon(enabled: Boolean = true) {
+        daemonEnabled = enabled
+    }
+
+    open fun location(enabled: Boolean = true) {
+        locationEnabled = enabled
+    }
+
+    open fun usb(enabled: Boolean = true) {
+        usbEnabled = enabled
+    }
+
+    open fun bluetooth(enabled: Boolean = true) {
+        bluetoothEnabled = enabled
+    }
+
+    open fun webAuthn(enabled: Boolean = true) {
+        webAuthnEnabled = enabled
+    }
+
+    open fun webauthn(enabled: Boolean = true) {
+        webAuthnEnabled = enabled
+    }
+
+    open fun schema(enabled: Boolean = true) {
+        schemaEnabled = enabled
+    }
+
     /**
      * Enables all KNode first-party extension families.
      */
@@ -134,6 +193,17 @@ open class KNodeExtensionsConfig {
         ftp(includeServer = true)
         mail(smtp = true, imap = true, pop3 = true)
         mysqlEnabled = true
+        webrtcEnabled = true
+        gamepadEnabled = true
+        nullloggerEnabled = true
+        fetchcacheEnabled = true
+        aitoolingEnabled = true
+        daemonEnabled = true
+        locationEnabled = true
+        usbEnabled = true
+        bluetoothEnabled = true
+        webAuthnEnabled = true
+        schemaEnabled = true
     }
 
     /**
@@ -175,6 +245,17 @@ open class KNodeExtensionsConfig {
             MODULE_MAIL_IMAP -> mailImapEnabled = true
             MODULE_MAIL_POP3 -> mailPop3Enabled = true
             MODULE_MYSQL -> mysqlEnabled = true
+            MODULE_WEBRTC -> webrtcEnabled = true
+            MODULE_GAMEPAD -> gamepadEnabled = true
+            MODULE_NULLLOGGER -> nullloggerEnabled = true
+            MODULE_FETCHCACHE -> fetchcacheEnabled = true
+            MODULE_AITOOLING -> aitoolingEnabled = true
+            MODULE_DAEMON -> daemonEnabled = true
+            MODULE_LOCATION -> locationEnabled = true
+            MODULE_USB -> usbEnabled = true
+            MODULE_BLUETOOTH -> bluetoothEnabled = true
+            MODULE_WEBAUTHN -> webAuthnEnabled = true
+            MODULE_SCHEMA -> schemaEnabled = true
             else -> custom(normalized)
         }
     }
@@ -264,6 +345,46 @@ open class KNodeExtensionsConfig {
         if (mysqlEnabled) {
             paths.add(MODULE_MYSQL)
         }
+        if (webrtcEnabled) {
+            paths.add(MODULE_WEBRTC)
+        }
+        if (gamepadEnabled) {
+            paths.add(MODULE_GAMEPAD)
+        }
+        if (nullloggerEnabled) {
+            paths.add(MODULE_NULLLOGGER)
+        }
+        if (fetchcacheEnabled) {
+            paths.add(MODULE_NULLLOGGER)
+            paths.add(MODULE_FETCHCACHE)
+        }
+        if (aitoolingEnabled) {
+            paths.add(MODULE_NULLLOGGER)
+            paths.add(MODULE_BINARY_CODECS)
+            paths.add(MODULE_SCHEMA)
+            paths.add(MODULE_AITOOLING)
+        }
+        if (daemonEnabled) {
+            paths.add(MODULE_BINARY_CODECS)
+            paths.add(MODULE_IPC)
+            paths.add(MODULE_DAEMON)
+        }
+        if (locationEnabled) {
+            paths.add(MODULE_LOCATION)
+        }
+        if (usbEnabled) {
+            paths.add(MODULE_USB)
+        }
+        if (bluetoothEnabled) {
+            paths.add(MODULE_BLUETOOTH)
+        }
+        if (webAuthnEnabled) {
+            paths.add(MODULE_WEBAUTHN)
+        }
+        if (schemaEnabled) {
+            paths.add(MODULE_BINARY_CODECS)
+            paths.add(MODULE_SCHEMA)
+        }
 
         for (extra in customModulePathsList) {
             paths.add(extra)
@@ -336,6 +457,41 @@ open class KNodeExtensionsConfig {
             modules.requireModule("crypto", "extension:mysql")
             modules.requireModule("zlib", "extension:mysql")
         }
+        if (MODULE_WEBRTC in enabled) {
+            modules.requireModule("dgram", "extension:webrtc")
+            modules.requireModule("tls", "extension:webrtc")
+            modules.requireModule("crypto", "extension:webrtc")
+        }
+        if (MODULE_NULLLOGGER in enabled) {
+            modules.requireModule("tty", "extension:nulllogger")
+            modules.requireModule("util", "extension:nulllogger")
+        }
+        if (MODULE_FETCHCACHE in enabled) {
+            modules.requireModule("fetch", "extension:fetchcache")
+            modules.requireModule("fs", "extension:fetchcache")
+            modules.requireModule("path", "extension:fetchcache")
+            modules.requireModule("crypto", "extension:fetchcache")
+            modules.requireModule("url", "extension:fetchcache")
+            modules.requireModule("stream", "extension:fetchcache")
+        }
+        if (MODULE_AITOOLING in enabled) {
+            modules.requireModule("http", "extension:aitooling")
+            modules.requireModule("https", "extension:aitooling")
+            modules.requireModule("fetch", "extension:aitooling")
+            modules.requireModule("url", "extension:aitooling")
+            modules.requireModule("fs", "extension:aitooling")
+            modules.requireModule("path", "extension:aitooling")
+            modules.requireModule("os", "extension:aitooling")
+            modules.requireModule("crypto", "extension:aitooling")
+        }
+        if (MODULE_DAEMON in enabled) {
+            modules.requireModule("fs", "extension:daemon")
+            modules.requireModule("path", "extension:daemon")
+            modules.requireModule("os", "extension:daemon")
+        }
+        if (MODULE_WEBAUTHN in enabled) {
+            modules.requireModule("crypto", "extension:webauthn")
+        }
     }
 
     /**
@@ -365,6 +521,17 @@ open class KNodeExtensionsConfig {
         const val MODULE_MAIL_IMAP = ":extensions:mail:imap"
         const val MODULE_MAIL_POP3 = ":extensions:mail:pop3"
         const val MODULE_MYSQL = ":extensions:mysql"
+        const val MODULE_WEBRTC = ":extensions:webrtc"
+        const val MODULE_GAMEPAD = ":extensions:gamepad"
+        const val MODULE_NULLLOGGER = ":extensions:nulllogger"
+        const val MODULE_FETCHCACHE = ":extensions:fetchcache"
+        const val MODULE_AITOOLING = ":extensions:aitooling"
+        const val MODULE_DAEMON = ":extensions:daemon"
+        const val MODULE_LOCATION = ":extensions:location"
+        const val MODULE_USB = ":extensions:usb"
+        const val MODULE_BLUETOOTH = ":extensions:bluetooth"
+        const val MODULE_WEBAUTHN = ":extensions:webauthn"
+        const val MODULE_SCHEMA = ":extensions:schema"
 
         /**
          * Maps shorthand extension names or Gradle paths to canonical `:extensions:*` paths.
@@ -376,9 +543,9 @@ open class KNodeExtensionsConfig {
             }
             return when (trimmed.lowercase()) {
                 "ipc" -> MODULE_IPC
-                "binarycodecs" -> MODULE_BINARY_CODECS
+                "binarycodecs", "binary-codecs" -> MODULE_BINARY_CODECS
                 "htmlparser" -> MODULE_HTMLPARSER
-                "websockets", "websockets:client" -> MODULE_WEBSOCKETS_CLIENT
+                "websockets", "websockets:client", "websockets-client" -> MODULE_WEBSOCKETS_CLIENT
                 "websockets:common" -> MODULE_WEBSOCKETS_COMMON
                 "websockets:server" -> MODULE_WEBSOCKETS_SERVER
                 "socket.io", "socketio", "socket.io:client" -> MODULE_SOCKETIO_CLIENT
@@ -392,6 +559,17 @@ open class KNodeExtensionsConfig {
                 "mail:imap", "imap" -> MODULE_MAIL_IMAP
                 "mail:pop3", "pop3" -> MODULE_MAIL_POP3
                 "mysql" -> MODULE_MYSQL
+                "webrtc" -> MODULE_WEBRTC
+                "gamepad" -> MODULE_GAMEPAD
+                "nulllogger" -> MODULE_NULLLOGGER
+                "fetchcache" -> MODULE_FETCHCACHE
+                "aitooling" -> MODULE_AITOOLING
+                "daemon" -> MODULE_DAEMON
+                "location", "geolocation" -> MODULE_LOCATION
+                "usb", "webusb" -> MODULE_USB
+                "bluetooth", "ble" -> MODULE_BLUETOOTH
+                "webauthn", "passkey", "fido2" -> MODULE_WEBAUTHN
+                "schema" -> MODULE_SCHEMA
                 else -> trimmed
             }
         }

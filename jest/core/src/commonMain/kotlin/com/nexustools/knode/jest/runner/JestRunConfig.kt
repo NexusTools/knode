@@ -20,7 +20,9 @@ data class JestRunConfig(
     val teamcity: Boolean = false,
     val html: Boolean = false,
     val outputFile: String? = null,
-    val snapshotDir: String? = null
+    val snapshotDir: String? = null,
+    val junitXmlOutputPath: String? = null,
+    val junitXmlPerSuiteDir: String? = null
 ) {
     val isBailEnabled: Boolean
         get() = bail > 0
@@ -43,6 +45,8 @@ data class JestRunConfig(
             var html = false
             var outputFile: String? = null
             var snapshotDir: String? = null
+            var junitXmlOutputPath: String? = null
+            var junitXmlPerSuiteDir: String? = null
 
             var i = 0
             while (i < args.size) {
@@ -73,12 +77,12 @@ data class JestRunConfig(
                     arg.startsWith("--bail=") -> {
                         bail = arg.substringAfter('=').toIntOrNull() ?: 1
                     }
-                    arg == "--testTimeout" -> {
+                    arg == "--testTimeout" || arg == "--timeout" -> {
                         if (i + 1 < args.size) {
                             timeoutMs = arg.let { args[++i].toLongOrNull() ?: timeoutMs }
                         }
                     }
-                    arg.startsWith("--testTimeout=") -> {
+                    arg.startsWith("--testTimeout=") || arg.startsWith("--timeout=") -> {
                         timeoutMs = arg.substringAfter('=').toLongOrNull() ?: timeoutMs
                     }
                     arg == "--maxWorkers" || arg == "-w" -> {
@@ -137,6 +141,22 @@ data class JestRunConfig(
                     arg.startsWith("--snapshotDir=") -> {
                         snapshotDir = arg.substringAfter('=')
                     }
+                    arg == "--junitXml" -> {
+                        if (i + 1 < args.size) {
+                            junitXmlOutputPath = args[++i]
+                        }
+                    }
+                    arg.startsWith("--junitXml=") -> {
+                        junitXmlOutputPath = arg.substringAfter('=')
+                    }
+                    arg == "--junitXmlDir" -> {
+                        if (i + 1 < args.size) {
+                            junitXmlPerSuiteDir = args[++i]
+                        }
+                    }
+                    arg.startsWith("--junitXmlDir=") -> {
+                        junitXmlPerSuiteDir = arg.substringAfter('=')
+                    }
                     !arg.startsWith("-") && testPathPattern == null -> {
                         testPathPattern = arg
                     }
@@ -165,7 +185,9 @@ data class JestRunConfig(
                 teamcity = teamcity,
                 html = html,
                 outputFile = outputFile,
-                snapshotDir = snapshotDir
+                snapshotDir = snapshotDir,
+                junitXmlOutputPath = junitXmlOutputPath,
+                junitXmlPerSuiteDir = junitXmlPerSuiteDir
             )
         }
     }

@@ -17,17 +17,19 @@ internal class FsReadStream(
     private var fd: Int? = null
     private var currentPos: Long = readOptions.start.coerceAtLeast(0L)
     private var reading = false
+    private var pendingDemandRead = false
     private var eofReached = false
     private var closedFlag = false
     private val loop = KNodeEventLoop.current()
 
     override fun constructRead(size: Int) {
-        triggerPump()
+        triggerPump(allowWhenPaused = true)
     }
 
     override fun dispose() {
         val fdToClose = ioLock.withLock {
             closedFlag = true
+            pendingDemandRead = false
             val current = fd
             fd = null
             current
@@ -38,11 +40,20 @@ internal class FsReadStream(
         super.dispose()
     }
 
-    private fun triggerPump() {
+    private fun triggerPump(allowWhenPaused: Boolean = false) {
         val shouldStart = ioLock.withLock {
-            if (reading || eofReached || closedFlag || isDisposed || isPaused) {
+            if (eofReached || closedFlag || isDisposed) {
+                pendingDemandRead = false
+                false
+            } else if (reading) {
+                if (allowWhenPaused) {
+                    pendingDemandRead = true
+                }
+                false
+            } else if (isPaused && !allowWhenPaused) {
                 false
             } else {
+                pendingDemandRead = false
                 reading = true
                 true
             }
@@ -109,13 +120,16 @@ internal class FsReadStream(
                         dispose()
                     }
                 } else {
-                    ioLock.withLock {
+                    val shouldContinueDemand = ioLock.withLock {
                         currentPos += chunk.length.toLong()
                         reading = false
+                        val demand = pendingDemandRead
+                        pendingDemandRead = false
+                        demand
                     }
                     val wantMore = push(chunk)
-                    if (wantMore && !isPaused) {
-                        triggerPump()
+                    if (shouldContinueDemand || (wantMore && !isPaused)) {
+                        triggerPump(allowWhenPaused = shouldContinueDemand)
                     }
                 }
                 Unit

@@ -1,0 +1,13 @@
+package = com.nexustools.knode.nulllogger.oslog
+language = C
+headers = os/log.h
+---
+#include <os/log.h>
+
+static inline os_log_t knode_os_log_create(const char *subsystem, const char *category) {
+    return os_log_create(subsystem, category);
+}
+
+static inline void knode_os_log_emit(os_log_t log, os_log_type_t type, const char *message) {
+    os_log_with_type(log, type, "%{public}s", message);
+}

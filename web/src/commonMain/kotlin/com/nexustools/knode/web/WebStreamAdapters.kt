@@ -276,6 +276,13 @@ internal class WebReadableStreamAdapter(
             val p = WebPlatformBridge.call0(r, "read")!!
             WebPlatformBridge.promiseToKNode(p, syscall = "read") { it!! }.then(
                 onFulfilled = { res ->
+                    if (disposedFlag || endedFlag) {
+                        pumping = false
+                        if (disposedFlag) {
+                            WebPlatformBridge.call0(r, "cancel")
+                        }
+                        return@then
+                    }
                     val done = WebPlatformBridge.asBoolean(WebPlatformBridge.getProp(res, "done")) ?: false
                     if (done) {
                         pumping = false
@@ -285,7 +292,19 @@ internal class WebReadableStreamAdapter(
                         if (v != null && !WebPlatformBridge.isNullOrUndefined(v)) {
                             val buf = WebHelpers.toKNodeBufferAny(v)
                             totalRead += buf.length
+                            if (pausedFlag) {
+                                pendingQueue.addLast(buf)
+                                pumping = false
+                                return@then
+                            }
                             for (l in dataListeners.toList()) l(buf)
+                        }
+                        if (pausedFlag || endedFlag || disposedFlag) {
+                            pumping = false
+                            if (disposedFlag) {
+                                WebPlatformBridge.call0(r, "cancel")
+                            }
+                            return@then
                         }
                         step()
                     }

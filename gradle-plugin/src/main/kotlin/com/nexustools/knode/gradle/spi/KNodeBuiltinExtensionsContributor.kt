@@ -23,7 +23,18 @@ open class KNodeBuiltinExtensionsContributor : KNodeExtensionContributor {
         KNodeExtensionsConfig.MODULE_MAIL_SMTP,
         KNodeExtensionsConfig.MODULE_MAIL_IMAP,
         KNodeExtensionsConfig.MODULE_MAIL_POP3,
-        KNodeExtensionsConfig.MODULE_MYSQL
+        KNodeExtensionsConfig.MODULE_MYSQL,
+        KNodeExtensionsConfig.MODULE_WEBRTC,
+        KNodeExtensionsConfig.MODULE_GAMEPAD,
+        KNodeExtensionsConfig.MODULE_NULLLOGGER,
+        KNodeExtensionsConfig.MODULE_FETCHCACHE,
+        KNodeExtensionsConfig.MODULE_AITOOLING,
+        KNodeExtensionsConfig.MODULE_DAEMON,
+        KNodeExtensionsConfig.MODULE_LOCATION,
+        KNodeExtensionsConfig.MODULE_USB,
+        KNodeExtensionsConfig.MODULE_BLUETOOTH,
+        KNodeExtensionsConfig.MODULE_WEBAUTHN,
+        KNodeExtensionsConfig.MODULE_SCHEMA
     )
 
     override fun requiredBuiltinModules(context: KNodeExtensionBuildContext): List<String> {
@@ -53,6 +64,24 @@ open class KNodeBuiltinExtensionsContributor : KNodeExtensionContributor {
         if (KNodeExtensionsConfig.MODULE_MYSQL in active) {
             modules.addAll(listOf("net", "tls", "crypto", "zlib"))
         }
+        if (KNodeExtensionsConfig.MODULE_WEBRTC in active) {
+            modules.addAll(listOf("dgram", "tls", "crypto"))
+        }
+        if (KNodeExtensionsConfig.MODULE_NULLLOGGER in active) {
+            modules.addAll(listOf("tty", "util"))
+        }
+        if (KNodeExtensionsConfig.MODULE_FETCHCACHE in active) {
+            modules.addAll(listOf("fetch", "fs", "path", "crypto", "url", "stream"))
+        }
+        if (KNodeExtensionsConfig.MODULE_AITOOLING in active) {
+            modules.addAll(listOf("http", "https", "fetch", "url", "fs", "path", "os", "crypto"))
+        }
+        if (KNodeExtensionsConfig.MODULE_DAEMON in active) {
+            modules.addAll(listOf("fs", "path", "os"))
+        }
+        if (KNodeExtensionsConfig.MODULE_WEBAUTHN in active) {
+            modules.add("crypto")
+        }
         return modules.toList()
     }
 
@@ -67,6 +96,23 @@ open class KNodeBuiltinExtensionsContributor : KNodeExtensionContributor {
         }
         if (KNodeExtensionsConfig.MODULE_SOCKETIO_SERVER in active) {
             extra.add(KNodeExtensionsConfig.MODULE_WEBSOCKETS_SERVER)
+        }
+        if (KNodeExtensionsConfig.MODULE_FETCHCACHE in active) {
+            extra.add(KNodeExtensionsConfig.MODULE_NULLLOGGER)
+        }
+        if (KNodeExtensionsConfig.MODULE_AITOOLING in active) {
+            extra.add(KNodeExtensionsConfig.MODULE_NULLLOGGER)
+            extra.add(KNodeExtensionsConfig.MODULE_BINARY_CODECS)
+            extra.add(KNodeExtensionsConfig.MODULE_SCHEMA)
+        }
+        if (KNodeExtensionsConfig.MODULE_DAEMON in active) {
+            extra.add(KNodeExtensionsConfig.MODULE_BINARY_CODECS)
+            if (scope != KNodeTargetScope.WEB && scope != KNodeTargetScope.WEB_COMMON) {
+                extra.add(KNodeExtensionsConfig.MODULE_IPC)
+            }
+        }
+        if (KNodeExtensionsConfig.MODULE_SCHEMA in active) {
+            extra.add(KNodeExtensionsConfig.MODULE_BINARY_CODECS)
         }
         return extra.toList()
     }

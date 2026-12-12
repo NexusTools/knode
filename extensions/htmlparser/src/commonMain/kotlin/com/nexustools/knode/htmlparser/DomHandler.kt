@@ -17,9 +17,15 @@ class DomHandler(
     private var lastNode: DomNode? = null
     private var parser: HtmlParser? = null
     private var done: Boolean = false
+    private var treeBuilder: Html5TreeBuilder? = if (!options.xmlMode) {
+        Html5TreeBuilder(root, options)
+    } else {
+        null
+    }
 
     override fun onParserInit(parser: HtmlParser) {
         this.parser = parser
+        treeBuilder?.bindParser(parser)
     }
 
     override fun onReset() {
@@ -28,11 +34,13 @@ class DomHandler(
         tagStack.add(root)
         lastNode = null
         done = false
+        treeBuilder?.resetState()
     }
 
     override fun onEnd() {
         if (done) return
         done = true
+        treeBuilder?.onEnd()
         parser = null
         callback?.invoke(null, root.children)
     }
@@ -42,6 +50,11 @@ class DomHandler(
     }
 
     override fun onOpenTag(name: String, attribs: Map<String, String>, isImplied: Boolean) {
+        val tb = treeBuilder
+        if (tb != null) {
+            tb.onOpenTag(name, attribs)
+            return
+        }
         val element = DomElement(
             name = name,
             attribs = LinkedHashMap(attribs)
@@ -54,6 +67,11 @@ class DomHandler(
     }
 
     override fun onCloseTag(name: String, isImplied: Boolean) {
+        val tb = treeBuilder
+        if (tb != null) {
+            tb.onCloseTag(name, isImplied)
+            return
+        }
         if (tagStack.size > 1) {
             val closed = tagStack.removeAt(tagStack.lastIndex)
             if (options.withEndIndices) {
@@ -64,6 +82,11 @@ class DomHandler(
     }
 
     override fun onText(data: String) {
+        val tb = treeBuilder
+        if (tb != null) {
+            tb.onText(data)
+            return
+        }
         val currentParent = tagStack.lastOrNull() ?: root
         val existing = lastNode as? DomText
         if (existing != null && existing.parent === currentParent) {
@@ -85,6 +108,11 @@ class DomHandler(
     }
 
     override fun onComment(data: String) {
+        val tb = treeBuilder
+        if (tb != null) {
+            tb.onComment(data)
+            return
+        }
         val currentParent = tagStack.lastOrNull() ?: root
         val existing = lastNode as? DomComment
         if (existing != null && existing.parent === currentParent) {
@@ -100,6 +128,11 @@ class DomHandler(
     }
 
     override fun onCommentEnd() {
+        val tb = treeBuilder
+        if (tb != null) {
+            tb.onCommentEnd()
+            return
+        }
         val commentNode = lastNode as? DomComment
         if (commentNode != null && options.withEndIndices) {
             commentNode.endIndex = parser?.endIndex
@@ -108,6 +141,11 @@ class DomHandler(
     }
 
     override fun onCdataStart() {
+        val tb = treeBuilder
+        if (tb != null) {
+            tb.onCdataStart()
+            return
+        }
         val cdata = DomCdata()
         if (options.withStartIndices) {
             cdata.startIndex = parser?.startIndex
@@ -117,6 +155,11 @@ class DomHandler(
     }
 
     override fun onCdataEnd() {
+        val tb = treeBuilder
+        if (tb != null) {
+            tb.onCdataEnd()
+            return
+        }
         val cdata = tagStack.lastOrNull() as? DomCdata
         if (cdata != null) {
             tagStack.removeAt(tagStack.lastIndex)
@@ -128,6 +171,11 @@ class DomHandler(
     }
 
     override fun onProcessingInstruction(name: String, data: String) {
+        val tb = treeBuilder
+        if (tb != null) {
+            tb.onProcessingInstruction(name, data)
+            return
+        }
         val node = DomProcessingInstruction(name, data)
         if (options.withStartIndices) {
             node.startIndex = parser?.startIndex
@@ -170,6 +218,36 @@ class DomHandler(
             val parser = HtmlParser(handler, options)
             parser.parseComplete(html)
             return handler.root
+        }
+
+        /**
+         * Parses an HTML or XML fragment relative to a WHATWG context element ([contextTag] and
+         * optional [contextNamespace]), returning detached top-level DOM nodes.
+         */
+        fun parseFragment(
+            html: String,
+            contextTag: String? = null,
+            contextNamespace: String? = null,
+            options: HtmlParserOptions = HtmlParserOptions()
+        ): List<DomNode> {
+            val handler = DomHandler(options)
+            if (!options.xmlMode) {
+                handler.treeBuilder = Html5TreeBuilder(
+                    root = handler.root,
+                    options = options,
+                    isFragment = true,
+                    fragmentContextTag = contextTag,
+                    fragmentContextNamespace = contextNamespace
+                )
+            }
+            val parser = HtmlParser(handler, options)
+            parser.parseComplete(html)
+            val out = handler.root.children.toList()
+            for (node in out) {
+                node.parent = null
+            }
+            handler.root.children.clear()
+            return out
         }
     }
 }

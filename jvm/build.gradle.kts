@@ -3,6 +3,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.androidMultiplatformLibrary)
+    id("com.nexustools.knode.jest")
 }
 
 kotlin {
@@ -17,7 +18,12 @@ kotlin {
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+        }
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_11
@@ -48,22 +54,26 @@ kotlin {
             dependsOn(jvmSharedMain)
         }
 
-        val commonTest by getting {
+        val commonJest = maybeCreate("commonJest").apply {
             dependencies {
-                implementation(libs.kotlin.test)
+                implementation(project(":jest:core"))
             }
         }
 
-        val jvmSharedTest by creating {
-            dependsOn(commonTest)
+        val jvmSharedJest = maybeCreate("jvmSharedJest").apply {
+            dependsOn(commonJest)
         }
 
-        val jvmTest by getting {
-            dependsOn(jvmSharedTest)
+        val jvmJest = maybeCreate("jvmJest").apply {
+            dependsOn(jvmSharedJest)
         }
 
-        val androidHostTest by getting {
-            dependsOn(jvmSharedTest)
+        val androidJest = maybeCreate("androidJest").apply {
+            dependsOn(jvmSharedJest)
         }
     }
+}
+
+kjest {
+    timeoutMs.set(120_000L)
 }

@@ -152,7 +152,8 @@ internal expect object WebPlatformBridge {
         headers: Map<String, String>,
         body: KNodeBuffer?,
         redirect: String,
-        signal: KNodeAbortSignal?
+        signal: KNodeAbortSignal?,
+        cache: String = "default"
     ): KNodePromise<JsAny>
 
     fun createHeaders(init: Map<String, String>): JsAny

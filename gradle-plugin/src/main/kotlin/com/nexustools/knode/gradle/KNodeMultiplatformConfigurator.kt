@@ -32,18 +32,32 @@ open class KNodeMultiplatformConfigurator {
         if (segments.isEmpty()) {
             throw GradleException("Invalid KNode module path: '$modulePath'")
         }
-        val direct = project.rootProject.findProject(modulePath)
-        if (direct != null) {
-            return direct
-        }
         val artifactId = segments.last()
         val groupSuffix = segments.dropLast(1).joinToString(".")
-        val group = if (groupSuffix.isEmpty()) {
+        val expectedGroup = if (groupSuffix.isEmpty()) {
             DEFAULT_MAVEN_GROUP
         } else {
             "$DEFAULT_MAVEN_GROUP.$groupSuffix"
         }
-        return "$group:$artifactId:$version"
+        val direct = project.rootProject.findProject(modulePath)
+        if (direct != null &&
+            direct !== project &&
+            isKNodeReactorProject(project.rootProject, direct, expectedGroup)
+        ) {
+            return direct
+        }
+        return "$expectedGroup:$artifactId:$version"
+    }
+
+    private fun isKNodeReactorProject(
+        root: Project,
+        candidate: Project,
+        expectedGroup: String
+    ): Boolean {
+        val candidateGroup = candidate.group.toString()
+        if (candidateGroup == expectedGroup || candidateGroup == DEFAULT_MAVEN_GROUP) return true
+        if (root.group.toString() == DEFAULT_MAVEN_GROUP) return true
+        return root.name == "knode"
     }
 
     /**
@@ -122,6 +136,7 @@ open class KNodeMultiplatformConfigurator {
         }
         if (backends.androidEnabled) {
             configureAndroidTarget(project, kotlinExt, ::hasTarget)
+            configureAndroidHostTestSourceSetTree(project, kotlinExt, extension)
         }
         if (backends.windowsEnabled) {
             if (backends.windowsX64 && !hasTarget("mingwX64")) invokeNoArgOrConfigure(kotlinExt, "mingwX64")
@@ -130,7 +145,22 @@ open class KNodeMultiplatformConfigurator {
         }
         if (backends.macosEnabled) {
             if (backends.macosArm64 && !hasTarget("macosArm64")) invokeNoArgOrConfigure(kotlinExt, "macosArm64")
-            if (backends.macosX64 && !hasTarget("macosX64")) invokeNoArgOrConfigure(kotlinExt, "macosX64")
+            if (backends.macosX64 && !hasTarget("macosX64")) {
+                try {
+                    val created = invokeNoArgOrConfigure(kotlinExt, "macosX64")
+                    if (created == null && !hasTarget("macosX64")) {
+                        project.logger.warn(
+                            "Skipping 'macosX64' Kotlin target on project '${project.path}': " +
+                                "target factory 'macosX64()' is unavailable in this Kotlin Gradle Plugin version."
+                        )
+                    }
+                } catch (t: Throwable) {
+                    project.logger.warn(
+                        "Skipping deprecated/removed 'macosX64' Kotlin target on project '${project.path}': " +
+                            (t.cause?.message ?: t.message ?: t.javaClass.simpleName)
+                    )
+                }
+            }
         }
         if (backends.linuxEnabled) {
             if (backends.linuxX64 && !hasTarget("linuxX64")) invokeNoArgOrConfigure(kotlinExt, "linuxX64")
@@ -202,6 +232,48 @@ open class KNodeMultiplatformConfigurator {
         }
     }
 
+    protected open fun configureAndroidHostTestSourceSetTree(
+        project: Project,
+        kotlinExt: Any,
+        extension: KNodeExtension
+    ) {
+        if (!extension.testing.enabled) return
+        if (!project.plugins.hasPlugin("com.android.kotlin.multiplatform.library")) return
+        val targetsContainer = findNoArgMethod(kotlinExt.javaClass, "getTargets")?.invoke(kotlinExt) ?: return
+        val findTargetByName = targetsContainer.javaClass.methods.firstOrNull {
+            it.name == "findByName" && it.parameterCount == 1 && it.parameterTypes[0] == String::class.java
+        } ?: return
+        val androidTarget = findTargetByName.invoke(targetsContainer, "android") ?: return
+        if (!configuredAndroidHostTestTreeSet.add(androidTarget)) return
+
+        val treeName = extension.testing.sourceSetTreeName.trim().ifEmpty { "jest" }
+        val withHostTestBuilderMethod = androidTarget.javaClass.methods.firstOrNull {
+            it.name == "withHostTestBuilder" && it.parameterCount == 1
+        } ?: return
+
+        runCatching {
+            val callback: (Any) -> Unit = { builder ->
+                builder.javaClass.methods.firstOrNull {
+                    it.name == "setSourceSetTreeName" && it.parameterCount == 1 && it.parameterTypes[0] == String::class.java
+                }?.invoke(builder, treeName)
+            }
+            val configurable = withHostTestBuilderMethod.invoke(androidTarget, callback)
+            configurable?.javaClass?.methods?.firstOrNull {
+                it.name == "configure" && it.parameterCount == 1 && Function1::class.java.isAssignableFrom(it.parameterTypes[0])
+            }?.let { configureMethod ->
+                val hostTestCfg: (Any) -> Unit = { hostTest ->
+                    hostTest.javaClass.methods.firstOrNull {
+                        it.name == "setIncludeAndroidResources" && it.parameterCount == 1
+                    }?.invoke(hostTest, true)
+                    hostTest.javaClass.methods.firstOrNull {
+                        it.name == "setReturnDefaultValues" && it.parameterCount == 1
+                    }?.invoke(hostTest, true)
+                }
+                configureMethod.invoke(configurable, hostTestCfg)
+            }
+        }
+    }
+
     protected open fun configureSourceSetsAndDependencies(
         project: Project,
         kotlinExt: Any,
@@ -242,10 +314,24 @@ open class KNodeMultiplatformConfigurator {
         for (extPath in commonExtensions) {
             addDependency(project, kotlinExt, "commonMain", resolveModuleDependency(project, extPath, version))
         }
+        val spiCommonExtensions = KNodeExtensionContributorRegistry.collectAdditionalGradleDependencies(
+            KNodeTargetScope.WEB,
+            spiContext
+        ).filter { it !in commonExtensions }
+        for (extPath in spiCommonExtensions) {
+            addDependency(project, kotlinExt, "commonMain", resolveModuleDependency(project, extPath, version))
+        }
 
         // 2. Platform-specific runtimes and restricted server/system extensions
-        val systemExtensionPaths = extension.extensions.enabledExtensionModulePathsForTarget(KNodeTargetScope.SYSTEM_COMMON)
-            .filter { it !in commonExtensions }
+        val allCommonExtensions = (commonExtensions + spiCommonExtensions).toSet()
+        val baseSystemExtensions = extension.extensions.enabledExtensionModulePathsForTarget(KNodeTargetScope.SYSTEM_COMMON)
+        val spiSystemExtensions = KNodeExtensionContributorRegistry.collectAdditionalGradleDependencies(
+            KNodeTargetScope.SYSTEM_COMMON,
+            spiContext
+        )
+        val systemExtensionPaths = (baseSystemExtensions + spiSystemExtensions)
+            .distinct()
+            .filter { it !in allCommonExtensions }
 
         if (backends.jvmEnabled) {
             addDependency(project, kotlinExt, "jvmMain", resolveModuleDependency(project, ":system", version))
@@ -339,13 +425,14 @@ open class KNodeMultiplatformConfigurator {
         }
 
         // 3. Jest testing framework wiring (zero JUnit / zero kotlin.test!)
-        if (extension.testing.enabled) {
-            addDependencyIfExists(
-                project,
-                kotlinExt,
-                "commonTest",
-                resolveModuleDependency(project, ":jest:core", version)
-            )
+        if (extension.testing.enabled && extension.testing.autoAddJestCoreDependency && project.path != ":jest:core") {
+            val jestDep = resolveModuleDependency(project, ":jest:core", version)
+            val treeName = extension.testing.sourceSetTreeName.trim().ifEmpty { "jest" }
+            val treeCap = treeName.replaceFirstChar { it.uppercaseChar() }
+            addDependencyIfAbsent(project, kotlinExt, "common$treeCap", jestDep)
+            if (extension.testing.allowLegacyTestSourceSets) {
+                addDependencyIfAbsent(project, kotlinExt, "commonTest", jestDep)
+            }
         }
 
         // 4. Custom user sourceSet blocks
@@ -534,6 +621,29 @@ open class KNodeMultiplatformConfigurator {
         addDependencyIfExists(project, kotlinExt, sourceSetName, dependencyNotation)
     }
 
+    private fun addDependencyIfAbsent(
+        project: Project,
+        kotlinExt: Any,
+        sourceSetName: String,
+        dependencyNotation: Any
+    ) {
+        val ss = findNamedSourceSet(kotlinExt, sourceSetName) ?: return
+        val getImplCfg = findNoArgMethod(ss.javaClass, "getImplementationConfigurationName") ?: return
+        val cfgName = getImplCfg.invoke(ss) as? String ?: return
+        val cfg = project.configurations.findByName(cfgName) ?: return
+        val alreadyPresent = cfg.dependencies.any { dep ->
+            when (dependencyNotation) {
+                is Project -> dep is org.gradle.api.artifacts.ProjectDependency && dep.path == dependencyNotation.path
+                is String -> "${dep.group}:${dep.name}:${dep.version}" == dependencyNotation ||
+                    "${dep.group}:${dep.name}" == dependencyNotation.substringBeforeLast(':')
+                else -> false
+            }
+        }
+        if (!alreadyPresent) {
+            project.dependencies.add(cfgName, dependencyNotation)
+        }
+    }
+
     private fun addDependencyIfExists(
         project: Project,
         kotlinExt: Any,
@@ -578,6 +688,9 @@ open class KNodeMultiplatformConfigurator {
         const val DEFAULT_MAVEN_GROUP = "com.nexustools.knode"
 
         private val configuredCompilerOptsExtSet: MutableSet<Any> =
+            Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+
+        private val configuredAndroidHostTestTreeSet: MutableSet<Any> =
             Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
 
         val WINDOWS_LINKER_FLAGS = listOf(

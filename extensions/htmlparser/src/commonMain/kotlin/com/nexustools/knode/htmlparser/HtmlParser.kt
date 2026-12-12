@@ -30,9 +30,23 @@ class HtmlParser(
 
     private val tokenizerCallbacks = ParserTokenizerCallbacks()
     private val tokenizer = HtmlTokenizer(options, tokenizerCallbacks)
+    private val delegateTreeBuilder: Boolean
+        get() = !options.xmlMode && handler is DomHandler
 
     init {
         handler?.onParserInit(this)
+    }
+
+    internal fun setForeignModeFromTreeBuilder(enabled: Boolean) {
+        tokenizer.setForeignMode(enabled)
+    }
+
+    internal fun enterRawTextFromTreeBuilder(tagName: String) {
+        tokenizer.enterRawText(tagName)
+    }
+
+    internal fun enterRcdataFromTreeBuilder(tagName: String) {
+        tokenizer.enterRcdata(tagName)
     }
 
     /**
@@ -94,7 +108,7 @@ class HtmlParser(
         val resolvedName = if (options.lowerCaseTags) name.lowercase() else name
         val lower = resolvedName.lowercase()
 
-        if (!options.xmlMode) {
+        if (!options.xmlMode && !delegateTreeBuilder) {
             autoCloseImpliedForOpening(lower, tagStart)
         }
 
@@ -152,7 +166,11 @@ class HtmlParser(
         startIndex = openTagStartIndex
         endIndex = endIdx
 
-        val inForeignBefore = foreignContext.lastOrNull() == true
+        val inForeignBefore = if (delegateTreeBuilder) {
+            tokenizer.isForeignMode
+        } else {
+            foreignContext.lastOrNull() == true
+        }
         val selfClosingRecognized = selfClosing && (
             options.xmlMode || options.recognizeSelfClosing || inForeignBefore
         )
@@ -160,12 +178,13 @@ class HtmlParser(
         handler?.onOpenTag(tag, attribsSnapshot, isImplied = false)
 
         if (selfClosingRecognized) {
-            handler?.onCloseTag(tag, isImplied = false)
+            val isHtmlVoid = !options.xmlMode && !inForeignBefore && lower in VOID_ELEMENTS
+            handler?.onCloseTag(tag, isImplied = isHtmlVoid)
             startIndex = endIdx + 1
             return
         }
 
-        if (!options.xmlMode && lower in VOID_ELEMENTS) {
+        if (!options.xmlMode && !inForeignBefore && lower in VOID_ELEMENTS) {
             handler?.onCloseTag(tag, isImplied = true)
             startIndex = endIdx + 1
             return
@@ -192,11 +211,13 @@ class HtmlParser(
             false
         }
 
-        stack.add(tag)
-        foreignContext.add(childForeign)
-        tokenizer.setForeignMode(childForeign)
+        if (!delegateTreeBuilder) {
+            stack.add(tag)
+            foreignContext.add(childForeign)
+            tokenizer.setForeignMode(childForeign)
+        }
 
-        if (!options.xmlMode) {
+        if (!options.xmlMode && !inForeignBefore) {
             when (lower) {
                 "script", "style", "xmp" -> tokenizer.enterRawText(lower)
                 "textarea", "title" -> tokenizer.enterRcdata(lower)
@@ -210,6 +231,11 @@ class HtmlParser(
 
         startIndex = closeStart
         endIndex = closeEnd
+
+        if (delegateTreeBuilder) {
+            handler?.onCloseTag(resolvedName, isImplied = false)
+            return
+        }
 
         if (!options.xmlMode && lower in VOID_ELEMENTS) {
             // Browser HTML5 recovery for unmatched </br> vs ignoring void closing tags
@@ -259,8 +285,10 @@ class HtmlParser(
     }
 
     private fun handleEnd() {
-        while (stack.isNotEmpty()) {
-            popAndEmitClose(isImplied = true)
+        if (!delegateTreeBuilder) {
+            while (stack.isNotEmpty()) {
+                popAndEmitClose(isImplied = true)
+            }
         }
         handler?.onEnd()
     }

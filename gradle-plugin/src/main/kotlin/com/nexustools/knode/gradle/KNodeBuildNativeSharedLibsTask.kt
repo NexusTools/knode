@@ -11,6 +11,7 @@ import org.gradle.api.provider.SetProperty
 import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
 import org.gradle.api.tasks.Optional
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.OutputFile
@@ -68,9 +69,21 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
     @get:Input
     abstract val includedModuleStems: SetProperty<String>
 
+    @get:Input
+    @get:Optional
+    abstract val additionalIncludedModuleStems: SetProperty<String>
+
     @get:InputFiles
     @get:Classpath
     abstract val inputKlibs: ConfigurableFileCollection
+
+    @get:InputFiles
+    @get:Classpath
+    abstract val additionalConsumerKlibs: ConfigurableFileCollection
+
+    @get:Internal
+    val extraKlibFiles: ConfigurableFileCollection
+        get() = additionalConsumerKlibs
 
     @get:Input
     abstract val stagingDirectories: ListProperty<String>
@@ -93,31 +106,20 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
     open fun createCoffPartitioner(): KNodeWindowsCoffObjectPartitioner = KNodeWindowsCoffObjectPartitioner()
 
     /**
-     * Resolves the topological build plan for all configured input klibs (including platform klibs when
-     * Konan home is available).
+     * Resolves the topological build plan for all configured input klibs (including
+     * [additionalConsumerKlibs] and platform klibs when Konan home is available).
      */
     open fun resolveBuildPlans(): List<KNodeSharedLibraryPlan> {
         val rawTarget = konanTarget.get()
         val normTarget = KNodeNativeSharedLibraryCatalog.toKonanTargetName(rawTarget)
         val lazy = lazyLoadModules.getOrElse(false)
-        val filterSet = includedModuleStems.orNull?.takeIf { it.isNotEmpty() }
+        val filterSet = resolveCombinedModuleStems()
         val konanHomeDir = try {
             resolveKonanHomeDirectory()
         } catch (_: Throwable) {
             null
         }
-        val klibCandidates = buildList {
-            inputKlibs.files
-                .filter { it.exists() }
-                .sortedBy { it.absolutePath }
-                .forEach { add(it.absoluteFile.normalize()) }
-            if (konanHomeDir != null) {
-                val stdlibDir = File(konanHomeDir, "klib/common/stdlib").absoluteFile.normalize()
-                if (stdlibDir.isDirectory && none { it == stdlibDir }) {
-                    add(stdlibDir)
-                }
-            }
-        }
+        val klibCandidates = resolveCombinedKlibCandidates(konanHomeDir)
         val manifests = klibCandidates.mapNotNull { KNodeKlibManifestInfo.readOrNull(it, normTarget) }
         val platformRoot = konanHomeDir?.let { File(it, "klib/platform/$normTarget").absoluteFile.normalize() }
             ?.takeIf { it.isDirectory }
@@ -128,6 +130,29 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
             includedModuleStems = filterSet,
             platformKlibsRootDir = platformRoot
         )
+    }
+
+    private fun resolveCombinedModuleStems(): Set<String>? {
+        val combined = linkedSetOf<String>()
+        includedModuleStems.orNull?.let { combined.addAll(it) }
+        additionalIncludedModuleStems.orNull?.let { combined.addAll(it) }
+        return combined.takeIf { it.isNotEmpty() }
+    }
+
+    private fun resolveCombinedKlibCandidates(konanHomeDir: File?): List<File> = buildList {
+        (inputKlibs.files + additionalConsumerKlibs.files)
+            .asSequence()
+            .filter { it.exists() }
+            .map { it.absoluteFile.normalize() }
+            .distinct()
+            .sortedBy { it.absolutePath }
+            .forEach { add(it) }
+        if (konanHomeDir != null) {
+            val stdlibDir = File(konanHomeDir, "klib/common/stdlib").absoluteFile.normalize()
+            if (stdlibDir.isDirectory && none { it == stdlibDir }) {
+                add(stdlibDir)
+            }
+        }
     }
 
     /**
@@ -153,7 +178,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
         val isOpt = optimized.getOrElse(false)
         val isDbg = debuggable.getOrElse(!isOpt)
         val lazy = lazyLoadModules.getOrElse(false)
-        val filterSet = includedModuleStems.orNull?.takeIf { it.isNotEmpty() }
+        val filterSet = resolveCombinedModuleStems()
 
         val konanHomeDir = resolveKonanHomeDirectory()
         val konanDataDir = konanDataDirPath.orNull?.trim()?.takeIf { it.isNotEmpty() }?.let { File(it) }
@@ -162,17 +187,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
         val gradleUserHome = gradleUserHomePath.orNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: project.gradle.gradleUserHomeDir.absolutePath
 
-        val resolvedLibraryFiles = buildList {
-            inputKlibs.files
-                .filter { it.exists() }
-                .map { it.absoluteFile.normalize() }
-                .sortedBy { it.absolutePath }
-                .forEach { add(it) }
-            val stdlibDir = File(konanHomeDir, "klib/common/stdlib").absoluteFile.normalize()
-            if (stdlibDir.isDirectory && none { it == stdlibDir }) {
-                add(stdlibDir)
-            }
-        }
+        val resolvedLibraryFiles = resolveCombinedKlibCandidates(konanHomeDir)
 
         val catalog = createCatalog()
         val shim = createCompilerShim()
@@ -300,6 +315,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
 
         val lockFile = File(cacheRoot, "build.lock")
         val facadeEntries = mutableListOf<Pair<File, File>>()
+        val extraLinkLibs = mutableListOf<File>()
         val isWin = KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(target)
         val isMac = KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(target)
 
@@ -346,21 +362,40 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                         )
                     }
                     val targetSharedLib = File(sharedOutDir, plan.sharedLibraryFileName)
-                    if (targetSharedLib.exists()) {
-                        targetSharedLib.delete()
-                    }
-                    cachedSharedLib.copyTo(targetSharedLib, overwrite = true)
-                    if (!isWin) {
-                        targetSharedLib.setExecutable(true, false)
-                    }
-                    if (isMac) {
-                        KNodeNativeLinkerSupport.signMacBinary(targetSharedLib, identifier = plan.stem)
-                    }
+                    val groupLibsDir = File(persistentGroupDir, "lib")
+                    groupLibsDir.listFiles()
+                        ?.filter { it.isFile && isManagedSharedLibraryFileName(it.name) }
+                        ?.sortedBy { it.name }
+                        ?.forEach { srcLib ->
+                            val dstLib = File(sharedOutDir, srcLib.name)
+                            if (dstLib.exists()) {
+                                dstLib.delete()
+                            }
+                            srcLib.copyTo(dstLib, overwrite = true)
+                            if (!isWin) {
+                                dstLib.setExecutable(true, false)
+                            }
+                            if (isMac) {
+                                KNodeNativeLinkerSupport.signMacBinary(dstLib, identifier = plan.stem)
+                            }
+                        }
 
                     // Populate task facades and cached-libraries manifest ONLY for directly-linked groups.
                     // Lazy modules remain excluded from cached-libraries.txt so the consumer does not
                     // import-link them statically, while still being staged beside the binary.
                     if (plan.linkDirectlyIntoConsumer) {
+                        if (isWin) {
+                            val primaryImplibName = "${plan.stem}.dll.a"
+                            File(persistentGroupDir, "implib")
+                                .listFiles()
+                                ?.filter {
+                                    it.isFile &&
+                                        it.name.lowercase(Locale.ROOT).endsWith(".dll.a") &&
+                                        !it.name.equals(primaryImplibName, ignoreCase = true)
+                                }
+                                ?.sortedBy { it.name }
+                                ?.forEach { extraLinkLibs.add(it) }
+                        }
                         for (info in groupInfos) {
                             val cacheStem = KNodeNativeSharedLibraryCatalog.cacheStem(info.uniqueName)
                             val facadeName = "$cacheStem-cache"
@@ -401,14 +436,16 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
         }
 
         manifestFile.parentFile?.mkdirs()
+        val manifestLines = buildList {
+            for ((klibFile, facadeDir) in facadeEntries) {
+                add("${klibFile.absolutePath}\t${facadeDir.absolutePath}")
+            }
+            for (extraImplib in extraLinkLibs.distinctBy { it.absolutePath }) {
+                add("$EXTRA_LINK_LIB_MARKER\t${extraImplib.absolutePath}")
+            }
+        }
         manifestFile.writeText(
-            if (facadeEntries.isEmpty()) {
-                ""
-            } else {
-                facadeEntries.joinToString("\n") { (klibFile, facadeDir) ->
-                    "${klibFile.absolutePath}\t${facadeDir.absolutePath}"
-                } + "\n"
-            },
+            if (manifestLines.isEmpty()) "" else manifestLines.joinToString("\n") + "\n",
             Charsets.UTF_8
         )
 
@@ -471,10 +508,29 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                 val upDir = upstreamGroupDirs.getValue(upStem)
                 val upLibName = createCatalog().formatSharedLibraryFileName(upStem, konanTarget)
                 val upSharedLib = File(upDir, "lib/$upLibName")
-                upstreamSharedLibs.add(upSharedLib)
+                val upGroupLibs = File(upDir, "lib")
+                    .listFiles()
+                    ?.filter { it.isFile && isManagedSharedLibraryFileName(it.name) }
+                    ?.sortedBy { it.name }
+                    .orEmpty()
+                if (upGroupLibs.isNotEmpty()) {
+                    upstreamSharedLibs.addAll(upGroupLibs)
+                } else {
+                    upstreamSharedLibs.add(upSharedLib)
+                }
                 if (KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(konanTarget)) {
-                    val upImplib = File(upDir, "implib/$upStem.dll.a")
-                    upstreamWindowsImplibs.add(if (upImplib.isFile) upImplib else upSharedLib)
+                    val upImplibs = File(upDir, "implib")
+                        .listFiles()
+                        ?.filter { it.isFile && it.name.lowercase(Locale.ROOT).endsWith(".dll.a") }
+                        ?.sortedBy { it.name }
+                        .orEmpty()
+                    if (upImplibs.isNotEmpty()) {
+                        upstreamWindowsImplibs.addAll(upImplibs)
+                    } else if (upGroupLibs.isNotEmpty()) {
+                        upstreamWindowsImplibs.addAll(upGroupLibs)
+                    } else {
+                        upstreamWindowsImplibs.add(upSharedLib)
+                    }
                 }
                 val upFacadesDir = File(upDir, "facades")
                 upFacadesDir.listFiles()?.filter { it.isDirectory }?.forEach { metaDir ->
@@ -526,11 +582,16 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                 val klibCompleteMarker = File(persistentKlibDir, ".complete")
                 val cacheDirName = "$cacheStem-cache"
                 val isStaticPlatform = KNodeNativeLinkerSupport.isStaticPlatformCacheKlib(info.uniqueName, konanTarget)
-                val stageAArtifactName = if (isStaticPlatform) {
+                val useStaticStageA = isStaticPlatform || isWindows
+                val stageAArtifactName = if (useStaticStageA) {
                     "lib$cacheStem-cache.a"
                 } else {
                     KNodeNativeSharedLibraryCatalog.cacheArtifactFileName(info.uniqueName, konanTarget)
                 }
+                val fallbackStageAArtifactName = KNodeNativeSharedLibraryCatalog.cacheArtifactFileName(
+                    info.uniqueName,
+                    konanTarget
+                )
 
                 if (!klibCompleteMarker.isFile) {
                     val klibStagingDir =
@@ -556,11 +617,14 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
 
                         val konancArgs = buildList {
                             add("-produce")
-                            add(if (isStaticPlatform) "static_cache" else "dynamic_cache")
+                            add(if (useStaticStageA) "static_cache" else "dynamic_cache")
                             add("-target")
                             add(konanTarget)
                             add("-Xadd-cache=${info.klibFile.absolutePath}")
                             add("-Xcache-directory=${localStageADir.absolutePath}")
+                            if (builtKlibStageAFacades.isNotEmpty()) {
+                                add("-Xcache-directory=${stageAFacadesRoot.absolutePath}")
+                            }
                             add("-Xtemporary-files-dir=${objTmpDir.absolutePath}")
                             add(
                                 "-Xoverride-konan-properties=${
@@ -579,8 +643,6 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                                 add("-Xbinary=enableReleaseBinaryCache=true")
                             }
                             for (dep in transitiveDeps) {
-                                val depFacade = builtKlibStageAFacades.getValue(dep.uniqueName)
-                                add("-Xcached-library=${dep.klibFile.absolutePath},${depFacade.absolutePath}")
                                 if (dep.uniqueName != "stdlib" &&
                                     !KNodeNativeSharedLibraryCatalog.isPlatformKlibUniqueName(dep.uniqueName)
                                 ) {
@@ -588,7 +650,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                                     add(dep.klibFile.absolutePath)
                                 }
                             }
-                            if (isWindows && !isStaticPlatform) {
+                            if (isWindows && !useStaticStageA) {
                                 add("-linker-option")
                                 add("-Wl,--export-all-symbols")
                                 add("-linker-option")
@@ -653,6 +715,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                             val weakCount = KNodeNativeLinkerSupport.writeWindowsWeakExportsDef(klibObjs, defFile)
                             if (weakCount > 0) {
                                 val stageAStdlibImplib = File(klibStagingDir, "stdlib-stageA.dll.a")
+                                val probeStdlibDll = File(klibStagingDir, "stdlib-stageA-probe.dll")
                                 KNodeNativeLinkerSupport.linkWindowsSharedLibrary(
                                     llvmHomeDir = llvmHomeDir,
                                     dependenciesDir = dependenciesDir,
@@ -665,11 +728,15 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                                     extraLinkerOpts = emptyList(),
                                     forcedExportSymbols = emptyList(),
                                     weakExportsDefFile = defFile,
-                                    outDll = cachedStageABin,
+                                    outDll = probeStdlibDll,
                                     outImplib = stageAStdlibImplib,
                                     strip = !debuggable
                                 )
-                            } else if (stageAArtifact.isFile) {
+                                if (probeStdlibDll.exists()) {
+                                    probeStdlibDll.delete()
+                                }
+                            }
+                            if (stageAArtifact.isFile) {
                                 stageAArtifact.copyTo(cachedStageABin, overwrite = true)
                             }
                         } else if (stageAArtifact.isFile) {
@@ -763,7 +830,12 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                     KNodeNativeLinkerSupport.copyIrDirectory(cachedKlibIr, File(klibMetaDir, "ir"))
                 }
 
-                val stageABin = File(persistentKlibDir, "stageABin/$stageAArtifactName")
+                val stageABinPrimary = File(persistentKlibDir, "stageABin/$stageAArtifactName")
+                val stageABin = if (stageABinPrimary.isFile) {
+                    stageABinPrimary
+                } else {
+                    File(persistentKlibDir, "stageABin/$fallbackStageAArtifactName")
+                }
                 if (isStaticPlatform) {
                     if (!stageABin.isFile) {
                         throw GradleException(
@@ -803,7 +875,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                 inGroupBin.mkdirs()
                 KNodeNativeLinkerSupport.copyFacadeSupportToCacheDir(klibMetaDir, inGroupFacade)
                 if (stageABin.isFile) {
-                    KNodeNativeLinkerSupport.linkOrCopyArtifact(stageABin, File(inGroupBin, stageAArtifactName))
+                    KNodeNativeLinkerSupport.linkOrCopyArtifact(stageABin, File(inGroupBin, stageABin.name))
                 }
                 builtKlibStageAFacades[info.uniqueName] = inGroupFacade
 
@@ -878,12 +950,12 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                     )
                 }
                 isWindows -> {
-                    val outImplib = File(implibDir, "${plan.stem}.dll.a")
-                    KNodeNativeLinkerSupport.linkWindowsSharedLibrary(
+                    KNodeNativeLinkerSupport.linkWindowsSharedLibraryOrShards(
                         llvmHomeDir = llvmHomeDir,
                         dependenciesDir = dependenciesDir,
                         konanProps = konanProps,
                         konanTarget = konanTarget,
+                        groupId = plan.stem,
                         objectFiles = linkObjectFiles,
                         staticArchives = groupStaticArchives,
                         platformStaticArchives = demandPlatformArchives,
@@ -891,9 +963,11 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                         extraLinkerOpts = groupLinkerOpts,
                         forcedExportSymbols = forcedExportSymbols,
                         weakExportsDefFile = weakExportsDefFile,
-                        outDll = outSharedLib,
-                        outImplib = outImplib,
-                        strip = !debuggable
+                        libDir = libDir,
+                        implibDir = implibDir,
+                        strip = !debuggable,
+                        workDir = stagingDir,
+                        partitioner = partitioner
                     )
                 }
             }
@@ -964,9 +1038,29 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
         isWin: Boolean,
         isMac: Boolean
     ) {
-        val activeNames = plans.filter { it.stageBesideExecutable }
-            .map { it.sharedLibraryFileName }
+        val activeStems = plans.filter { it.stageBesideExecutable }
+            .map { it.stem.lowercase(Locale.ROOT) }
             .toSet()
+        val activeExactNames = plans.filter { it.stageBesideExecutable }
+            .map { it.sharedLibraryFileName.lowercase(Locale.ROOT) }
+            .toSet()
+
+        fun isActiveSharedLibFile(name: String): Boolean {
+            val lower = name.lowercase(Locale.ROOT)
+            if (lower in activeExactNames) return true
+            if (isWin && lower.endsWith(".dll")) {
+                val base = lower.removeSuffix(".dll")
+                val pIdx = base.lastIndexOf("-p")
+                if (pIdx > 0) {
+                    val stemPart = base.substring(0, pIdx)
+                    val suffixPart = base.substring(pIdx + 2)
+                    if (stemPart in activeStems && suffixPart.isNotEmpty() && suffixPart.all { it.isDigit() }) {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
 
         for (destPath in destPaths) {
             val destDir = File(destPath)
@@ -976,7 +1070,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                 val ep = existing.toPath()
                 if ((Files.isSymbolicLink(ep) || Files.isRegularFile(ep, LinkOption.NOFOLLOW_LINKS)) &&
                     (existing.name.lowercase(Locale.ROOT).endsWith(".dll.a") ||
-                        (isManagedSharedLibraryFileName(existing.name) && existing.name !in activeNames))
+                        (isManagedSharedLibraryFileName(existing.name) && !isActiveSharedLibFile(existing.name)))
                 ) {
                     KNodeSymlinkPreservingCopy.deletePathNoFollow(ep)
                 }
@@ -986,7 +1080,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                 ?.filter { file ->
                     val p = file.toPath()
                     (Files.isSymbolicLink(p) || Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) &&
-                        file.name in activeNames
+                        isActiveSharedLibFile(file.name)
                 }
                 ?.sortedBy { it.name }
                 ?.forEach { src ->
@@ -1029,9 +1123,10 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
     }
 
     companion object {
-        private const val CACHE_SCHEMA_VERSION = "v1"
+        private const val CACHE_SCHEMA_VERSION = "v2"
+        const val EXTRA_LINK_LIB_MARKER = "@EXTRA_LINK_LIB"
         private val MANAGED_SHARED_LIB_REGEX = Regex(
-            "^(lib)?knode([.-][^.]*)?\\.(dylib|so|dll)$",
+            "^(lib)?(klib|knode)([.-][^.]*)?\\.(dylib|so|dll)$",
             RegexOption.IGNORE_CASE
         )
 

@@ -3,6 +3,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.androidMultiplatformLibrary)
+    id("com.nexustools.knode.jest")
 }
 
 kotlin {
@@ -11,7 +12,12 @@ kotlin {
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+        }
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_11
@@ -53,26 +59,30 @@ kotlin {
             dependsOn(iosMain)
         }
 
-        val commonTest by getting {
+        val commonJest = maybeCreate("commonJest").apply {
             dependencies {
-                implementation(libs.kotlin.test)
+                implementation(project(":jest:core"))
             }
         }
 
-        val androidHostTest by getting {
-            dependsOn(commonTest)
+        val androidJest = maybeCreate("androidJest").apply {
+            dependsOn(commonJest)
         }
 
-        val iosTest = maybeCreate("iosTest").apply {
-            dependsOn(commonTest)
+        val iosJest = maybeCreate("iosJest").apply {
+            dependsOn(commonJest)
         }
 
-        val iosArm64Test by getting {
-            dependsOn(iosTest)
+        val iosArm64Jest = maybeCreate("iosArm64Jest").apply {
+            dependsOn(iosJest)
         }
 
-        val iosSimulatorArm64Test by getting {
-            dependsOn(iosTest)
+        val iosSimulatorArm64Jest = maybeCreate("iosSimulatorArm64Jest").apply {
+            dependsOn(iosJest)
         }
     }
+}
+
+kjest {
+    timeoutMs.set(120_000L)
 }

@@ -1,38 +1,16 @@
-# knode — Engineering & Agent Rules (`AGENTS.md`)
+# knode — Agent Rules (`AGENTS.md`)
 
-Mandatory rules for engineers and AI agents working in `knode`. See [**`ARCHITECTURE.md`**](ARCHITECTURE.md) for topology and design.
+See [`ARCHITECTURE.md`](ARCHITECTURE.md) for module topology (and `docs/core-modules.md` / `docs/jest.md` for human guides).
 
----
+## Project-Specific Invariants (`com.nexustools.knode`)
+- **Encapsulate Native & JS Bindings**: Keep OS peers, C-interop helpers, and JS/Wasm externals non-public (`internal`/`protected`/`private`).
+- **1:1 Lazy Delegation**: Map `:nodejs` lazily to native `node:<mod>` built-ins, `:web` to standard Web APIs, and OS targets to genuine Win32/POSIX/Darwin/JDK APIs with zero eager cross-module initialization.
+- **Fail-Fast & Capabilities**: Throw typed `KNodeException` subclasses; unsupported platform capabilities must throw `KNodeUnsupportedCapabilityException`.
+- **Core/Extension & Headless Boundary**: Core layers and plugins never import extension classes—wire strictly via `KNodeExtensionContributorRegistry` (`KNodeExtensionContributor` SPI). `:jvm` stays headless (`java.awt`/`javax.swing`-free); never cross-import sibling backends.
+- **Selective Packaging & Junction Safety**: Consumer builds embed only enabled modules/extensions (`lazyLoadModules = false` default; `true` for NJS NodeJS); native staging and cleanup must preserve POSIX symlinks and Windows directory junctions without traversing them.
+- **Async Runtime & Reentrancy**: Keep async I/O `KNodePromise<T>`-based, offload blocking OS/socket I/O to bounded dispatchers, and keep the 6-phase `KNodeEventLoop` reentrant-safe.
+- **Unified `knode:jest` Testing & Coverage**: Zero JUnit (`org.junit.*`), `kotlin.test` (`@Test`), legacy Gradle test tasks (`test`, `jvmTest`, `allTests`), or legacy `src/*Test/` directories (enforced by `verifyKNodeJestOnlyTests`). Author `@JestSuite` + `jestSuite(...)` in `src/commonJest/kotlin` (combine cross-platform tests into `commonJest` whenever possible) and `src/<target>Jest/kotlin` (or `src/jest/kotlin` for pure-JVM modules); run `jest(Platform)(Arch)?` and `jestCoverageReport` / `*Merged` (`-PkjestCoverage=true`: JaCoCo `0.8.16`, V8/CDP Web/Node LCOV, optional `-PkjestNativeCoverage=true` LLVM; JUnit XML via `JestJUnitXmlReporter`). Target near-100% genuine line & branch coverage with zero skipped tests (`xit`/`it.skip`/`xdescribe`), zero stubs, and zero tautological assertions.
 
-## 1. File Layout & API Discipline
-
-1. **One Public Type Per `.kt` File**: Every Kotlin source file exports at most one public top-level `class`, `interface`, `object`, or `enum class` named identically to `<TypeName>.kt` (excluding classless DSL files). Extract option bags, models, enums, and error subclasses into dedicated files.
-2. **Single Canonical API (Zero Shims or Aliases)**: Never add `typealias`es, duplicate wrapper getters/functions, or deprecated compatibility shims. Update all call sites directly to one canonical API.
-3. **Encapsulate Native & JS Bindings**: Platform peer implementations, Win32/POSIX/Darwin C-interop helpers, and JS/Wasm `@JsFun` / `external` bridges stay `internal`, `protected`, or `private`—never exposed on public consumer APIs.
-4. **1:1 Runtime Delegation**: `:nodejs` maps 1:1 directly to native Node.js built-ins via lazy `process.getBuiltinModule`/`require("node:<mod>")`; `:web` maps 1:1 directly to Web APIs (`fetch`, `URL`, `WebStreams`, `crypto.subtle`, OPFS/FSA, `WebSocket`, `CompressionStream`); OS targets call genuine OS APIs (`Win32`/`IOCP`/`Schannel`/`CNG`, `POSIX`/`epoll`/OpenSSL, Darwin Foundation/GCD/`Network.framework`/`Security`, JDK NIO2/Sockets/JCA).
-
----
-
-## 2. Fail-Fast Diagnostics, Zero Fast-Paths, & Honest Testing
-
-1. **Zero Silent Error Consumption**: Never swallow failures with `runCatching`, empty `catch`, or silent no-ops. Fail fast using typed `KNodeException` subclasses (`KNodeSystemException`, `KNodeUnsupportedCapabilityException`, `KNodeModuleNotEnabledException`).
-2. **Zero App-, Class-, Host-, or Path-Specific Fast-Paths**: Never branch filesystem, networking, DNS, IPC, or module loading on consumer app names, hardcoded file paths, or test hostnames.
-3. **Honest Cross-Target Tests**: Every test enforces explicit timeouts (`120s`), runs via root `:jest` (zero JUnit!), exercises real OS sockets/files/pipes/processes, and never fakes unsupported capabilities as passing.
-4. **Zero Stubs / No Cheating Allowed**: No stubs are allowed—shipping production stubs, `TODO()`, `NotImplementedError`, canned or placeholder fallback returns, silent no-op methods/listeners, or cheating tests (such as `expect(true).toBe(true)` tautologies or silent `return@it` early-exits with zero assertions) is considered cheating, and cheating is strictly forbidden. Every declared API must execute genuine target functionality or throw an explicit typed `KNodeUnsupportedCapabilityException` when the underlying platform strictly lacks the capability.
-
----
-
-## 3. Module Split, Consumer Opt-In, & Lazy vs. Immediate Loading
-
-1. **Zero Extension Leakage into Core**: `:common`, `:system`, `:jvm`, `:apple`, `:desktop`, `:mobile`, `:web`, `:nodejs`, `:gradle-plugin`, and `:idea-plugin` never import extension classes; wire strictly via `KNodeExtensionRegistry` and `KNodeExtensionContributor`.
-2. **Plain JVM Guarantee**: `:jvm` produces a clean headless JAR with zero `java.awt` or `javax.swing` references.
-3. **Per-Module Shared Libraries (`knode.dll`, `knode-mod-<mod>.dll`, `knode-ext-<ext>.dll`)**: Consumer builds declare only needed modules/extensions and load them **immediately** on desktop (or embed only enabled classes on JVM/mobile/web). Only NJS's NodeJS mode enables all built-in modules with `lazyLoadModules = true`, loading each module dynamically on `require()`.
-4. **Zero-Eager `require` on `:nodejs`**: Accessing `KNode.path` or importing `:modules:path` must never eagerly `require("node:fs")` or `require("node:crypto")`.
-
----
-
-## 4. Async-First Execution & Concurrency
-
-1. **Promise & Coroutine Parity**: All non-sync I/O returns `KNodePromise<T>` implementing Promises/A+ semantics (`then`, `catchError`, `finallyDo`, `all`, `race`, `any`, `withResolvers`, `.await()`).
-2. **Non-Blocking Event Loop**: Keep the 6-phase `KNodeEventLoop` non-blocking; run blocking OS syscalls on bounded `KNodeIoDispatcher` workers (and blocking `:modules:net` socket accept/read/write loops on `netBlockingDispatcher`, backed by `Dispatchers.IO` on JVM/Android/Native and `Dispatchers.Default` on JS/Wasm) and dispatch async callbacks onto the configured loop dispatcher.
-3. **Strict Sibling Isolation**: Sibling backends (`mingw`, `linux`, `apple`, `web`, `nodejs`) never cross-import; keep parallel agent scopes disjoint and preserve unrelated docstrings.
+## Shared Engineering & Toolchain Rules
+- **Code Etiquette & Zero-Cheat Mandate**: Export at most 1 public top-level type per `.kt` file named `<TypeName>.kt` (excluding classless DSL files); zero `typealias` shims or duplicate helpers—update call sites directly. Never swallow errors (`runCatching`, empty `catch`, silent no-ops), and ship zero stubs, `TODO()`, canned capability/permission fallbacks, app-name/ID/selector/path fast-paths, or compatibility shims. Keep async I/O non-blocking (`KNodePromise<T>` / `.await()`, `suspend`).
+- **Toolchain & Hygiene**: Gradle `9.9.3`, Kotlin `2.5.0`, AGP `9.5.3`, Android SDK `37`, JDK 21+ (never hardcode machine-specific `JAVA_HOME` in docs). Run Gradle strictly sequentially (`--no-daemon --max-workers=2`) to avoid lock/memory contention. Never make assumptions on ambiguous requirements—ask the user.

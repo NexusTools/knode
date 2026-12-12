@@ -14,8 +14,19 @@ object KNodePath : KNodePathModule {
     override val win32: KNodePathModule
         get() = Win32PathEngine
 
+    internal fun selectEngine(platform: String, cwdProvider: () -> String): KNodePathModule {
+        if (platform == "win32") return Win32PathEngine
+        if (platform == "android") {
+            val cwd = cwdProvider()
+            if (cwd.isNotEmpty() && !cwd.startsWith('/') && Win32PathEngine.isAbsolute(cwd)) {
+                return Win32PathEngine
+            }
+        }
+        return PosixPathEngine
+    }
+
     private fun activeEngine(): KNodePathModule =
-        if (KNodeProcess.platform == "win32") Win32PathEngine else PosixPathEngine
+        selectEngine(KNodeProcess.platform, KNodeProcess::cwd)
 
     override val sep: String
         get() = activeEngine().sep

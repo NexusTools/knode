@@ -25,6 +25,9 @@ class NodeJsFetchModule : KNodeFetchModule {
     }
 
     override fun fetch(url: String, init: KNodeFetchRequestInit): KNodePromise<KNodeFetchResponse> {
+        KNodeFetchRequestInit.invalidCacheModeException(init.cache)?.let { err ->
+            return KNodePromise.reject(err, NodeJsHelpers.activeEventLoop())
+        }
         val opts = NodeJsModuleBridge.newObject()
         NodeJsModuleBridge.setProp(opts, "method", NodeJsModuleBridge.fromString(init.method))
         if (init.headers.isNotEmpty()) {
@@ -34,6 +37,7 @@ class NodeJsFetchModule : KNodeFetchModule {
             NodeJsModuleBridge.setProp(opts, "body", NodeJsModuleBridge.toUint8Array(it))
         }
         NodeJsModuleBridge.setProp(opts, "redirect", NodeJsModuleBridge.fromString(init.redirect))
+        NodeJsModuleBridge.setProp(opts, "cache", NodeJsModuleBridge.fromString(init.cache))
         val (jsSig, disp) = NodeJsHelpers.attachAbortSignal(init.signal) {}
         if (jsSig != null) {
             NodeJsModuleBridge.setProp(opts, "signal", jsSig)

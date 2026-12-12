@@ -1154,5 +1154,7 @@ class KNodeEventLoop(
             KNodeLoopPlatformSupport.setCurrentLoop(loop)
             return previous
         }
+
+        fun createDefaultHook(): KNodeEventLoopHook = KNodeLoopPlatformSupport.createDefaultHook()
     }
 }

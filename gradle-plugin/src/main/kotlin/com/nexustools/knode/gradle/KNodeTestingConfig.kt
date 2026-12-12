@@ -28,4 +28,59 @@ open class KNodeTestingConfig {
      * Fails the build if legacy `org.junit` or `kotlin.test` imports appear in configured test sources.
      */
     open var forbidLegacyJUnit: Boolean = true
+
+    /**
+     * Canonical task-name prefix for Jest tasks registered by [com.nexustools.knode.jest.gradle.KJestGradlePlugin].
+     */
+    open var taskPrefix: String = "jest"
+
+    /**
+     * Suppresses raw `jest*` task registration when a subclass plugin registers custom runner tasks.
+     */
+    open var suppressRawJestTasks: Boolean = false
+
+    /**
+     * Kotlin Multiplatform source set tree name used for Jest test compilations.
+     */
+    open var sourceSetTreeName: String = "jest"
+
+    /**
+     * Allows bridging legacy `*Test` source sets onto the `jest` compilation tree.
+     */
+    open var allowLegacyTestSourceSets: Boolean = true
+
+    /**
+     * Rejects skipped tests (`xit`/`it.skip`), `TODO()`, and tautological assertions in test sources.
+     */
+    open var enforceAntiCheat: Boolean = true
+
+    /**
+     * Automatically wires `com.nexustools.knode.jest:core` onto the `commonJest` / `jest` source set.
+     */
+    open var autoAddJestCoreDependency: Boolean = true
+
+    /**
+     * Enables aggregate coverage collection across JVM/Android/JS/Native Jest targets.
+     */
+    open var coverage: Boolean = false
+
+    /**
+     * Enables V8/CDP coverage collection for Node.js and Browser Jest targets.
+     */
+    open var jsCoverage: Boolean = false
+
+    /**
+     * Enables LLVM source-based coverage collection for Kotlin/Native Jest targets.
+     */
+    open var nativeCoverage: Boolean = false
+
+    /**
+     * Optional bootstrap main class override for Android host Jest execution.
+     */
+    open var androidBootstrapMainClass: String? = null
+
+    /**
+     * Extra JVM arguments passed to Android host Jest execution.
+     */
+    open var androidExtraJvmArgs: MutableList<String> = mutableListOf()
 }

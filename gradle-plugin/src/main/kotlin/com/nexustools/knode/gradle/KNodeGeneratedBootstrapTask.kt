@@ -39,6 +39,9 @@ abstract class KNodeGeneratedBootstrapTask : DefaultTask() {
     @get:Input
     abstract val providerCallsByScope: MapProperty<String, List<String>>
 
+    @get:Input
+    abstract val generatedExtraSourcesByScope: MapProperty<String, Map<String, String>>
+
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
@@ -51,10 +54,12 @@ abstract class KNodeGeneratedBootstrapTask : DefaultTask() {
         val modules = enabledModuleNames.getOrElse(emptyList())
             .map { KNodeBuiltinModuleDescriptor.requireByName(it) }
         val callsMap = providerCallsByScope.getOrElse(emptyMap())
+        val extraSourcesMap = generatedExtraSourcesByScope.getOrElse(emptyMap())
 
         for (scopeId in targetScopes.getOrElse(emptyList())) {
             val scope = KNodeTargetScope.parse(scopeId)
-            val scopeDir = File(rootOutDir, "${scope.id}/${pkgName.replace('.', '/')}")
+            val scopeRootDir = File(rootOutDir, scope.id)
+            val scopeDir = File(scopeRootDir, pkgName.replace('.', '/'))
             scopeDir.mkdirs()
             val outFile = File(scopeDir, GENERATED_FILE_NAME)
             val source = renderBootstrapSource(
@@ -67,6 +72,23 @@ abstract class KNodeGeneratedBootstrapTask : DefaultTask() {
             )
             if (!outFile.isFile || outFile.readText(Charsets.UTF_8) != source) {
                 outFile.writeText(source, Charsets.UTF_8)
+            }
+
+            val normalizedScopeRoot = scopeRootDir.canonicalFile.toPath()
+            for ((relativePath, content) in extraSourcesMap[scope.id].orEmpty()) {
+                val cleanRelative = relativePath.trim().trimStart('/', '\\')
+                if (cleanRelative.isEmpty()) continue
+                val extraFile = File(scopeRootDir, cleanRelative)
+                val normalizedExtra = extraFile.canonicalFile.toPath()
+                if (!normalizedExtra.startsWith(normalizedScopeRoot)) {
+                    throw IllegalArgumentException(
+                        "Generated source relativePath escapes scope output directory: '$relativePath'"
+                    )
+                }
+                extraFile.parentFile?.mkdirs()
+                if (!extraFile.isFile || extraFile.readText(Charsets.UTF_8) != content) {
+                    extraFile.writeText(content, Charsets.UTF_8)
+                }
             }
         }
     }

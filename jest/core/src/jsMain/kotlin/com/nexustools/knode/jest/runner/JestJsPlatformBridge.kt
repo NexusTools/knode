@@ -97,7 +97,10 @@ internal actual object JestJsPlatformBridge {
                 "    const params = new URLSearchParams(globalThis.location.search);" +
                 "    const cb = params.get('kjestCallback') || globalThis.__kjestReportUrl;" +
                 "    if (cb && typeof globalThis.fetch === 'function') {" +
-                "      globalThis.fetch(cb + '/__kjest_done?code=' + c, { method: 'POST', keepalive: true });" +
+                "      const pending = Array.isArray(globalThis.__kjestPendingPosts) ? globalThis.__kjestPendingPosts : [];" +
+                "      Promise.allSettled(pending).then(function(){" +
+                "        return globalThis.fetch(cb + '/__kjest_done?code=' + c, { method: 'POST', keepalive: true });" +
+                "      });" +
                 "    }" +
                 "  }" +
                 "} catch(e) {}" +
@@ -112,7 +115,30 @@ internal actual object JestJsPlatformBridge {
     }
 
     actual fun fsWriteText(path: String, content: String): Boolean {
-        val fs = resolveNodeModule("fs") ?: return false
+        val fs = resolveNodeModule("fs")
+        if (fs == null) {
+            if (!isNodeJs()) {
+                val posted = js(
+                    "(function(p, body){" +
+                        "try {" +
+                        "  if (typeof globalThis.location !== 'undefined' && globalThis.location.search) {" +
+                        "    const params = new URLSearchParams(globalThis.location.search);" +
+                        "    const cb = params.get('kjestCallback') || globalThis.__kjestReportUrl;" +
+                        "    if (cb && typeof globalThis.fetch === 'function') {" +
+                        "      if (!Array.isArray(globalThis.__kjestPendingPosts)) globalThis.__kjestPendingPosts = [];" +
+                        "      const req = globalThis.fetch(cb + '/__kjest_report?path=' + encodeURIComponent(p), { method: 'POST', body: body, keepalive: true });" +
+                        "      globalThis.__kjestPendingPosts.push(req);" +
+                        "      return true;" +
+                        "    }" +
+                        "  }" +
+                        "} catch(e) {}" +
+                        "return false;" +
+                    "})"
+                )(path, content) as Boolean
+                if (posted) return true
+            }
+            return false
+        }
         val pathMod = resolveNodeModule("path")
         if (pathMod != null) {
             val dir = pathMod.dirname(path)
@@ -162,6 +188,9 @@ internal actual object JestJsPlatformBridge {
         )(nowMsFn, perfNowFn) as () -> Unit
         return restore
     }
+
+    actual fun shouldDeferMainExecution(): Boolean =
+        js("typeof globalThis !== 'undefined' && globalThis.__GENERICUI_DEFER_MAIN_RUNNER__ === true") as Boolean
 
     private fun drainLines(buf: StringBuilder, isErr: Boolean) {
         while (true) {

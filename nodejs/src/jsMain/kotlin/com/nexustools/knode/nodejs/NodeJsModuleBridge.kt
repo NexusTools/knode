@@ -461,7 +461,7 @@ internal actual object NodeJsModuleBridge {
 }
 
 private fun jsRequireBuiltinRaw(id: String): dynamic =
-    js("(globalThis.process && typeof globalThis.process.getBuiltinModule === 'function') ? globalThis.process.getBuiltinModule(id) : require(id)")
+    js("(globalThis.process && typeof globalThis.process.getBuiltinModule === 'function') ? globalThis.process.getBuiltinModule(id) : (() => { try { return require(id); } catch (e) { if (e && e.code === 'ERR_UNKNOWN_BUILTIN_MODULE') return null; throw e; } })()")
 
 private fun jsTypeOf(v: dynamic): String = js("typeof v") as String
 private fun jsDeleteProp(o: dynamic, k: String) { js("delete o[k]") }

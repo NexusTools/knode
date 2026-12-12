@@ -14,8 +14,18 @@ open class KNodeGradleScriptGenerator {
      */
     open fun generateSettingsGradleKts(config: KNodeProjectConfig): String {
         val norm = config.normalized()
+        val pluginManagementComposite = if (norm.useLocalCompositeKNode) {
+            """
+    fun realBuildDir(path: String): String = file(path).let { if (it.exists()) it.toPath().toRealPath().toString() else path }
+    includeBuild(realBuildDir("${norm.localKNodePath}"))"""
+        } else {
+            ""
+        }
         val compositeLine = if (norm.useLocalCompositeKNode) {
-            "\nincludeBuild(\"${norm.localKNodePath}\")\n"
+            """
+fun realBuildDir(path: String): String = file(path).let { if (it.exists()) it.toPath().toRealPath().toString() else path }
+includeBuild(realBuildDir("${norm.localKNodePath}"))
+"""
         } else {
             ""
         }
@@ -25,7 +35,7 @@ open class KNodeGradleScriptGenerator {
         google()
         mavenCentral()
         mavenLocal()
-    }
+    }$pluginManagementComposite
 }
 
 plugins {
@@ -76,7 +86,7 @@ $androidProps""".trimStart()
         val norm = config.normalized()
         val hasAndroid = KNodeTargetBackend.ANDROID in norm.selectedBackends
         val androidPluginLine = if (hasAndroid) {
-            "\n    id(\"com.android.kotlin.multiplatform.library\") version \"9.1.1\""
+            "\n    id(\"com.android.kotlin.multiplatform.library\") version \"9.5.3\""
         } else {
             ""
         }
@@ -89,7 +99,7 @@ $androidProps""".trimStart()
         val extensionsBlock = renderExtensionsBlock(norm.selectedExtensions, indent = "    ")
 
         return """plugins {
-    kotlin("multiplatform") version "2.4.20"$androidPluginLine
+    kotlin("multiplatform") version "2.5.0"$androidPluginLine
     id("com.nexustools.knode") version "${norm.knodeVersion}"
 }
 

@@ -17,7 +17,7 @@ knode provides 35 modular Node.js built-in libraries under `:modules:*`, backed 
 
 ## 2. Six-Phase `KNodeEventLoop`
 
-`KNodeEventLoop` mirrors libuv's six-phase tick cycle (`KNodeEventLoopPhase`), draining `nextTick` callbacks and Promise microtasks between every callback and phase:
+`KNodeEventLoop` mirrors libuv's six-phase tick cycle (`KNodeEventLoopPhase`), draining `nextTick` callbacks and Promise microtasks between every callback and phase. While parked on `asyncWakeChannel` inside `runAsync()`, `KNodeEventLoop` releases its foreground lock (`RunnerState.FOREGROUND` -> `IDLE`) and wakes handoff waiters so concurrent or reentrant `runOnce()` calls never deadlock:
 
 1. `TIMERS` — Executes due `setTimeout` / `setInterval` entries (`ref()`, `unref()`, `refresh()`, `cancel()`).
 2. `PENDING_CALLBACKS` — Runs deferred I/O and system callbacks.
@@ -26,14 +26,13 @@ knode provides 35 modular Node.js built-in libraries under `:modules:*`, backed 
 5. `CHECK` — Executes `setImmediate` callbacks (`KNodeImmediateHandle`).
 6. `CLOSE_CALLBACKS` — Executes resource teardown callbacks (`enqueueCloseCallback`), followed by `beforeExit` / `exit` lifecycle events when no keep-alive handles remain.
 
-### `netBlockingDispatcher` in `:modules:net`
+### `netBlockingDispatcher` in `:modules:net` & Cross-Platform `:modules:crypto`
 
-Blocking TCP accept/read/write loops in `:modules:net` execute on `netBlockingDispatcher` rather than `Dispatchers.Default`:
-
-- **JVM, Android, & Kotlin/Native** (`jvmAndAndroidMain`, `nativeMain`): `Dispatchers.IO`
-- **JS & Wasm** (`jsAndWasmMain`): `Dispatchers.Default`
-
-This keeps concurrent socket loops from exhausting `Dispatchers.Default` worker threads while preserving non-blocking loop callback delivery.
+- **Socket Dispatcher Isolation (`:modules:net`)**: Blocking TCP accept/read/write loops execute on `netBlockingDispatcher` rather than `Dispatchers.Default`:
+  - **JVM, Android, & Kotlin/Native** (`jvmAndAndroidMain`, `nativeMain`): `Dispatchers.IO`
+  - **JS & Wasm** (`jsAndWasmMain`): `Dispatchers.Default`
+  This keeps concurrent socket loops from exhausting `Dispatchers.Default` worker threads while preserving non-blocking loop callback delivery.
+- **Cross-Platform Crypto (`:modules:crypto`)**: `KNodeCrypto` delegates to `WebCrypto` (`crypto.subtle` with pure-Kotlin SHA-1/256/384/512 fallback on `:web`), OpenSSL EVP on Linux (`rsa`, `ec`, `ed25519`), Apple Security/CommonCrypto (`rsa`, `ec`), JCA on JVM/Android (`rsa`, `ec`, `ed25519`), and Win32 CNG (`BCrypt*`) paired with pure-Kotlin RFC 8032 `Ed25519Codec` (CNG SHA-512 backed) on Windows.
 
 ---
 

@@ -5,9 +5,21 @@ import com.nexustools.knode.idea.model.KNodeProjectTemplateType
 import com.nexustools.knode.idea.model.KNodeTargetBackend
 
 /**
- * Generates clean starter Kotlin source files and `knode:jest` test suites tailored to [KNodeProjectConfig].
+ * Generates clean starter Kotlin source files, `AGENTS.md`, and `knode:jest` test suites tailored to [KNodeProjectConfig].
  */
 open class KNodeStarterSourceGenerator {
+    /**
+     * Loads the bundled KNode consumer `AGENTS.md` template from classpath resources
+     * (`META-INF/knode/templates/AGENTS.md`), failing fast if missing.
+     */
+    open fun generateAgentsMd(config: KNodeProjectConfig): String {
+        val classLoader = this::class.java.classLoader ?: ClassLoader.getSystemClassLoader()
+        val stream = classLoader.getResourceAsStream(BUNDLED_AGENTS_TEMPLATE_RESOURCE)
+            ?: throw IllegalStateException(
+                "Missing bundled KNode AGENTS.md template resource '$BUNDLED_AGENTS_TEMPLATE_RESOURCE'"
+            )
+        return stream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+    }
     /**
      * Generates relative-path -> file-content map for a complete KNode starter application.
      */
@@ -17,7 +29,7 @@ open class KNodeStarterSourceGenerator {
         val files = linkedMapOf<String, String>()
 
         files["src/commonMain/kotlin/$pkgPath/KNodeAppEntry.kt"] = generateCommonEntry(norm)
-        files["src/commonTest/kotlin/$pkgPath/KNodeAppJestSuite.kt"] = generateStarterJestSuite(norm)
+        files["src/commonJest/kotlin/$pkgPath/KNodeAppJestSuite.kt"] = generateStarterJestSuite(norm)
 
         if (KNodeTargetBackend.JVM in norm.selectedBackends) {
             files["src/jvmMain/kotlin/$pkgPath/Main.kt"] = generateJvmMain(norm)
@@ -154,10 +166,12 @@ fun main() {
      */
     open fun generateStarterJestSuite(config: KNodeProjectConfig): String = """package ${config.packageName}
 
+import com.nexustools.knode.jest.dsl.JestSuite
+import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
-import com.nexustools.knode.jest.expect.expect
 
-val kNodeAppJestSuite = jestSuite("${config.projectName}") {
+@JestSuite
+val kNodeAppJestSuite: JestSuiteNode = jestSuite("${config.projectName}") {
     describe("KNodeAppEntry") {
         it("renders configured greeting message") {
             expect(KNodeAppEntry.greeting()).toEqual("Hello from ${config.appName} v${config.appVersion}")
@@ -165,4 +179,8 @@ val kNodeAppJestSuite = jestSuite("${config.projectName}") {
     }
 }
 """
+
+    companion object {
+        const val BUNDLED_AGENTS_TEMPLATE_RESOURCE: String = "META-INF/knode/templates/AGENTS.md"
+    }
 }

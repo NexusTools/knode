@@ -5,187 +5,364 @@ import org.gradle.api.Project
 import org.gradle.api.Task
 import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.TaskProvider
-import org.gradle.testing.jacoco.plugins.JacocoPlugin
-import org.gradle.testing.jacoco.plugins.JacocoPluginExtension
-import org.gradle.testing.jacoco.tasks.JacocoReport
+import org.gradle.api.tasks.testing.AbstractTestTask
+import org.gradle.api.tasks.testing.Test
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
 import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.plugin.KotlinPlatformType
 import org.jetbrains.kotlin.gradle.plugin.KotlinTarget
+import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeCompilation
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 import org.jetbrains.kotlin.gradle.plugin.mpp.NativeBuildType
 import org.jetbrains.kotlin.gradle.targets.js.dsl.KotlinJsBinaryMode
+import org.jetbrains.kotlin.gradle.targets.js.ir.KotlinJsIrCompilation
 import org.jetbrains.kotlin.gradle.targets.js.ir.KotlinJsIrTarget
 import org.jetbrains.kotlin.gradle.targets.js.webpack.KotlinWebpack
 import org.jetbrains.kotlin.gradle.targets.js.webpack.KotlinWebpackConfig
 import org.jetbrains.kotlin.konan.target.KonanTarget
 import java.io.File
+import java.time.Duration
 
 /**
  * Gradle plugin (`com.nexustools.knode.jest`) registering zero-JUnit test discovery and
- * execution tasks (`kjestJvmTest`, `kjestAndroidHostTest`, `kjestMingwX64Test`,
- * `kjestLinuxX64Test`, `kjestMacosArm64Test`, `kjestJsNodeTest`, `kjestJsBrowserTest`,
- * `kjestWasmJsNodeTest`, `kjestWasmJsBrowserTest`, and aggregate `kjestTest`).
+ * execution tasks using canonical `jest(Platform)(Arch)?` naming (`jestJvm`, `jestAndroid`,
+ * `jestWindowsX64`/`jestWindows`, `jestLinuxX64`/`jestLinuxArm64`/`jestLinux`,
+ * `jestMacosArm64`/`jestMacosX64`/`jestMacos`, `jestIosSimulatorArm64`/`jestIosArm64`/`jestIosX64`/`jestIos`,
+ * `jestNodeJs`/`jestNodeWasmJs`/`jestNode`, `jestWebJs`/`jestWebWasmJs`/`jestWeb`, and `jest`)
+ * backed by an isolated `KotlinSourceSetTree("jest")` hierarchy.
  */
 class KJestGradlePlugin : Plugin<Project> {
+    private var configured = false
+
     override fun apply(project: Project) {
-        val extension = project.extensions.create("kjest", KJestExtension::class.java)
-        val aggregateTask = project.tasks.register("kjestTest") {
+        val extension = project.extensions.findByType(KJestExtension::class.java)
+            ?: project.extensions.create("kjest", KJestExtension::class.java)
+
+        disableLegacyTestTasks(project)
+
+        project.plugins.withId("org.jetbrains.kotlin.multiplatform") {
+            val kmp = project.extensions.findByType(KotlinMultiplatformExtension::class.java) ?: return@withId
+            kmp.targets.all {
+                val target = this
+                if (target.name == "metadata") return@all
+                if (target.platformType == KotlinPlatformType.androidJvm || target.name == "android") return@all
+                target.compilations.all {
+                    val mainComp = this
+                    if (mainComp.name != "main") return@all
+                    val hasGenericUi = project.plugins.hasPlugin("com.nexustools.genericui")
+                    if (!hasGenericUi && extension.enabled.getOrElse(true)) {
+                        val treeName = extension.sourceSetTreeName.orNull?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: DEFAULT_SOURCE_SET_TREE_NAME
+                        val comp = target.compilations.maybeCreate(treeName)
+                        if (mainComp !in comp.associatedCompilations) {
+                            comp.associateWith(mainComp)
+                        }
+                    }
+                }
+            }
+        }
+
+        project.afterEvaluate {
+            // When KNodeGradlePlugin (or a subclass like GenericUiGradlePlugin) is also applied,
+            // it invokes ensureConfigured(project) after creating targets and syncing KJestExtension.
+            if (!project.extensions.extraProperties.has(EXTRA_DEFER_TO_KNODE_PLUGIN)) {
+                ensureConfigured(project)
+            }
+        }
+    }
+
+    /**
+     * Marks [project] as managed by an outer KNode plugin that will call [ensureConfigured] once
+     * KMP targets and extension settings have been finalized.
+     */
+    fun deferConfigurationToKNode(project: Project) {
+        project.extensions.extraProperties.set(EXTRA_DEFER_TO_KNODE_PLUGIN, true)
+    }
+
+    /**
+     * Registers canonical `jest*` tasks for all enabled targets in [project] (idempotent).
+     */
+    fun ensureConfigured(project: Project) {
+        if (configured) return
+        configured = true
+
+        val extension = project.extensions.getByType(KJestExtension::class.java)
+        val allowLegacyBridge = project.providers.gradleProperty("kjest.allowLegacyTestSourceSets")
+            .orNull
+            ?.toBooleanStrictOrNull()
+            ?: extension.allowLegacyTestSourceSets.getOrElse(true)
+        val treeName = extension.sourceSetTreeName.orNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: DEFAULT_SOURCE_SET_TREE_NAME
+
+        val verifyTask = if (extension.forbidLegacyJUnit.getOrElse(true)) {
+            registerVerifyJestOnlyTestsTask(project, extension, allowLegacyBridge)
+        } else {
+            null
+        }
+        if (!extension.enabled.getOrElse(true)) {
+            finalizeLegacyTestTaskDisabling(project)
+            rewireCheckTask(project, aggregateTask = null, verifyTask = verifyTask)
+            return
+        }
+
+        val prefix = extension.taskPrefix.getOrElse(DEFAULT_TASK_PREFIX).trim().ifEmpty { DEFAULT_TASK_PREFIX }
+        val aggregateTask = project.tasks.register(prefix) {
             group = VERIFICATION_GROUP
-            description = "Runs all knode:jest tests across runnable targets"
+            description = "Runs all host-runnable knode:jest tests across enabled targets"
         }
 
         val cliArgsProvider = buildCliArgsProvider(project, extension)
         val projectDirPath = project.projectDir.absolutePath
+        val platformGroups = linkedMapOf<String, MutableList<TaskProvider<KJestExecTask>>>()
 
-        project.afterEvaluate {
-            val kmp = project.extensions.findByType(KotlinMultiplatformExtension::class.java)
-            if (kmp != null) {
-                configureMultiplatformTargets(
+        val kmp = project.extensions.findByType(KotlinMultiplatformExtension::class.java)
+        if (kmp != null) {
+            configureMultiplatformTargets(
+                project = project,
+                kmp = kmp,
+                prefix = prefix,
+                treeName = treeName,
+                allowLegacyBridge = allowLegacyBridge,
+                extension = extension,
+                aggregateTask = aggregateTask,
+                platformGroups = platformGroups,
+                cliArgsProvider = cliArgsProvider,
+                projectDirPath = projectDirPath
+            )
+        } else {
+            val jvmExt = project.extensions.findByType(KotlinJvmProjectExtension::class.java)
+            if (jvmExt != null) {
+                val jestComp = KJestSourceSetHierarchyConfigurator.configureJvmJestCompilation(
                     project = project,
-                    kmp = kmp,
+                    jvmExt = jvmExt,
+                    extension = extension,
+                    treeName = treeName,
+                    allowLegacyBridge = allowLegacyBridge
+                )
+                wireJvmLikeTarget(
+                    project = project,
+                    prefix = prefix,
+                    taskSuffix = "Jvm",
+                    jestComp = jestComp,
                     extension = extension,
                     aggregateTask = aggregateTask,
                     cliArgsProvider = cliArgsProvider,
                     projectDirPath = projectDirPath
                 )
-            } else {
-                val jvmExt = project.extensions.findByType(KotlinJvmProjectExtension::class.java)
-                if (jvmExt != null) {
-                    val testComp = jvmExt.target.compilations.findByName("test")
-                    if (testComp != null) {
-                        wireJvmLikeTarget(
-                            project = project,
-                            taskSuffix = "Jvm",
-                            testComp = testComp,
-                            extension = extension,
-                            aggregateTask = aggregateTask,
-                            cliArgsProvider = cliArgsProvider,
-                            projectDirPath = projectDirPath
-                        )
-                    }
-                }
             }
+        }
 
-            val coverageProp = project.providers.gradleProperty("kjestCoverage")
-                .orNull
-                ?.equals("true", ignoreCase = true) == true
-            if (coverageProp || extension.coverage.getOrElse(false)) {
-                configureKJestJacocoCoverage(project)
+        registerPlatformAggregateTasks(project, prefix, platformGroups)
+
+        val coverageProp = project.providers.gradleProperty("kjestCoverage")
+            .orNull
+            ?.equals("true", ignoreCase = true) == true
+        if (coverageProp || extension.coverage.getOrElse(false)) {
+            KJestCoverageConfigurator.configureJvmAndAndroidJacoco(project, prefix)
+        }
+        KJestCoverageConfigurator.configureJsAndNativeCoverage(project, extension)
+
+        rewireCheckTask(project, aggregateTask, verifyTask)
+        finalizeLegacyTestTaskDisabling(project)
+    }
+
+    private fun registerVerifyJestOnlyTestsTask(
+        project: Project,
+        extension: KJestExtension,
+        allowLegacyBridge: Boolean
+    ): TaskProvider<Task> {
+        if (project.tasks.findByName(TASK_VERIFY_JEST_ONLY_TESTS) != null) {
+            return project.tasks.named(TASK_VERIFY_JEST_ONLY_TESTS)
+        }
+        val srcDir = project.layout.projectDirectory.dir("src")
+        project.tasks.register(TASK_VERIFY_JEST_ONLY_TESTS, KJestSourceVerificationTask::class.java) {
+            group = VERIFICATION_GROUP
+            description = "Verifies test sources use com.nexustools.knode.jest exclusively (no JUnit or kotlin.test)."
+            if (srcDir.asFile.isDirectory) {
+                srcRootDir.set(srcDir)
+            }
+            allowLegacyTestSourceSets.set(allowLegacyBridge)
+            enforceAntiCheat.set(extension.enforceAntiCheat)
+            skipAntiCheatForProject.set(
+                project.path == ":jest:core" ||
+                    project.path == ":jest:gradle-plugin" ||
+                    project.providers.gradleProperty("kjest.skipAntiCheat")
+                        .orNull
+                        ?.equals("true", ignoreCase = true) == true
+            )
+            allowSkipModifierSelfTests.set(
+                project.path == ":jest:core" ||
+                    (project.rootProject.name == "GenericUI" && project.path == ":tests")
+            )
+        }
+        return project.tasks.named(TASK_VERIFY_JEST_ONLY_TESTS)
+    }
+
+    private fun disableLegacyTestTasks(project: Project) {
+        project.tasks.configureEach {
+            if (isLegacyTestTask(this)) {
+                enabled = false
+                group = null
             }
         }
     }
 
-    private fun configureKJestJacocoCoverage(project: Project) {
-        project.plugins.apply(JacocoPlugin::class.java)
-        project.extensions.getByType(JacocoPluginExtension::class.java).toolVersion = JACOCO_VERSION
-
-        val jacocoAgentConfig = project.configurations.getByName("jacocoAgent")
-        val jvmExecTasks = mutableListOf<TaskProvider<KJestExecTask>>()
-        val execDataFiles = mutableListOf<Provider<org.gradle.api.file.RegularFile>>()
-
-        project.tasks.withType(KJestExecTask::class.java).forEach { task ->
-            if (task.executionMode.orNull == KJestExecTask.MODE_JVM) {
-                val execOut = project.layout.buildDirectory.file("jacoco/${task.name}.exec")
-                task.jacocoAgentFiles.from(jacocoAgentConfig)
-                task.jacocoExecFile.set(execOut)
-                jvmExecTasks.add(project.tasks.named(task.name, KJestExecTask::class.java))
-                execDataFiles.add(execOut)
+    private fun finalizeLegacyTestTaskDisabling(project: Project) {
+        val hideLegacyTask: (Task) -> Unit = { task ->
+            if (isLegacyTestTask(task)) {
+                task.enabled = false
+                task.group = null
             }
         }
-
-        if (jvmExecTasks.isEmpty()) return
-
-        val kmp = project.extensions.findByType(KotlinMultiplatformExtension::class.java)
-        val mainComp: KotlinCompilation<*>? = if (kmp != null) {
-            val jvmTarget = kmp.targets.findByName("jvm")
-            jvmTarget?.compilations?.findByName("main")
-                ?: kmp.targets.findByName("android")?.compilations?.findByName("main")
-        } else {
-            project.extensions.findByType(KotlinJvmProjectExtension::class.java)
-                ?.target
-                ?.compilations
-                ?.findByName("main")
+        project.tasks.withType(AbstractTestTask::class.java).configureEach {
+            hideLegacyTask(this)
         }
-        if (mainComp == null) return
-
-        val classTrees = mainComp.output.classesDirs.map { dir ->
-            project.fileTree(dir) {
-                exclude(
-                    "**/R.class",
-                    "**/R\$*.class",
-                    "**/BuildConfig.*",
-                    "**/Manifest*.*",
-                    "**/*Test*.*",
-                    "**/GeneratedKJestMainKt*"
-                )
+        for (taskName in project.tasks.names.toList()) {
+            if (taskName in LEGACY_TEST_TASK_NAMES) {
+                project.tasks.named(taskName).configure {
+                    hideLegacyTask(this)
+                }
             }
         }
-        val srcDirs = mainComp.allKotlinSourceSets.flatMap { it.kotlin.srcDirs }.distinct()
-
-        project.tasks.register("kjestCoverageReport", JacocoReport::class.java) {
-            group = VERIFICATION_GROUP
-            description = "Generates JaCoCo XML/CSV coverage reports for knode:jest JVM/AndroidHost tests"
-            executionData.from(execDataFiles)
-            classDirectories.from(classTrees)
-            sourceDirectories.from(srcDirs)
-            reports {
-                xml.required.set(true)
-                csv.required.set(true)
-                html.required.set(false)
+        project.gradle.projectsEvaluated {
+            project.tasks.withType(AbstractTestTask::class.java).configureEach {
+                hideLegacyTask(this)
             }
-            mustRunAfter(jvmExecTasks)
+            for (taskName in project.tasks.names.toList()) {
+                if (taskName in LEGACY_TEST_TASK_NAMES) {
+                    project.tasks.named(taskName).configure {
+                        hideLegacyTask(this)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun rewireCheckTask(
+        project: Project,
+        aggregateTask: TaskProvider<Task>?,
+        verifyTask: TaskProvider<Task>?
+    ) {
+        project.tasks.matching { it.name == "check" }.configureEach {
+            val keptDeps = dependsOn.filterNot { dep -> isLegacyTestDependency(dep) }
+            setDependsOn(keptDeps)
+            if (aggregateTask != null) {
+                dependsOn(aggregateTask)
+            }
+            if (verifyTask != null) {
+                dependsOn(verifyTask)
+            }
+        }
+    }
+
+    private fun isLegacyTestDependency(dep: Any): Boolean = when (dep) {
+        is Task -> isLegacyTestTask(dep)
+        is TaskProvider<*> -> dep.name in LEGACY_TEST_TASK_NAMES
+        is String -> dep in LEGACY_TEST_TASK_NAMES
+        else -> false
+    }
+
+    private fun isLegacyTestTask(task: Task): Boolean {
+        if (task is KJestExecTask ||
+            task is KJestTestDiscoveryTask ||
+            task is KJestCustomAndroidCompileTask ||
+            task is KJestSourceVerificationTask
+        ) {
+            return false
+        }
+        if (task is AbstractTestTask) return true
+        if (task.name in LEGACY_TEST_TASK_NAMES) return true
+        return task.javaClass.name == KOTLIN_TEST_REPORT_CLASS
+    }
+
+    private fun registerPlatformAggregateTasks(
+        project: Project,
+        prefix: String,
+        platformGroups: Map<String, List<TaskProvider<KJestExecTask>>>
+    ) {
+        for ((platformName, execTasks) in platformGroups) {
+            if (execTasks.isEmpty()) continue
+            val groupTaskName = "$prefix$platformName"
+            if (project.tasks.findByName(groupTaskName) != null) continue
+            project.tasks.register(groupTaskName) {
+                group = VERIFICATION_GROUP
+                description = "Runs knode:jest tests for $platformName targets"
+                dependsOn(execTasks)
+            }
         }
     }
 
     private fun configureMultiplatformTargets(
         project: Project,
         kmp: KotlinMultiplatformExtension,
+        prefix: String,
+        treeName: String,
+        allowLegacyBridge: Boolean,
         extension: KJestExtension,
         aggregateTask: TaskProvider<Task>,
+        platformGroups: MutableMap<String, MutableList<TaskProvider<KJestExecTask>>>,
         cliArgsProvider: Provider<List<String>>,
         projectDirPath: String
     ) {
+        val jestCompilations = KJestSourceSetHierarchyConfigurator.configureKmpJestTree(
+            project = project,
+            kmp = kmp,
+            extension = extension,
+            treeName = treeName,
+            allowLegacyBridge = allowLegacyBridge
+        )
+
         for (target in kmp.targets.toList()) {
             when {
                 target is KotlinNativeTarget -> {
+                    val jestComp = jestCompilations[target.name] ?: continue
                     wireNativeTarget(
                         project = project,
+                        prefix = prefix,
                         target = target,
+                        jestComp = jestComp,
                         extension = extension,
                         aggregateTask = aggregateTask,
+                        platformGroups = platformGroups,
                         cliArgsProvider = cliArgsProvider,
                         projectDirPath = projectDirPath
                     )
                 }
                 target is KotlinJsIrTarget -> {
+                    val jestComp = jestCompilations[target.name] ?: continue
                     wireJsOrWasmTarget(
                         project = project,
+                        prefix = prefix,
                         target = target,
+                        jestComp = jestComp,
+                        extension = extension,
+                        aggregateTask = aggregateTask,
+                        platformGroups = platformGroups,
+                        cliArgsProvider = cliArgsProvider,
+                        projectDirPath = projectDirPath
+                    )
+                }
+                target.platformType == KotlinPlatformType.jvm -> {
+                    val jestComp = jestCompilations[target.name] ?: continue
+                    wireJvmLikeTarget(
+                        project = project,
+                        prefix = prefix,
+                        taskSuffix = target.name.replaceFirstChar { it.uppercaseChar() },
+                        jestComp = jestComp,
                         extension = extension,
                         aggregateTask = aggregateTask,
                         cliArgsProvider = cliArgsProvider,
                         projectDirPath = projectDirPath
                     )
                 }
-                target.platformType == KotlinPlatformType.jvm -> {
-                    val testComp = target.compilations.findByName("test")
-                    if (testComp != null) {
-                        wireJvmLikeTarget(
-                            project = project,
-                            taskSuffix = target.name.replaceFirstChar { it.uppercaseChar() },
-                            testComp = testComp,
-                            extension = extension,
-                            aggregateTask = aggregateTask,
-                            cliArgsProvider = cliArgsProvider,
-                            projectDirPath = projectDirPath
-                        )
-                    }
-                }
                 target.platformType == KotlinPlatformType.androidJvm || target.name == "android" -> {
                     wireAndroidHostTarget(
                         project = project,
+                        kmp = kmp,
+                        prefix = prefix,
+                        treeName = treeName,
+                        allowLegacyBridge = allowLegacyBridge,
                         target = target,
                         extension = extension,
                         aggregateTask = aggregateTask,
@@ -199,8 +376,9 @@ class KJestGradlePlugin : Plugin<Project> {
 
     private fun wireJvmLikeTarget(
         project: Project,
+        prefix: String,
         taskSuffix: String,
-        testComp: KotlinCompilation<*>,
+        jestComp: KotlinCompilation<*>,
         extension: KJestExtension,
         aggregateTask: TaskProvider<Task>,
         cliArgsProvider: Provider<List<String>>,
@@ -208,23 +386,31 @@ class KJestGradlePlugin : Plugin<Project> {
     ) {
         val discoveryTask = registerDiscoveryTask(
             project = project,
-            taskSuffix = "${taskSuffix}Test",
-            targetName = testComp.target.name,
-            sourceCompilation = testComp,
+            prefix = prefix,
+            taskSuffix = taskSuffix,
+            targetName = jestComp.target.name,
+            sourceCompilation = jestComp,
             extension = extension
         )
-        testComp.defaultSourceSet.kotlin.srcDir(discoveryTask.flatMap { it.outputDir })
+        jestComp.defaultSourceSet.kotlin.srcDir(discoveryTask.flatMap { it.outputDir })
 
-        val execTask = project.tasks.register("kjest${taskSuffix}Test", KJestExecTask::class.java) {
+        val execTaskName = "$prefix$taskSuffix"
+        val targetDisplayName = jestComp.target.name.ifEmpty { "jvm" }
+        val mainClassProvider = resolvedGeneratedMainClassProvider(discoveryTask)
+        val execTask = project.tasks.register(execTaskName, KJestExecTask::class.java) {
             group = VERIFICATION_GROUP
-            description = "Runs knode:jest tests on ${testComp.target.name}"
+            description = "Runs knode:jest tests on $targetDisplayName"
             executionMode.set(KJestExecTask.MODE_JVM)
-            mainClassName.set(GENERATED_MAIN_CLASS)
-            jvmClasspath.from(testComp.output.allOutputs)
-            jvmClasspath.from(testComp.runtimeDependencyFiles)
+            mainClassName.set(mainClassProvider)
+            bootstrapMainClass.convention(mainClassName.orElse(KJestExecTask.DEFAULT_BOOTSTRAP_MAIN_CLASS))
+            jvmClasspath.from(jestComp.output.allOutputs)
+            jvmClasspath.from(jestComp.runtimeDependencyFiles)
             cliArgs.set(cliArgsProvider)
             workingDirPath.set(projectDirPath)
-            dependsOn(testComp.compileAllTaskName)
+            junitXmlEnabled.set(extension.junitXmlEnabled)
+            junitXmlOutputDir.set(project.layout.buildDirectory.dir("test-results/$execTaskName"))
+            timeout.convention(extension.taskTimeoutSeconds.map { Duration.ofSeconds(it.coerceAtLeast(1L)) })
+            dependsOn(jestComp.compileAllTaskName)
         }
         aggregateTask.configure {
             dependsOn(execTask)
@@ -233,6 +419,10 @@ class KJestGradlePlugin : Plugin<Project> {
 
     private fun wireAndroidHostTarget(
         project: Project,
+        kmp: KotlinMultiplatformExtension,
+        prefix: String,
+        treeName: String,
+        allowLegacyBridge: Boolean,
         target: KotlinTarget,
         extension: KJestExtension,
         aggregateTask: TaskProvider<Task>,
@@ -241,31 +431,94 @@ class KJestGradlePlugin : Plugin<Project> {
     ) {
         val hostTestComp = target.compilations.firstOrNull {
             it.name == "hostTest" || it.name == "androidHostTest"
-        } ?: return
-        run {
+        }
+        val inJestTree = hostTestComp != null &&
+            KJestSourceSetHierarchyConfigurator.tryReclassifyAndroidHostTestTree(hostTestComp, treeName)
+
+        if (hostTestComp != null && inJestTree) {
+            val treeCap = treeName.replaceFirstChar { it.uppercaseChar() }
+            val commonTreeSs = kmp.sourceSets.findByName("common$treeCap")
+            val jvmAndAndroidTreeSs = kmp.sourceSets.findByName("jvmAndAndroid$treeCap")
+            val androidTreeSs = kmp.sourceSets.maybeCreate("android$treeCap")
+            val parentSs = jvmAndAndroidTreeSs ?: commonTreeSs
+            if (parentSs != null && parentSs !in androidTreeSs.dependsOn && androidTreeSs !== parentSs) {
+                androidTreeSs.dependsOn(parentSs)
+            }
+            if (androidTreeSs !== hostTestComp.defaultSourceSet && androidTreeSs !in hostTestComp.defaultSourceSet.dependsOn) {
+                hostTestComp.defaultSourceSet.dependsOn(androidTreeSs)
+            }
+            if (extension.autoAddJestCoreDependency.getOrElse(true) && project.path != ":jest:core") {
+                KJestSourceSetHierarchyConfigurator.addJestCoreDependency(
+                    project,
+                    hostTestComp.defaultSourceSet.implementationConfigurationName
+                )
+            }
+            if (allowLegacyBridge) {
+                val legacyAndroidSs = kmp.sourceSets.findByName("androidHostTest")
+                    ?: kmp.sourceSets.findByName("androidUnitTest")
+                if (legacyAndroidSs != null && legacyAndroidSs !== hostTestComp.defaultSourceSet) {
+                    KJestSourceSetHierarchyConfigurator.mirrorSourceSet(
+                        project,
+                        legacyAndroidSs,
+                        hostTestComp.defaultSourceSet
+                    )
+                }
+            }
+
             val discoveryTask = registerDiscoveryTask(
                 project = project,
-                taskSuffix = "AndroidHostTest",
+                prefix = prefix,
+                taskSuffix = "Android",
                 targetName = target.name,
                 sourceCompilation = hostTestComp,
-                extension = extension
+                extension = extension,
+                extraSourceSets = listOfNotNull(commonTreeSs)
             )
             hostTestComp.defaultSourceSet.kotlin.srcDir(discoveryTask.flatMap { it.outputDir })
 
-            val agpHostTestTask = project.tasks.findByName("testAndroidHostTest") as? org.gradle.api.tasks.testing.Test
-            val execTask = project.tasks.register("kjestAndroidHostTest", KJestExecTask::class.java) {
+            KJestSourceSetHierarchyConfigurator.registerIdeaTestRoots(
+                project = project,
+                kotlinDirs = hostTestComp.defaultSourceSet.kotlin.srcDirs,
+                resourceDirs = hostTestComp.defaultSourceSet.resources.srcDirs
+            )
+
+            val agpHostTestTask = project.tasks.findByName("testAndroidHostTest") as? Test
+            val hasAgpKmpLibrary = project.plugins.hasPlugin("com.android.kotlin.multiplatform.library")
+            val execTaskName = "${prefix}Android"
+            val mainClassProvider = resolvedGeneratedMainClassProvider(discoveryTask)
+            val execTask = project.tasks.register(execTaskName, KJestExecTask::class.java) {
                 group = VERIFICATION_GROUP
-                description = "Runs knode:jest tests on Android hostTest"
+                description = "Runs knode:jest tests on Android host"
                 executionMode.set(KJestExecTask.MODE_JVM)
-                mainClassName.set(GENERATED_MAIN_CLASS)
+                mainClassName.set(mainClassProvider)
+                bootstrapMainClass.set(
+                    extension.androidBootstrapMainClass
+                        .orElse(mainClassName)
+                        .orElse(KJestExecTask.DEFAULT_BOOTSTRAP_MAIN_CLASS)
+                )
+                extraJvmArgs.set(extension.androidExtraJvmArgs)
                 if (agpHostTestTask != null) {
-                    jvmClasspath.from(agpHostTestTask.classpath)
+                    jvmClasspath.setFrom(agpHostTestTask.classpath)
                 } else {
-                    jvmClasspath.from(hostTestComp.output.allOutputs)
-                    jvmClasspath.from(hostTestComp.runtimeDependencyFiles)
+                    jvmClasspath.from(
+                        project.provider {
+                            val lateAgpTest = project.tasks.findByName("testAndroidHostTest") as? Test
+                            when {
+                                lateAgpTest != null -> lateAgpTest.classpath
+                                !hasAgpKmpLibrary -> project.files(
+                                    hostTestComp.output.allOutputs,
+                                    hostTestComp.runtimeDependencyFiles
+                                )
+                                else -> project.files()
+                            }
+                        }
+                    )
                 }
                 cliArgs.set(cliArgsProvider)
                 workingDirPath.set(projectDirPath)
+                junitXmlEnabled.set(extension.junitXmlEnabled)
+                junitXmlOutputDir.set(project.layout.buildDirectory.dir("test-results/$execTaskName"))
+                timeout.convention(extension.taskTimeoutSeconds.map { Duration.ofSeconds(it.coerceAtLeast(1L)) })
                 dependsOn(hostTestComp.compileTaskProvider)
                 target.compilations.findByName("main")?.let { mainComp ->
                     dependsOn(mainComp.compileTaskProvider)
@@ -274,52 +527,280 @@ class KJestGradlePlugin : Plugin<Project> {
             aggregateTask.configure {
                 dependsOn(execTask)
             }
+            return
         }
+
+        // D4 Android bypass: compile commonJest + androidJest independently via K2JVMCompiler
+        wireAndroidBypassTarget(
+            project = project,
+            kmp = kmp,
+            prefix = prefix,
+            treeName = treeName,
+            allowLegacyBridge = allowLegacyBridge,
+            target = target,
+            hostTestComp = hostTestComp,
+            extension = extension,
+            aggregateTask = aggregateTask,
+            cliArgsProvider = cliArgsProvider,
+            projectDirPath = projectDirPath
+        )
     }
 
-    private fun wireNativeTarget(
+    private fun wireAndroidBypassTarget(
         project: Project,
-        target: KotlinNativeTarget,
+        kmp: KotlinMultiplatformExtension,
+        prefix: String,
+        treeName: String,
+        allowLegacyBridge: Boolean,
+        target: KotlinTarget,
+        hostTestComp: KotlinCompilation<*>?,
         extension: KJestExtension,
         aggregateTask: TaskProvider<Task>,
         cliArgsProvider: Provider<List<String>>,
         projectDirPath: String
     ) {
-        val capTarget = target.name.replaceFirstChar { it.uppercaseChar() }
-        val mainComp = target.compilations.getByName("main")
-        val testComp = target.compilations.getByName("test")
+        val treeCap = treeName.replaceFirstChar { it.uppercaseChar() }
+        val androidMainComp = target.compilations.findByName("main")
+        val commonTreeSs = kmp.sourceSets.findByName("common$treeCap")
+        val existingAndroidTreeSs = kmp.sourceSets.findByName("android$treeCap")
+        val androidTreeImplName = existingAndroidTreeSs?.implementationConfigurationName
+            ?: "android${treeCap}Implementation"
+        val androidTreeRuntimeName = existingAndroidTreeSs?.runtimeOnlyConfigurationName
+            ?: "android${treeCap}RuntimeOnly"
 
-        val kjestComp = target.compilations.create("kjestTest")
-        kjestComp.associateWith(mainComp)
-        inheritTestSourceSet(project, testComp, kjestComp)
+        val androidImplCfg = project.configurations.maybeCreate(androidTreeImplName)
+        val androidRuntimeCfg = project.configurations.maybeCreate(androidTreeRuntimeName)
+        val commonImplCfg = commonTreeSs?.let { project.configurations.findByName(it.implementationConfigurationName) }
+
+        if (extension.autoAddJestCoreDependency.getOrElse(true) && project.path != ":jest:core") {
+            KJestSourceSetHierarchyConfigurator.addJestCoreDependency(project, androidTreeImplName)
+        }
+
+        val androidKotlinSrcDir = project.file("src/android$treeCap/kotlin")
+        val androidResSrcDir = project.file("src/android$treeCap/resources")
+        val allAndroidKotlinDirs = (existingAndroidTreeSs?.kotlin?.srcDirs ?: emptySet()) + setOf(androidKotlinSrcDir)
+        val allAndroidResDirs = (existingAndroidTreeSs?.resources?.srcDirs ?: emptySet()) + setOf(androidResSrcDir)
+
+        if (allowLegacyBridge) {
+            val commonTestSs = kmp.sourceSets.findByName("commonTest")
+            if (commonTestSs != null && commonTreeSs != null) {
+                KJestSourceSetHierarchyConfigurator.mirrorSourceSet(project, commonTestSs, commonTreeSs)
+            }
+            val legacyAndroidSs = kmp.sourceSets.findByName("androidHostTest")
+                ?: kmp.sourceSets.findByName("androidUnitTest")
+            if (legacyAndroidSs != null && legacyAndroidSs !== existingAndroidTreeSs) {
+                project.configurations.findByName(legacyAndroidSs.implementationConfigurationName)?.let { legacyImpl ->
+                    if (androidImplCfg !== legacyImpl) androidImplCfg.extendsFrom(legacyImpl)
+                }
+                project.configurations.findByName(legacyAndroidSs.runtimeOnlyConfigurationName)?.let { legacyRt ->
+                    if (androidRuntimeCfg !== legacyRt) androidRuntimeCfg.extendsFrom(legacyRt)
+                }
+            }
+        }
+
+        KJestSourceSetHierarchyConfigurator.registerIdeaTestRoots(
+            project = project,
+            kotlinDirs = allAndroidKotlinDirs,
+            resourceDirs = allAndroidResDirs
+        )
+
+        val extraSourceSets = buildList {
+            if (commonTreeSs != null) add(commonTreeSs)
+            if (existingAndroidTreeSs != null) add(existingAndroidTreeSs)
+        }
+        val discoveryTask = registerDiscoveryTask(
+            project = project,
+            prefix = prefix,
+            taskSuffix = "Android",
+            targetName = target.name,
+            sourceCompilation = hostTestComp ?: androidMainComp,
+            extension = extension,
+            extraSourceSets = extraSourceSets,
+            includePrimaryCompilationSources = hostTestComp != null
+        )
+        discoveryTask.configure {
+            sourceFiles.from(project.fileTree(androidKotlinSrcDir) { include("**/*.kt") })
+        }
+
+        val androidBypassOutDir = project.layout.buildDirectory.dir("classes/kotlin/android/$treeName")
+        val compilerCp = KJestCustomAndroidCompileTask.resolveKotlinCompilerClasspath(project)
+
+        val androidCompileCpCfgName = "${prefix}Android${treeCap}CompileClasspath"
+        val androidCompileCpCfg = project.configurations.findByName(androidCompileCpCfgName)
+            ?: project.configurations.create(androidCompileCpCfgName).apply {
+                isCanBeConsumed = false
+                isCanBeResolved = true
+                androidMainComp?.compileDependencyConfigurationName
+                    ?.let { project.configurations.findByName(it) }
+                    ?.let { mainCompileCfg ->
+                        mainCompileCfg.attributes.keySet().forEach { key ->
+                            @Suppress("UNCHECKED_CAST")
+                            val attrKey = key as org.gradle.api.attributes.Attribute<Any>
+                            mainCompileCfg.attributes.getAttribute(attrKey)?.let { value ->
+                                attributes.attribute(attrKey, value)
+                            }
+                        }
+                    }
+                if (androidImplCfg !== commonImplCfg) extendsFrom(androidImplCfg)
+                if (commonImplCfg != null) extendsFrom(commonImplCfg)
+            }
+
+        val androidRuntimeCpCfgName = "${prefix}Android${treeCap}RuntimeClasspath"
+        val androidRuntimeCpCfg = project.configurations.findByName(androidRuntimeCpCfgName)
+            ?: project.configurations.create(androidRuntimeCpCfgName).apply {
+                isCanBeConsumed = false
+                isCanBeResolved = true
+                androidMainComp?.runtimeDependencyConfigurationName
+                    ?.let { project.configurations.findByName(it) }
+                    ?.let { mainRuntimeCfg ->
+                        mainRuntimeCfg.attributes.keySet().forEach { key ->
+                            @Suppress("UNCHECKED_CAST")
+                            val attrKey = key as org.gradle.api.attributes.Attribute<Any>
+                            mainRuntimeCfg.attributes.getAttribute(attrKey)?.let { value ->
+                                attributes.attribute(attrKey, value)
+                            }
+                        }
+                    }
+                extendsFrom(androidImplCfg)
+                extendsFrom(androidRuntimeCfg)
+                if (commonImplCfg != null) extendsFrom(commonImplCfg)
+                commonTreeSs?.let { project.configurations.findByName(it.runtimeOnlyConfigurationName) }?.let { extendsFrom(it) }
+            }
+
+        val compileTask = project.tasks.register("${prefix}CompileAndroid$treeCap", KJestCustomAndroidCompileTask::class.java) {
+            group = VERIFICATION_GROUP
+            description = "Compiles Android $treeName Kotlin sources via K2JVMCompiler"
+            moduleName.set("${project.name}_android_$treeName")
+            outputDir.set(androidBypassOutDir)
+            compilerClasspath.from(compilerCp)
+
+            if (commonTreeSs != null) {
+                for (dir in commonTreeSs.kotlin.srcDirs) {
+                    commonSourceFiles.from(project.fileTree(dir) { include("**/*.kt") })
+                }
+            }
+            for (dir in allAndroidKotlinDirs) {
+                androidSourceFiles.from(project.fileTree(dir) { include("**/*.kt") })
+            }
+            androidSourceFiles.from(discoveryTask.flatMap { it.outputDir })
+            dependsOn(discoveryTask)
+
+            if (androidMainComp != null) {
+                friendPaths.from(androidMainComp.output.classesDirs)
+                compileClasspath.from(androidMainComp.output.classesDirs)
+                compileClasspath.from(androidMainComp.compileDependencyFiles)
+                dependsOn(androidMainComp.compileTaskProvider)
+            }
+            if (hostTestComp != null) {
+                compileClasspath.from(hostTestComp.compileDependencyFiles)
+            } else {
+                val jvmComp = kmp.targets.findByName("jvm")?.compilations?.findByName(treeName)
+                if (jvmComp != null) {
+                    compileClasspath.from(jvmComp.compileDependencyFiles)
+                }
+            }
+            compileClasspath.from(androidCompileCpCfg)
+        }
+
+        val execTaskName = "${prefix}Android"
+        val mainClassProvider = resolvedGeneratedMainClassProvider(discoveryTask)
+        val agpHostTestTask = project.tasks.findByName("testAndroidHostTest") as? Test
+        val execTask = project.tasks.register(execTaskName, KJestExecTask::class.java) {
+            group = VERIFICATION_GROUP
+            description = "Runs knode:jest tests on Android host"
+            executionMode.set(KJestExecTask.MODE_JVM)
+            mainClassName.set(mainClassProvider)
+            bootstrapMainClass.set(
+                extension.androidBootstrapMainClass
+                    .orElse(mainClassName)
+                    .orElse(KJestExecTask.DEFAULT_BOOTSTRAP_MAIN_CLASS)
+            )
+            extraJvmArgs.set(extension.androidExtraJvmArgs)
+            jvmClasspath.from(compileTask.flatMap { it.outputDir })
+            if (androidMainComp != null) {
+                jvmClasspath.from(androidMainComp.output.allOutputs)
+                jvmClasspath.from(androidMainComp.runtimeDependencyFiles)
+            }
+            jvmClasspath.from(androidRuntimeCpCfg)
+            if (agpHostTestTask != null) {
+                jvmClasspath.from(agpHostTestTask.classpath)
+            } else if (hostTestComp != null) {
+                jvmClasspath.from(hostTestComp.runtimeDependencyFiles)
+            } else {
+                val jvmComp = kmp.targets.findByName("jvm")?.compilations?.findByName(treeName)
+                if (jvmComp != null) {
+                    jvmClasspath.from(jvmComp.runtimeDependencyFiles)
+                }
+            }
+            cliArgs.set(cliArgsProvider)
+            workingDirPath.set(projectDirPath)
+            junitXmlEnabled.set(extension.junitXmlEnabled)
+            junitXmlOutputDir.set(project.layout.buildDirectory.dir("test-results/$execTaskName"))
+            timeout.convention(extension.taskTimeoutSeconds.map { Duration.ofSeconds(it.coerceAtLeast(1L)) })
+            dependsOn(compileTask)
+            androidMainComp?.let { dependsOn(it.compileTaskProvider) }
+        }
+        aggregateTask.configure {
+            dependsOn(execTask)
+        }
+    }
+
+    private fun wireNativeTarget(
+        project: Project,
+        prefix: String,
+        target: KotlinNativeTarget,
+        jestComp: KotlinCompilation<*>,
+        extension: KJestExtension,
+        aggregateTask: TaskProvider<Task>,
+        platformGroups: MutableMap<String, MutableList<TaskProvider<KJestExecTask>>>,
+        cliArgsProvider: Provider<List<String>>,
+        projectDirPath: String
+    ) {
+        val (platformGroup, archSuffix) = resolveNativePlatformAndArch(target)
+        val fullSuffix = "$platformGroup$archSuffix"
 
         val discoveryTask = registerDiscoveryTask(
             project = project,
-            taskSuffix = "${capTarget}Test",
+            prefix = prefix,
+            taskSuffix = fullSuffix,
             targetName = target.name,
-            sourceCompilation = testComp,
+            sourceCompilation = jestComp,
             extension = extension
         )
-        kjestComp.defaultSourceSet.kotlin.srcDir(discoveryTask.flatMap { it.outputDir })
+        jestComp.defaultSourceSet.kotlin.srcDir(discoveryTask.flatMap { it.outputDir })
 
-        target.binaries.executable("kjestRunner", listOf(NativeBuildType.DEBUG)) {
-            compilation = kjestComp
-            entryPoint = GENERATED_MAIN_ENTRY
+        val entryPointProvider = discoveryTask.flatMap { task ->
+            task.generatedPackage.map { rawPkg ->
+                val pkg = rawPkg.trim().ifEmpty { DEFAULT_GENERATED_PACKAGE }
+                "$pkg.main"
+            }
+        }
+        val nativeComp = jestComp as KotlinNativeCompilation
+        target.binaries.executable("jestRunner", listOf(NativeBuildType.DEBUG)) {
+            compilation = nativeComp
+            entryPoint = entryPointProvider.get()
         }
 
-        val kjestBinary = target.binaries.getExecutable("kjestRunner", NativeBuildType.DEBUG)
-        val linkTaskProvider = kjestBinary.linkTaskProvider
+        val jestBinary = target.binaries.getExecutable("jestRunner", NativeBuildType.DEBUG)
+        val linkTaskProvider = jestBinary.linkTaskProvider
         val hostRunnable = isNativeTargetRunnableOnCurrentHost(target.konanTarget)
 
-        val execTask = project.tasks.register("kjest${capTarget}Test", KJestExecTask::class.java) {
+        val execTaskName = "$prefix$fullSuffix"
+        val execTask = project.tasks.register(execTaskName, KJestExecTask::class.java) {
             group = VERIFICATION_GROUP
             description = "Runs knode:jest tests on native target ${target.name}"
             executionMode.set(KJestExecTask.MODE_NATIVE)
             executableFile.fileProvider(linkTaskProvider.flatMap { it.outputFile })
             cliArgs.set(cliArgsProvider)
             workingDirPath.set(projectDirPath)
+            junitXmlEnabled.set(extension.junitXmlEnabled)
+            junitXmlOutputDir.set(project.layout.buildDirectory.dir("test-results/$execTaskName"))
+            timeout.convention(extension.taskTimeoutSeconds.map { Duration.ofSeconds(it.coerceAtLeast(1L)) })
             dependsOn(linkTaskProvider)
             onlyIf { hostRunnable }
+        }
+        if (archSuffix.isNotEmpty()) {
+            platformGroups.getOrPut(platformGroup) { mutableListOf() }.add(execTask)
         }
         if (hostRunnable) {
             aggregateTask.configure {
@@ -330,30 +811,35 @@ class KJestGradlePlugin : Plugin<Project> {
 
     private fun wireJsOrWasmTarget(
         project: Project,
+        prefix: String,
         target: KotlinJsIrTarget,
+        jestComp: KotlinCompilation<*>,
         extension: KJestExtension,
         aggregateTask: TaskProvider<Task>,
+        platformGroups: MutableMap<String, MutableList<TaskProvider<KJestExecTask>>>,
         cliArgsProvider: Provider<List<String>>,
         projectDirPath: String
     ) {
-        val capTarget = target.name.replaceFirstChar { it.uppercaseChar() }
-        val mainComp = target.compilations.getByName("main")
-        val testComp = target.compilations.getByName("test")
-
-        val kjestComp = target.compilations.create("kjestTest")
-        kjestComp.associateWith(mainComp)
-        inheritTestSourceSet(project, testComp, kjestComp)
+        val jsFlavor = if (target.name.startsWith("wasmJs", ignoreCase = true)) "WasmJs" else "Js"
+        val discoverSuffix = when {
+            target.isNodejsConfigured && target.isBrowserConfigured -> jsFlavor
+            target.isNodejsConfigured -> "Node$jsFlavor"
+            target.isBrowserConfigured -> "Web$jsFlavor"
+            else -> target.name.replaceFirstChar { it.uppercaseChar() }
+        }
 
         val discoveryTask = registerDiscoveryTask(
             project = project,
-            taskSuffix = "${capTarget}Test",
+            prefix = prefix,
+            taskSuffix = discoverSuffix,
             targetName = target.name,
-            sourceCompilation = testComp,
+            sourceCompilation = jestComp,
             extension = extension
         )
-        kjestComp.defaultSourceSet.kotlin.srcDir(discoveryTask.flatMap { it.outputDir })
+        jestComp.defaultSourceSet.kotlin.srcDir(discoveryTask.flatMap { it.outputDir })
 
-        val executables = target.binaries.executable(kjestComp)
+        val jsComp = jestComp as KotlinJsIrCompilation
+        val executables = target.binaries.executable(jsComp)
         val devBinary = executables.first { it.mode == KotlinJsBinaryMode.DEVELOPMENT }
         val syncTaskProvider = devBinary.linkSyncTask
         val mainFileProvider = devBinary.mainFile
@@ -361,7 +847,8 @@ class KJestGradlePlugin : Plugin<Project> {
         val nodeExeProvider = resolveNodeExecutableProvider(project)
 
         if (target.isNodejsConfigured) {
-            val nodeTask = project.tasks.register("kjest${capTarget}NodeTest", KJestExecTask::class.java) {
+            val nodeTaskName = "${prefix}Node$jsFlavor"
+            val nodeTask = project.tasks.register(nodeTaskName, KJestExecTask::class.java) {
                 group = VERIFICATION_GROUP
                 description = "Runs knode:jest tests on ${target.name} (Node.js)"
                 executionMode.set(KJestExecTask.MODE_NODE)
@@ -369,15 +856,20 @@ class KJestGradlePlugin : Plugin<Project> {
                 nodeExecutable.set(nodeExeProvider)
                 cliArgs.set(cliArgsProvider)
                 workingDirPath.set(projectDirPath)
+                junitXmlEnabled.set(extension.junitXmlEnabled)
+                junitXmlOutputDir.set(project.layout.buildDirectory.dir("test-results/$nodeTaskName"))
+                timeout.convention(extension.taskTimeoutSeconds.map { Duration.ofSeconds(it.coerceAtLeast(1L)) })
                 dependsOn(syncTaskProvider)
             }
+            platformGroups.getOrPut("Node") { mutableListOf() }.add(nodeTask)
             aggregateTask.configure {
                 dependsOn(nodeTask)
             }
         }
 
         if (target.isBrowserConfigured) {
-            val browserTask = project.tasks.register("kjest${capTarget}BrowserTest", KJestExecTask::class.java) {
+            val browserTaskName = "${prefix}Web$jsFlavor"
+            val browserTask = project.tasks.register(browserTaskName, KJestExecTask::class.java) {
                 group = VERIFICATION_GROUP
                 description = "Runs knode:jest tests on ${target.name} (Browser)"
                 executionMode.set(KJestExecTask.MODE_BROWSER)
@@ -385,11 +877,14 @@ class KJestGradlePlugin : Plugin<Project> {
                 browserDistDir.set(distDirProvider)
                 cliArgs.set(cliArgsProvider)
                 workingDirPath.set(projectDirPath)
+                junitXmlEnabled.set(extension.junitXmlEnabled)
+                junitXmlOutputDir.set(project.layout.buildDirectory.dir("test-results/$browserTaskName"))
+                timeout.convention(extension.taskTimeoutSeconds.map { Duration.ofSeconds(it.coerceAtLeast(1L)) })
                 dependsOn(syncTaskProvider)
             }
-            if (target.name == "js") {
+            if (target.name == "js" || target.name == "jsWeb") {
                 project.tasks.withType(KotlinWebpack::class.java).configureEach {
-                    if (compilation == kjestComp && mode == KotlinWebpackConfig.Mode.DEVELOPMENT) {
+                    if (compilation == jestComp && mode == KotlinWebpackConfig.Mode.DEVELOPMENT) {
                         val wpTask = this
                         browserTask.configure {
                             executableFile.set(wpTask.outputDirectory.file(wpTask.mainOutputFileName))
@@ -399,118 +894,81 @@ class KJestGradlePlugin : Plugin<Project> {
                     }
                 }
             }
+            platformGroups.getOrPut("Web") { mutableListOf() }.add(browserTask)
         }
     }
 
-    private fun inheritTestSourceSet(
-        project: Project,
-        testComp: KotlinCompilation<*>,
-        kjestComp: KotlinCompilation<*>
-    ) {
-        val kjestSs = kjestComp.defaultSourceSet
-        val testSs = testComp.defaultSourceSet
-
-        // Evaluate source directories lazily via Provider so Kotlin's fallback default hierarchy
-        // (which may connect commonTest/intermediate test source sets after our afterEvaluate hook)
-        // is completely resolved before compile tasks resolve inputs.
-        val ownDirs = kjestSs.kotlin.srcDirs.toSet()
-        val ownResDirs = kjestSs.resources.srcDirs.toSet()
-        kjestSs.kotlin.srcDirs(
-            project.provider {
-                testComp.allKotlinSourceSets
-                    .asSequence()
-                    .filter { !it.name.contains("kjest", ignoreCase = true) }
-                    .flatMap { it.kotlin.srcDirs.asSequence() }
-                    .filter { dir ->
-                        !dir.absolutePath.contains("generated${File.separator}kjest") && dir !in ownDirs
-                    }
-                    .distinct()
-                    .toList()
-            }
-        )
-        kjestSs.resources.srcDirs(
-            project.provider {
-                testComp.allKotlinSourceSets
-                    .asSequence()
-                    .filter { !it.name.contains("kjest", ignoreCase = true) }
-                    .flatMap { it.resources.srcDirs.asSequence() }
-                    .filter { dir -> dir !in ownResDirs }
-                    .distinct()
-                    .toList()
-            }
-        )
-
-        val kjestImplCfg = project.configurations.findByName(kjestSs.implementationConfigurationName)
-        val kjestCompileOnlyCfg = project.configurations.findByName(kjestSs.compileOnlyConfigurationName)
-        val kjestRuntimeOnlyCfg = project.configurations.findByName(kjestSs.runtimeOnlyConfigurationName)
-        for (srcSet in testComp.allKotlinSourceSets) {
-            if (srcSet.name.contains("kjest", ignoreCase = true)) continue
-            project.configurations.findByName(srcSet.implementationConfigurationName)?.let { srcCfg ->
-                if (kjestImplCfg != null && srcCfg !== kjestImplCfg) {
-                    kjestImplCfg.extendsFrom(srcCfg)
-                }
-            }
-            project.configurations.findByName(srcSet.compileOnlyConfigurationName)?.let { srcCfg ->
-                if (kjestCompileOnlyCfg != null && srcCfg !== kjestCompileOnlyCfg) {
-                    kjestCompileOnlyCfg.extendsFrom(srcCfg)
-                }
-            }
-            project.configurations.findByName(srcSet.runtimeOnlyConfigurationName)?.let { srcCfg ->
-                if (kjestRuntimeOnlyCfg != null && srcCfg !== kjestRuntimeOnlyCfg) {
-                    kjestRuntimeOnlyCfg.extendsFrom(srcCfg)
-                }
-            }
+    private fun resolveNativePlatformAndArch(target: KotlinNativeTarget): Pair<String, String> =
+        when (target.konanTarget) {
+            KonanTarget.MINGW_X64 -> "Windows" to "X64"
+            KonanTarget.LINUX_X64 -> "Linux" to "X64"
+            KonanTarget.LINUX_ARM64 -> "Linux" to "Arm64"
+            KonanTarget.MACOS_ARM64 -> "Macos" to "Arm64"
+            KonanTarget.MACOS_X64 -> "Macos" to "X64"
+            KonanTarget.IOS_SIMULATOR_ARM64 -> "Ios" to "SimulatorArm64"
+            KonanTarget.IOS_ARM64 -> "Ios" to "Arm64"
+            KonanTarget.IOS_X64 -> "Ios" to "X64"
+            else -> target.name.replaceFirstChar { it.uppercaseChar() } to ""
         }
-
-        val rawPairs: List<Pair<String?, String?>> = listOf(
-            kjestSs.implementationConfigurationName to testSs.implementationConfigurationName,
-            kjestSs.compileOnlyConfigurationName to testSs.compileOnlyConfigurationName,
-            kjestSs.runtimeOnlyConfigurationName to testSs.runtimeOnlyConfigurationName,
-            kjestComp.compileDependencyConfigurationName to testComp.compileDependencyConfigurationName,
-            kjestComp.runtimeDependencyConfigurationName to testComp.runtimeDependencyConfigurationName
-        )
-        for ((targetCfgName, sourceCfgName) in rawPairs) {
-            if (targetCfgName != null && sourceCfgName != null && targetCfgName != sourceCfgName) {
-                val targetCfg = project.configurations.findByName(targetCfgName)
-                val sourceCfg = project.configurations.findByName(sourceCfgName)
-                if (targetCfg != null && sourceCfg != null) {
-                    targetCfg.extendsFrom(sourceCfg)
-                }
-            }
-        }
-    }
 
     private fun registerDiscoveryTask(
         project: Project,
+        prefix: String,
         taskSuffix: String,
         targetName: String,
-        sourceCompilation: KotlinCompilation<*>,
-        extension: KJestExtension
+        sourceCompilation: KotlinCompilation<*>?,
+        extension: KJestExtension,
+        extraSourceSets: List<org.jetbrains.kotlin.gradle.plugin.KotlinSourceSet> = emptyList(),
+        includePrimaryCompilationSources: Boolean = true
     ): TaskProvider<KJestTestDiscoveryTask> {
         val targetOutDir = project.layout.buildDirectory.dir("generated/kjest/$targetName/kotlin")
-        val outDirFile = targetOutDir.get().asFile
-        val excludedPath = outDirFile.absoluteFile.normalize().path
-        val buildDirPath = project.layout.buildDirectory.get().asFile.absoluteFile.normalize().path
-        return project.tasks.register("kjestDiscover$taskSuffix", KJestTestDiscoveryTask::class.java) {
+        val buildDirProvider = project.layout.buildDirectory.asFile
+
+        return project.tasks.register("${prefix}Discover$taskSuffix", KJestTestDiscoveryTask::class.java) {
             this.targetName.set(targetName)
             this.autoDiscoverSuites.set(extension.autoDiscoverSuites)
+            this.generatedPackage.convention(DEFAULT_GENERATED_PACKAGE)
             this.outputDir.set(targetOutDir)
-            for (sourceSet in sourceCompilation.allKotlinSourceSets) {
-                if (sourceSet.name.contains("kjest", ignoreCase = true)) continue
-                for (srcDir in sourceSet.kotlin.srcDirs) {
-                    val normalizedSrc = srcDir.absoluteFile.normalize().path
-                    if (normalizedSrc == excludedPath ||
-                        normalizedSrc.startsWith(excludedPath + File.separator) ||
-                        normalizedSrc == buildDirPath ||
-                        normalizedSrc.startsWith(buildDirPath + File.separator)
-                    ) {
-                        continue
+            this.sourceFiles.from(
+                project.provider {
+                    val excludedPath = targetOutDir.get().asFile.absoluteFile.normalize().path
+                    val buildDirPath = buildDirProvider.get().absoluteFile.normalize().path
+                    val collectedSourceSets = buildList {
+                        if (includePrimaryCompilationSources && sourceCompilation != null) {
+                            addAll(sourceCompilation.allKotlinSourceSets)
+                        }
+                        addAll(extraSourceSets)
+                    }.distinctBy { it.name }
+
+                    val trees = mutableListOf<Any>()
+                    for (sourceSet in collectedSourceSets) {
+                        for (srcDir in sourceSet.kotlin.srcDirs) {
+                            val normalizedSrc = srcDir.absoluteFile.normalize().path
+                            if (normalizedSrc == excludedPath ||
+                                normalizedSrc.startsWith(excludedPath + File.separator) ||
+                                normalizedSrc == buildDirPath ||
+                                normalizedSrc.startsWith(buildDirPath + File.separator)
+                            ) {
+                                continue
+                            }
+                            trees.add(project.fileTree(srcDir) { include("**/*.kt") })
+                        }
                     }
-                    this.sourceFiles.from(project.fileTree(srcDir) { include("**/*.kt") })
+                    trees
                 }
-            }
+            )
         }
     }
+
+    private fun resolvedGeneratedMainClassProvider(
+        discoveryTask: TaskProvider<KJestTestDiscoveryTask>
+    ): Provider<String> =
+        discoveryTask.flatMap { task ->
+            task.generatedPackage.map { rawPkg ->
+                val pkg = rawPkg.trim().ifEmpty { DEFAULT_GENERATED_PACKAGE }
+                "$pkg.GeneratedKJestMainKt"
+            }
+        }
 
     private fun buildCliArgsProvider(
         project: Project,
@@ -642,11 +1100,47 @@ class KJestGradlePlugin : Plugin<Project> {
     }
 
     companion object {
+        const val DEFAULT_TASK_PREFIX: String = "jest"
+        const val DEFAULT_SOURCE_SET_TREE_NAME: String = "jest"
+        const val DEFAULT_GENERATED_PACKAGE: String = "com.nexustools.knode.jest.generated"
+        const val TASK_VERIFY_JEST_ONLY_TESTS: String = "verifyKNodeJestOnlyTests"
         private const val VERIFICATION_GROUP: String = "verification"
-        private const val JACOCO_VERSION: String = "0.8.14"
-        private const val GENERATED_MAIN_CLASS: String =
-            "com.nexustools.knode.jest.generated.GeneratedKJestMainKt"
-        private const val GENERATED_MAIN_ENTRY: String =
-            "com.nexustools.knode.jest.generated.main"
+        private const val EXTRA_DEFER_TO_KNODE_PLUGIN: String = "kjestDeferToKNodePlugin"
+        private const val KOTLIN_TEST_REPORT_CLASS: String =
+            "org.jetbrains.kotlin.gradle.testing.KotlinTestReport"
+
+        val LEGACY_TEST_TASK_NAMES: Set<String> = setOf(
+            "test",
+            "jvmTest",
+            "testAndroid",
+            "testAndroidHostTest",
+            "testDebugUnitTest",
+            "testReleaseUnitTest",
+            "mingwX64Test",
+            "mingwArm64Test",
+            "mingwX86Test",
+            "linuxX64Test",
+            "linuxArm64Test",
+            "macosArm64Test",
+            "macosX64Test",
+            "iosArm64Test",
+            "iosSimulatorArm64Test",
+            "iosX64Test",
+            "jsNodeTest",
+            "jsBrowserTest",
+            "jsWebTest",
+            "jsWebBrowserTest",
+            "jsNodeNodeTest",
+            "wasmJsNodeTest",
+            "wasmJsBrowserTest",
+            "wasmJsWebTest",
+            "wasmJsWebBrowserTest",
+            "wasmJsNodeNodeTest",
+            "jsTest",
+            "wasmJsTest",
+            "androidConnectedCheck",
+            "androidDeviceCheck",
+            "allTests"
+        )
     }
 }

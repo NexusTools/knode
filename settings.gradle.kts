@@ -19,6 +19,34 @@ pluginManagement {
     }
 }
 
+if (file("jest/gradle-plugin/build.gradle.kts").isFile) {
+    val canonicalJestDir = file("jest/gradle-plugin").canonicalFile
+    val ancestorHasDirectJestPlugin = run {
+        var p = gradle.parent
+        var found = false
+        while (p != null && !found) {
+            found = runCatching {
+                p.includedBuilds.any { it.projectDir.canonicalFile == canonicalJestDir }
+            }.getOrElse { false }
+            p = p.parent
+        }
+        found
+    }
+    if (!ancestorHasDirectJestPlugin) {
+        val selfIdentity = runCatching {
+            gradle.javaClass.getMethod("getIdentityPath").invoke(gradle)?.toString()
+        }.getOrNull().orEmpty().trimStart(':')
+        val childIdentity = if (selfIdentity.isEmpty()) "knode-jest-gradle-plugin" else "$selfIdentity:knode-jest-gradle-plugin"
+        val targetProjectPath = if (!childIdentity.contains(':')) ":" else ":${childIdentity.replace(Regex("[^A-Za-z0-9_-]"), "_")}"
+        includeBuild("jest/gradle-plugin") {
+            name = "knode-jest-gradle-plugin"
+            dependencySubstitution {
+                substitute(module("com.nexustools.knode.jest:knode-jest-gradle-plugin")).using(project(targetProjectPath))
+            }
+        }
+    }
+}
+
 dependencyResolutionManagement {
     repositories {
         google {
@@ -108,7 +136,18 @@ listOf(
     ":extensions:mail:smtp" to "extensions/mail/smtp",
     ":extensions:mail:imap" to "extensions/mail/imap",
     ":extensions:mail:pop3" to "extensions/mail/pop3",
-    ":extensions:mysql" to "extensions/mysql"
+    ":extensions:mysql" to "extensions/mysql",
+    ":extensions:webrtc" to "extensions/webrtc",
+    ":extensions:gamepad" to "extensions/gamepad",
+    ":extensions:nulllogger" to "extensions/nulllogger",
+    ":extensions:fetchcache" to "extensions/fetchcache",
+    ":extensions:aitooling" to "extensions/aitooling",
+    ":extensions:daemon" to "extensions/daemon",
+    ":extensions:location" to "extensions/location",
+    ":extensions:usb" to "extensions/usb",
+    ":extensions:bluetooth" to "extensions/bluetooth",
+    ":extensions:webauthn" to "extensions/webauthn",
+    ":extensions:schema" to "extensions/schema"
 ).forEach { (projPath, relDir) ->
     if (file("$relDir/build.gradle.kts").isFile) {
         include(projPath)

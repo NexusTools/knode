@@ -43,6 +43,7 @@ open class KNodeProjectManagerService(
         writeRel("settings.gradle.kts", scriptGenerator.generateSettingsGradleKts(norm))
         writeRel("gradle.properties", scriptGenerator.generateGradleProperties(norm))
         writeRel("build.gradle.kts", scriptGenerator.generateRootBuildGradleKts(norm))
+        writeRel("AGENTS.md", starterGenerator.generateAgentsMd(norm))
 
         for ((relPath, source) in starterGenerator.generateStarterSources(norm)) {
             writeRel(relPath, source)

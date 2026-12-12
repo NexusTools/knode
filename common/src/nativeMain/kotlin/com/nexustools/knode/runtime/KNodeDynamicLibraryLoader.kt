@@ -4,13 +4,13 @@ actual object KNodeDynamicLibraryLoader {
     private val hookLock = KNodePlatformLock()
     private var nativeLoaderHook: KNodeNativeLibraryLoaderHook? = null
 
-    internal fun registerNativeLoader(hook: KNodeNativeLibraryLoaderHook) {
+    fun registerNativeLoader(hook: KNodeNativeLibraryLoaderHook) {
         hookLock.withLock {
             nativeLoaderHook = hook
         }
     }
 
-    internal fun clearNativeLoader() {
+    fun clearNativeLoader() {
         hookLock.withLock {
             nativeLoaderHook = null
         }

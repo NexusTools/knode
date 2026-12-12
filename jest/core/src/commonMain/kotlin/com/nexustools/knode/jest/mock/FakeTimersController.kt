@@ -4,7 +4,6 @@ import com.nexustools.knode.jest.runner.JestPlatformRuntime
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.loop.KNodeEventLoopHook
 import com.nexustools.knode.loop.KNodeImmediateHandle
-import com.nexustools.knode.loop.KNodeLoopPlatformSupport
 import com.nexustools.knode.loop.KNodeTimerHandle
 import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.coroutines.CoroutineDispatcher
@@ -35,7 +34,7 @@ class FakeTimersController {
     )
 
     private val lock = KNodePlatformLock()
-    private val realHook: KNodeEventLoopHook = KNodeLoopPlatformSupport.createDefaultHook()
+    private val realHook: KNodeEventLoopHook = KNodeEventLoop.createDefaultHook()
 
     private var enabledFlag: Boolean = false
     private var virtualNowMs: Long = realHook.currentTimeMillis()
@@ -80,7 +79,7 @@ class FakeTimersController {
         val startMs = nowMs ?: realHook.currentTimeMillis()
         lock.withLock {
             if (!enabledFlag) {
-                previousLoop = KNodeLoopPlatformSupport.currentLoop()
+                previousLoop = KNodeEventLoop.currentOrNull()
             }
             virtualNowMs = startMs
             virtualMonotonicNanos = 0L
@@ -92,7 +91,7 @@ class FakeTimersController {
             val loop = KNodeEventLoop(hook = virtualHook, callbackDispatcher = directDispatcher)
             activeFakeLoop = loop
             enabledFlag = true
-            KNodeLoopPlatformSupport.setCurrentLoop(loop)
+            KNodeEventLoop.setCurrent(loop)
             if (globalClockRestore == null) {
                 globalClockRestore = JestPlatformRuntime.tryPatchGlobalFakeTimers(this)
             }
@@ -121,7 +120,7 @@ class FakeTimersController {
             globalClockRestore = null
             prev to clockRestore
         } ?: return
-        KNodeLoopPlatformSupport.setCurrentLoop(restoreInfo.first)
+        KNodeEventLoop.setCurrent(restoreInfo.first)
         restoreInfo.second?.invoke()
     }
 
@@ -321,7 +320,7 @@ class FakeTimersController {
             pendingCutoffGeneration = null
             val freshLoop = KNodeEventLoop(hook = virtualHook, callbackDispatcher = directDispatcher)
             activeFakeLoop = freshLoop
-            KNodeLoopPlatformSupport.setCurrentLoop(freshLoop)
+            KNodeEventLoop.setCurrent(freshLoop)
         }
     }
 

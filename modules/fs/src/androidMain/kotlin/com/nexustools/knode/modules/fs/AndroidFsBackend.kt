@@ -26,6 +26,21 @@ internal class AndroidFsBackend : FsPlatformBackend {
     private val nextFd = AtomicInteger(3)
     private val openFiles = ConcurrentHashMap<Int, RandomAccessFile>()
 
+    private val isRobolectricHost: Boolean by lazy {
+        val fp = try {
+            android.os.Build.FINGERPRINT?.equals("robolectric", ignoreCase = true) == true
+        } catch (_: Throwable) {
+            false
+        }
+        if (fp) return@lazy true
+        try {
+            Class.forName("org.robolectric.RuntimeEnvironment")
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     override fun readFileSync(path: String): ByteArray {
         val f = File(path)
         if (!f.exists()) throw KNodeSystemException("ENOENT", -2, "open", path = path)
@@ -62,25 +77,27 @@ internal class AndroidFsBackend : FsPlatformBackend {
     }
 
     override fun accessSync(path: String, mode: Int) {
-        try {
-            val osMode = when {
-                mode == KNodeFsConstants.F_OK -> OsConstants.F_OK
-                else -> {
-                    var m = 0
-                    if ((mode and KNodeFsConstants.R_OK) != 0) m = m or OsConstants.R_OK
-                    if ((mode and KNodeFsConstants.W_OK) != 0) m = m or OsConstants.W_OK
-                    if ((mode and KNodeFsConstants.X_OK) != 0) m = m or OsConstants.X_OK
-                    m
+        if (!isRobolectricHost) {
+            try {
+                val osMode = when {
+                    mode == KNodeFsConstants.F_OK -> OsConstants.F_OK
+                    else -> {
+                        var m = 0
+                        if ((mode and KNodeFsConstants.R_OK) != 0) m = m or OsConstants.R_OK
+                        if ((mode and KNodeFsConstants.W_OK) != 0) m = m or OsConstants.W_OK
+                        if ((mode and KNodeFsConstants.X_OK) != 0) m = m or OsConstants.X_OK
+                        m
+                    }
                 }
+                if (!Os.access(path, osMode)) {
+                    throw KNodeSystemException("EACCES", -13, "access", path = path)
+                }
+                return
+            } catch (err: ErrnoException) {
+                throw mapErrnoException("access", err, path)
+            } catch (err: RuntimeException) {
+                if (err.message?.contains("not mocked") != true) throw err
             }
-            if (!Os.access(path, osMode)) {
-                throw KNodeSystemException("EACCES", -13, "access", path = path)
-            }
-            return
-        } catch (err: ErrnoException) {
-            throw mapErrnoException("access", err, path)
-        } catch (err: RuntimeException) {
-            if (err.message?.contains("not mocked") != true) throw err
         }
         val f = File(path)
         if (!f.exists()) throw KNodeSystemException("ENOENT", -2, "access", path = path)

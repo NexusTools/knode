@@ -6,6 +6,9 @@ plugins {
     `java-gradle-plugin`
 }
 
+group = "com.nexustools.knode.jest"
+version = "0.1.0-SNAPSHOT"
+
 java {
     sourceCompatibility = JavaVersion.VERSION_11
     targetCompatibility = JavaVersion.VERSION_11
@@ -24,16 +27,29 @@ tasks.withType<KotlinCompile>().configureEach {
 dependencies {
     implementation(gradleApi())
     compileOnly(libs.kotlin.gradle.plugin)
-    testImplementation(libs.kotlin.gradle.plugin)
-    testImplementation(gradleTestKit())
 }
 
-val testSourceSet = sourceSets.getByName("test")
+val jestSourceSet = sourceSets.create("jest") {
+    compileClasspath += sourceSets.main.get().output
+    runtimeClasspath += output + compileClasspath
+}
 
-val kjestPluginTest = tasks.register<JavaExec>("kjestPluginTest") {
+configurations.named(jestSourceSet.implementationConfigurationName) {
+    extendsFrom(configurations.getByName("implementation"))
+}
+configurations.named(jestSourceSet.runtimeOnlyConfigurationName) {
+    extendsFrom(configurations.getByName("runtimeOnly"))
+}
+
+dependencies {
+    add(jestSourceSet.implementationConfigurationName, libs.kotlin.gradle.plugin)
+    add(jestSourceSet.implementationConfigurationName, gradleTestKit())
+}
+
+val jestJvm = tasks.register<JavaExec>("jestJvm") {
     group = "verification"
     description = "Runs pure-Kotlin zero-JUnit unit tests for knode-jest-gradle-plugin"
-    classpath = testSourceSet.runtimeClasspath
+    classpath = jestSourceSet.runtimeClasspath
     mainClass.set("com.nexustools.knode.jest.gradle.KJestPluginTestRunnerKt")
     if (Runtime.version().feature() >= 16) {
         jvmArgs(
@@ -44,15 +60,36 @@ val kjestPluginTest = tasks.register<JavaExec>("kjestPluginTest") {
             "--add-opens=java.base/java.net=ALL-UNNAMED"
         )
     }
-    dependsOn("testClasses")
+    dependsOn("jestClasses")
 }
 
-tasks.named<Test>("test") {
+val jest = tasks.register("jest") {
+    group = "verification"
+    description = "Runs all knode:jest tests in knode-jest-gradle-plugin"
+    dependsOn(jestJvm)
+}
+
+tasks.withType<Test>().configureEach {
     enabled = false
-    dependsOn(kjestPluginTest)
+    group = null
+}
+
+tasks.matching { it.name == "check" }.configureEach {
+    val nonTestDeps = dependsOn.filterNot { dep ->
+        val depName = when (dep) {
+            is Task -> dep.name
+            is TaskProvider<*> -> dep.name
+            is String -> dep
+            else -> ""
+        }
+        depName == "test" || dep is Test
+    }
+    setDependsOn(nonTestDeps)
+    dependsOn(jest)
 }
 
 gradlePlugin {
+    testSourceSets(jestSourceSet)
     plugins {
         create("kjest") {
             id = "com.nexustools.knode.jest"

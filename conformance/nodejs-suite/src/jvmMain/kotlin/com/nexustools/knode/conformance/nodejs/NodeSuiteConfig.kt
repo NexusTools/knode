@@ -71,9 +71,12 @@ data class NodeSuiteConfig(
                 return f
             }
             val njsAppDir = listOf(
+                File(startDir, "../NJS/app"),
+                File(startDir, "../../NJS/app"),
+                File(startDir, "../../../NJS/app"),
                 File(startDir, "../../GenericUI/lib/NJS/app"),
                 File(startDir, "../GenericUI/lib/NJS/app"),
-                File("D:/IdeaProjects/GenericUI/lib/NJS/app")
+                File("D:/Projects/NJS/app")
             ).firstOrNull { it.isDirectory } ?: return null
 
             val candidateLaunchers = listOf(

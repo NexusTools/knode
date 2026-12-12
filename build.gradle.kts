@@ -1,7 +1,6 @@
 import org.gradle.api.Project
 import org.gradle.api.artifacts.ProjectDependency
-import org.gradle.api.tasks.testing.Test
-import org.gradle.testing.jacoco.plugins.JacocoPlugin
+import org.gradle.api.tasks.testing.AbstractTestTask
 import org.gradle.testing.jacoco.plugins.JacocoPluginExtension
 import org.gradle.testing.jacoco.tasks.JacocoReport
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
@@ -9,11 +8,17 @@ import org.jetbrains.kotlin.gradle.dsl.KotlinMultiplatformExtension
 import org.jetbrains.kotlin.gradle.plugin.KotlinCompilation
 import org.jetbrains.kotlin.gradle.tasks.BaseKotlinCompile
 import org.jetbrains.kotlin.gradle.tasks.KotlinNativeCompile
+import java.io.File
 
 plugins {
     alias(libs.plugins.androidMultiplatformLibrary) apply false
     alias(libs.plugins.kotlinJvm) apply false
     alias(libs.plugins.kotlinMultiplatform) apply false
+    jacoco
+}
+
+configure<JacocoPluginExtension> {
+    toolVersion = "0.8.16"
 }
 
 allprojects {
@@ -24,10 +29,6 @@ allprojects {
         "com.nexustools.knode.$parentSuffix"
     }
     version = "0.1.0-SNAPSHOT"
-
-    tasks.withType(org.gradle.api.tasks.testing.AbstractTestTask::class.java).configureEach {
-        timeout.set(java.time.Duration.ofSeconds(120))
-    }
 }
 
 fun addFriendCompilation(
@@ -200,49 +201,154 @@ gradle.projectsEvaluated {
         }
     }
 
-    val coverageEnabled = providers.gradleProperty("kjestCoverage")
-        .orNull
-        ?.equals("true", ignoreCase = true) == true
-    if (coverageEnabled) {
-        for (subproject in subprojects) {
-            if (subproject.plugins.findPlugin("com.nexustools.knode.jest") != null) continue
-            val testTask = (subproject.tasks.findByName("jvmTest") as? Test)
-                ?: (subproject.tasks.findByName("testAndroidHostTest") as? Test)
-                ?: continue
-            subproject.plugins.apply(JacocoPlugin::class.java)
-            subproject.extensions.getByType(JacocoPluginExtension::class.java).toolVersion = "0.8.14"
-            val kmpCov = subproject.extensions.findByType(KotlinMultiplatformExtension::class.java)
-            val mainComp = if (kmpCov != null) {
-                kmpCov.targets.findByName("jvm")?.compilations?.findByName("main")
-                    ?: kmpCov.targets.findByName("android")?.compilations?.findByName("main")
+    val rootAggregateNames = listOf(
+        "jest",
+        "jestJvm",
+        "jestAndroid",
+        "jestWindows",
+        "jestWindowsX64",
+        "jestLinux",
+        "jestLinuxX64",
+        "jestLinuxArm64",
+        "jestMacos",
+        "jestMacosArm64",
+        "jestMacosX64",
+        "jestIos",
+        "jestIosSimulatorArm64",
+        "jestIosArm64",
+        "jestIosX64",
+        "jestNode",
+        "jestNodeJs",
+        "jestNodeWasmJs",
+        "jestWeb",
+        "jestWebJs",
+        "jestWebWasmJs",
+        "jestCoverageReport",
+        "verifyKNodeJestOnlyTests"
+    )
+    for (taskName in rootAggregateNames) {
+        val matchingSubTasks = subprojects.mapNotNull { it.tasks.findByName(taskName) }
+        val pluginBuildTask = if ((taskName == "jest" || taskName == "jestJvm") &&
+            gradle.includedBuilds.any { it.name == "knode-jest-gradle-plugin" }
+        ) {
+            gradle.includedBuild("knode-jest-gradle-plugin").task(":$taskName")
+        } else {
+            null
+        }
+        if (matchingSubTasks.isNotEmpty() || pluginBuildTask != null) {
+            val taskGroup = "verification"
+            val existing = tasks.findByName(taskName)
+            val provider = if (existing != null) {
+                tasks.named(taskName)
             } else {
-                subproject.extensions.findByType(KotlinJvmProjectExtension::class.java)
-                    ?.target
-                    ?.compilations
-                    ?.findByName("main")
-            }
-            if (mainComp != null && subproject.tasks.findByName("jacocoTestReport") == null) {
-                val classTrees = mainComp.output.classesDirs.map { dir ->
-                    subproject.fileTree(dir) {
-                        exclude("**/R.class", "**/R\$*.class", "**/BuildConfig.*", "**/Manifest*.*", "**/*Test*.*")
-                    }
+                tasks.register(taskName) {
+                    group = taskGroup
+                    description = "Aggregates $taskName across KNode modules"
                 }
-                val srcDirs = mainComp.allKotlinSourceSets.flatMap { it.kotlin.srcDirs }.distinct()
-                val execFile = subproject.layout.buildDirectory.file("jacoco/${testTask.name}.exec")
-                subproject.tasks.register("jacocoTestReport", JacocoReport::class.java) {
-                    group = "verification"
-                    description = "Generates JaCoCo XML/CSV coverage reports for ${testTask.name}"
-                    executionData.from(execFile)
-                    classDirectories.from(classTrees)
-                    sourceDirectories.from(srcDirs)
-                    reports {
-                        xml.required.set(true)
-                        csv.required.set(true)
-                        html.required.set(false)
-                    }
-                    mustRunAfter(testTask)
+            }
+            provider.configure {
+                if (matchingSubTasks.isNotEmpty()) {
+                    dependsOn(matchingSubTasks)
+                }
+                if (pluginBuildTask != null) {
+                    dependsOn(pluginBuildTask)
                 }
             }
         }
+    }
+}
+
+val jacocoMergedExcludes = listOf(
+    "**/R.class",
+    "**/R\$*.class",
+    "**/BuildConfig.*",
+    "**/Manifest*.*",
+    "**/GeneratedKJestMainKt*",
+    "**/*Test*.*"
+)
+
+tasks.register<JacocoReport>("jestCoverageReportMerged") {
+    group = "verification"
+    description = "Generates merged JaCoCo XML and CSV coverage reports across all KNode subprojects."
+    executionData.from(provider {
+        subprojects.flatMap { sub ->
+            val jacocoDir = File(sub.layout.buildDirectory.get().asFile, "jacoco")
+            if (!jacocoDir.isDirectory) {
+                emptyList()
+            } else {
+                jacocoDir.listFiles()
+                    ?.filter { it.isFile && it.extension == "exec" && it.exists() }
+                    .orEmpty()
+            }
+        }
+    })
+    classDirectories.from(provider {
+        val seenClassRelPaths = HashSet<String>()
+        val trees = mutableListOf<Any>()
+        for (sub in subprojects) {
+            val buildDir = sub.layout.buildDirectory.get().asFile
+            val candidateDirs = listOf(
+                File(buildDir, "classes/kotlin/jvm/main"),
+                File(buildDir, "classes/kotlin/main"),
+                File(buildDir, "classes/java/main"),
+                File(buildDir, "classes/kotlin/android/main")
+            ).filter { it.isDirectory }
+            for (dir in candidateDirs) {
+                val alreadySeenSnapshot = HashSet(seenClassRelPaths)
+                trees.add(
+                    sub.fileTree(dir) {
+                        include("**/*.class")
+                        exclude(jacocoMergedExcludes)
+                        if (alreadySeenSnapshot.isNotEmpty()) {
+                            exclude { details ->
+                                !details.isDirectory &&
+                                    details.relativePath.pathString in alreadySeenSnapshot
+                            }
+                        }
+                    }
+                )
+                dir.walkTopDown()
+                    .filter { it.isFile && it.extension == "class" }
+                    .forEach { file ->
+                        seenClassRelPaths.add(file.relativeTo(dir).invariantSeparatorsPath)
+                    }
+            }
+        }
+        trees
+    })
+    sourceDirectories.from(provider {
+        subprojects.flatMap { sub ->
+            val srcRoot = sub.file("src")
+            if (!srcRoot.isDirectory) {
+                emptyList()
+            } else {
+                srcRoot.listFiles()
+                    ?.filter { it.isDirectory && (it.name == "main" || it.name.endsWith("Main")) }
+                    ?.flatMap { ssDir ->
+                        listOf(File(ssDir, "kotlin"), File(ssDir, "java")).filter { it.isDirectory }
+                    }
+                    .orEmpty()
+            }
+        }.distinct()
+    })
+    reports {
+        xml.required.set(true)
+        xml.outputLocation.set(layout.buildDirectory.file("reports/jacoco/jestCoverageReportMerged/jestCoverageReportMerged.xml"))
+        csv.required.set(true)
+        csv.outputLocation.set(layout.buildDirectory.file("reports/jacoco/jestCoverageReportMerged/jestCoverageReportMerged.csv"))
+        html.required.set(false)
+    }
+    mustRunAfter(provider {
+        subprojects.flatMap { sub ->
+            val names = buildSet {
+                addAll(sub.tasks.withType(JacocoReport::class.java).names)
+                addAll(sub.tasks.withType(AbstractTestTask::class.java).names)
+                addAll(sub.tasks.names.filter { it == "jest" || it.startsWith("jest") })
+            }
+            names.map { sub.tasks.named(it) }
+        }
+    })
+    onlyIf {
+        executionData.files.any { it.exists() && it.length() > 0L }
     }
 }

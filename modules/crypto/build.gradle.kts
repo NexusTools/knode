@@ -5,6 +5,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.androidMultiplatformLibrary)
+    id("com.nexustools.knode.jest")
 }
 
 kotlin {
@@ -23,7 +24,12 @@ kotlin {
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+        }
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_11
@@ -34,7 +40,6 @@ kotlin {
     iosSimulatorArm64()
 
     macosArm64()
-    macosX64()
 
     mingwX64 {
         binaries.all {
@@ -80,8 +85,10 @@ kotlin {
         commonMain.dependencies {
             api(project(":common"))
         }
-        commonTest.dependencies {
-            implementation(libs.kotlin.test)
+        val commonJest = maybeCreate("commonJest").apply {
+            dependencies {
+                implementation(project(":jest:core"))
+            }
         }
         named("jvmAndAndroidMain").dependencies {
             implementation(project(":system"))
@@ -109,4 +116,8 @@ kotlin {
             implementation(project(":desktop"))
         }
     }
+}
+
+kjest {
+    timeoutMs.set(120_000L)
 }

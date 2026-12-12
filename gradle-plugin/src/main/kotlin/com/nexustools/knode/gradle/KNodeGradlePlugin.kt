@@ -2,6 +2,11 @@ package com.nexustools.knode.gradle
 
 import com.nexustools.knode.gradle.spi.KNodeExtensionBuildContext
 import com.nexustools.knode.gradle.spi.KNodeExtensionContributorRegistry
+import com.nexustools.knode.jest.gradle.KJestCustomAndroidCompileTask
+import com.nexustools.knode.jest.gradle.KJestExtension
+import com.nexustools.knode.jest.gradle.KJestGradlePlugin
+import com.nexustools.knode.jest.gradle.KJestSourceVerificationTask
+import org.gradle.api.Action
 import org.gradle.api.GradleException
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -20,6 +25,10 @@ open class KNodeGradlePlugin : Plugin<Project> {
     override fun apply(project: Project) {
         val extension = createExtension(project)
         project.extensions.add(KNodeExtension.EXTENSION_NAME, extension)
+
+        project.plugins.withType(KJestGradlePlugin::class.java, Action<KJestGradlePlugin> {
+            deferConfigurationToKNode(project)
+        })
 
         extension.onConfiguredCallback = {
             if (project.extensions.findByName("kotlin") != null && extension.backends.hasAnyEnabled()) {
@@ -63,6 +72,7 @@ open class KNodeGradlePlugin : Plugin<Project> {
         project.tasks.register(TASK_GENERATE_BOOTSTRAP, KNodeGeneratedBootstrapTask::class.java) {
             group = TASK_GROUP
             description = "Generates KNodeGeneratedBootstrap.kt per enabled target with explicit or lazy module registration."
+            generatedExtraSourcesByScope.convention(emptyMap())
             outputDir.set(generatedBootstrapRoot)
         }
 
@@ -82,14 +92,26 @@ open class KNodeGradlePlugin : Plugin<Project> {
         val effectiveModules = extension.modules.resolveEffectiveModules()
         val enabledScopes = extension.backends.enabledTargetScopes()
         val providerCallsByScope = linkedMapOf<String, List<String>>()
+        val extraSourcesByScope = linkedMapOf<String, Map<String, String>>()
         for (scope in enabledScopes) {
-            val extCalls = extension.extensions.providerInstallerCallsForBackend(
-                backendScope = scope,
-                baseName = extension.app.baseName,
-                generatedPackageName = extension.app.resolveGeneratedPackageName()
+            providerCallsByScope[scope.id] = collectBootstrapProviderInstallerCalls(
+                scope = scope,
+                extension = extension,
+                spiContext = spiContext
             )
-            val spiCalls = KNodeExtensionContributorRegistry.collectProviderInstallerCalls(scope, spiContext)
-            providerCallsByScope[scope.id] = (extCalls + spiCalls).distinct()
+            val generatedSources = KNodeExtensionContributorRegistry.collectGeneratedSources(scope, spiContext)
+            if (generatedSources.isNotEmpty()) {
+                val scopeSources = linkedMapOf<String, String>()
+                for (src in generatedSources) {
+                    val cleanRel = src.relativePath.trim().trimStart('/', '\\')
+                    if (cleanRel.isNotEmpty()) {
+                        scopeSources[cleanRel] = src.content
+                    }
+                }
+                if (scopeSources.isNotEmpty()) {
+                    extraSourcesByScope[scope.id] = scopeSources
+                }
+            }
         }
 
         bootstrapTaskProvider.configure {
@@ -100,10 +122,18 @@ open class KNodeGradlePlugin : Plugin<Project> {
             desktopJvmEnabled.set(extension.backends.desktopJvmEnabled)
             enabledModuleNames.set(effectiveModules.map { it.canonicalName })
             this.providerCallsByScope.set(providerCallsByScope)
+            this.generatedExtraSourcesByScope.set(extraSourcesByScope)
         }
 
-        if (project.extensions.findByName("kotlin") != null && extension.backends.hasAnyEnabled()) {
-            val configurator = createConfigurator()
+        val hasKotlinAndBackends = project.extensions.findByName("kotlin") != null && extension.backends.hasAnyEnabled()
+        val configurator = if (hasKotlinAndBackends) createConfigurator() else null
+        if (configurator != null) {
+            configurator.configureTargetsAndBinariesEarly(project, extension)
+        }
+
+        wireJestTestingIntegration(project, extension)
+
+        if (configurator != null) {
             configurator.configure(project, extension, generatedBootstrapRoot)
         }
 
@@ -111,19 +141,42 @@ open class KNodeGradlePlugin : Plugin<Project> {
             registerNativeSharedLibraryTasks(project, extension)
         }
 
-        wireJestTestingIntegration(project, extension)
-
         for (contributor in KNodeExtensionContributorRegistry.activeContributors(spiContext)) {
             contributor.configureProject(project, spiContext)
         }
 
         if (extension.generateBootstrap) {
             project.tasks.configureEach {
-                if (name.startsWith("compileKotlin") || name.startsWith("compileCommon")) {
+                if (this is KJestCustomAndroidCompileTask ||
+                    name.startsWith("compileKotlin") ||
+                    name.startsWith("compileTestKotlin") ||
+                    name.startsWith("compileJest") ||
+                    name.startsWith("compileCommon") ||
+                    name.startsWith("compileAndroid")
+                ) {
                     dependsOn(bootstrapTaskProvider)
                 }
             }
         }
+    }
+
+    /**
+     * Collects provider/extension installer calls emitted inside `KNodeGeneratedBootstrap.install()`
+     * for [scope]. Subclasses (such as GenericUI) can override to exclude framework-level SPI calls
+     * that are emitted separately with richer discovery metadata.
+     */
+    protected open fun collectBootstrapProviderInstallerCalls(
+        scope: KNodeTargetScope,
+        extension: KNodeExtension,
+        spiContext: KNodeExtensionBuildContext
+    ): List<String> {
+        val extCalls = extension.extensions.providerInstallerCallsForBackend(
+            backendScope = scope,
+            baseName = extension.app.baseName,
+            generatedPackageName = extension.app.resolveGeneratedPackageName()
+        )
+        val spiCalls = KNodeExtensionContributorRegistry.collectProviderInstallerCalls(scope, spiContext)
+        return (extCalls + spiCalls).distinct()
     }
 
     /**
@@ -160,7 +213,7 @@ open class KNodeGradlePlugin : Plugin<Project> {
             val outDir = project.layout.buildDirectory.dir("knode/sharedLibs/$konanTarget")
             val stageDebug = project.layout.buildDirectory.dir("bin/$konanTarget/debugExecutable").get().asFile.absolutePath
             val stageRelease = project.layout.buildDirectory.dir("bin/$konanTarget/releaseExecutable").get().asFile.absolutePath
-            val stageTest = project.layout.buildDirectory.dir("bin/$konanTarget/debugTest").get().asFile.absolutePath
+            val stageJestRunner = project.layout.buildDirectory.dir("bin/$konanTarget/jestRunnerDebugExecutable").get().asFile.absolutePath
 
             project.tasks.register(taskName, KNodeBuildNativeSharedLibsTask::class.java) {
                 group = TASK_GROUP
@@ -169,7 +222,7 @@ open class KNodeGradlePlugin : Plugin<Project> {
                 this.lazyLoadModules.set(extension.modules.lazyLoadModules)
                 this.optimized.set(false)
                 this.includedModuleStems.set(effectiveStems)
-                this.stagingDirectories.set(listOf(stageDebug, stageRelease, stageTest))
+                this.stagingDirectories.set(listOf(stageDebug, stageRelease, stageJestRunner))
                 this.outputSharedLibsDir.set(outDir)
             }
         }
@@ -187,51 +240,125 @@ open class KNodeGradlePlugin : Plugin<Project> {
     }
 
     /**
-     * Applies `com.nexustools.knode.jest` (if present on plugin classpath) and configures aggregate
-     * test timeout / legacy-JUnit verification tasks.
+     * Resolves the canonical task prefix passed to [KJestExtension.taskPrefix].
+     * Subclasses (such as GenericUI) can override to e.g. `"jestElectricRunner"`.
      */
-    protected open fun wireJestTestingIntegration(project: Project, extension: KNodeExtension) {
-        if (!extension.testing.enabled) return
-        if (extension.testing.useJestPlugin && project.plugins.findPlugin("com.nexustools.knode.jest") == null) {
-            try {
-                Class.forName("com.nexustools.knode.jest.gradle.KJestGradlePlugin")
-                project.plugins.apply("com.nexustools.knode.jest")
-            } catch (_: ClassNotFoundException) {
-                // :jest:gradle-plugin may not be on consumer buildscript classpath when wiring only :jest:core
-            }
+    protected open fun resolveJestTaskPrefix(project: Project, extension: KNodeExtension): String =
+        extension.testing.taskPrefix.trim().ifEmpty { KJestGradlePlugin.DEFAULT_TASK_PREFIX }
+
+    /**
+     * Returns whether raw Jest tasks should be registered by [KJestGradlePlugin] for [project].
+     */
+    protected open fun shouldRegisterRawJestTasks(project: Project, extension: KNodeExtension): Boolean =
+        extension.testing.enabled && !extension.testing.suppressRawJestTasks
+
+    /**
+     * Synchronizes [KNodeExtension.testing] settings onto the typed [KJestExtension].
+     */
+    protected open fun configureJestExtension(
+        project: Project,
+        extension: KNodeExtension,
+        kjestExtension: KJestExtension
+    ) {
+        kjestExtension.enabled.convention(shouldRegisterRawJestTasks(project, extension))
+        kjestExtension.taskPrefix.convention(resolveJestTaskPrefix(project, extension))
+        kjestExtension.timeoutMs.convention(extension.testing.perTestTimeoutMs)
+        kjestExtension.taskTimeoutSeconds.convention(extension.testing.testTimeoutSeconds)
+        kjestExtension.forbidLegacyJUnit.convention(extension.testing.forbidLegacyJUnit)
+        kjestExtension.allowLegacyTestSourceSets.convention(extension.testing.allowLegacyTestSourceSets)
+        kjestExtension.enforceAntiCheat.convention(extension.testing.enforceAntiCheat)
+        kjestExtension.sourceSetTreeName.convention(extension.testing.sourceSetTreeName)
+        kjestExtension.autoAddJestCoreDependency.convention(extension.testing.autoAddJestCoreDependency)
+        kjestExtension.coverage.convention(extension.testing.coverage)
+        kjestExtension.jsCoverage.convention(extension.testing.jsCoverage)
+        kjestExtension.nativeCoverage.convention(extension.testing.nativeCoverage)
+        extension.testing.androidBootstrapMainClass?.let {
+            kjestExtension.androidBootstrapMainClass.convention(it)
         }
-        if (extension.testing.forbidLegacyJUnit) {
-            registerLegacyJUnitCheckTask(project)
+        if (extension.testing.androidExtraJvmArgs.isNotEmpty()) {
+            kjestExtension.androidExtraJvmArgs.convention(extension.testing.androidExtraJvmArgs.toList())
         }
     }
 
     /**
-     * Registers a lightweight verification task rejecting forbidden `org.junit` / `kotlin.test` imports.
+     * Applies `com.nexustools.knode.jest` directly, configures [KJestExtension] without reflection,
+     * and ensures legacy-JUnit verification tasks are registered when enabled.
      */
-    protected open fun registerLegacyJUnitCheckTask(project: Project): TaskProvider<Task> =
-        project.tasks.register(TASK_CHECK_NO_JUNIT) {
-            group = TASK_GROUP
-            description = "Verifies test sources use com.nexustools.knode.jest exclusively (no JUnit or kotlin.test)."
-            doLast {
-                val srcRoot = File(project.projectDir, "src")
-                if (!srcRoot.isDirectory) return@doLast
-                val violations = mutableListOf<String>()
-                srcRoot.walkTopDown()
-                    .filter { it.isFile && it.extension == "kt" && it.invariantSeparatorsPath.contains("Test/") }
-                    .forEach { file ->
-                        val text = file.readText(Charsets.UTF_8)
-                        if (text.contains("org.junit") || text.contains("import kotlin.test.")) {
-                            violations.add(file.absolutePath)
-                        }
-                    }
-                if (violations.isNotEmpty()) {
-                    throw GradleException(
-                        "Legacy JUnit / kotlin.test usage detected in Jest-configured KNode project:\n" +
-                            violations.joinToString("\n") { " - $it" }
-                    )
-                }
+    protected open fun wireJestTestingIntegration(project: Project, extension: KNodeExtension) {
+        val existingJestPlugin = project.plugins.findPlugin(KJestGradlePlugin::class.java)
+        if (!extension.testing.enabled) {
+            if (existingJestPlugin != null) {
+                val kjestExt = project.extensions.getByType(KJestExtension::class.java)
+                kjestExt.enabled.convention(false)
+                kjestExt.forbidLegacyJUnit.convention(false)
+                existingJestPlugin.ensureConfigured(project)
+            }
+            return
+        }
+        if (extension.testing.useJestPlugin) {
+            val jestPlugin = existingJestPlugin
+                ?: project.plugins.apply(KJestGradlePlugin::class.java)
+            jestPlugin.deferConfigurationToKNode(project)
+            val kjestExt = project.extensions.getByType(KJestExtension::class.java)
+            configureJestExtension(project, extension, kjestExt)
+            jestPlugin.ensureConfigured(project)
+        } else if (existingJestPlugin != null) {
+            val kjestExt = project.extensions.getByType(KJestExtension::class.java)
+            configureJestExtension(project, extension, kjestExt)
+            existingJestPlugin.ensureConfigured(project)
+        }
+        if (extension.testing.forbidLegacyJUnit) {
+            val verifyTask = if (project.tasks.findByName(TASK_CHECK_NO_JUNIT) != null) {
+                project.tasks.named(TASK_CHECK_NO_JUNIT)
+            } else {
+                registerLegacyJUnitCheckTask(project)
+            }
+            project.tasks.matching { it.name == "check" }.configureEach {
+                dependsOn(verifyTask)
             }
         }
+    }
+
+    /**
+     * Registers [KJestSourceVerificationTask] rejecting forbidden `org.junit` / `kotlin.test`
+     * imports and anti-cheat patterns when `verifyKNodeJestOnlyTests` has not already been
+     * registered by [KJestGradlePlugin].
+     */
+    protected open fun registerLegacyJUnitCheckTask(project: Project): TaskProvider<Task> {
+        if (project.tasks.findByName(TASK_CHECK_NO_JUNIT) != null) {
+            return project.tasks.named(TASK_CHECK_NO_JUNIT)
+        }
+        val kjestExt = project.extensions.findByType(KJestExtension::class.java)
+        val knodeExt = project.extensions.findByType(KNodeExtension::class.java)
+        val srcDir = project.layout.projectDirectory.dir("src")
+        project.tasks.register(TASK_CHECK_NO_JUNIT, KJestSourceVerificationTask::class.java) {
+            group = "verification"
+            description = "Verifies test sources use com.nexustools.knode.jest exclusively (no JUnit or kotlin.test)."
+            if (srcDir.asFile.isDirectory) {
+                srcRootDir.set(srcDir)
+            }
+            allowLegacyTestSourceSets.set(
+                project.providers.gradleProperty("kjest.allowLegacyTestSourceSets")
+                    .map { it.toBooleanStrictOrNull() ?: true }
+                    .orElse(
+                        kjestExt?.allowLegacyTestSourceSets
+                            ?: project.provider { knodeExt?.testing?.allowLegacyTestSourceSets ?: true }
+                    )
+            )
+            enforceAntiCheat.set(
+                kjestExt?.enforceAntiCheat
+                    ?: project.provider { knodeExt?.testing?.enforceAntiCheat ?: true }
+            )
+            skipAntiCheatForProject.set(
+                project.path == ":jest:core" ||
+                    project.path == ":jest:gradle-plugin" ||
+                    project.providers.gradleProperty("kjest.skipAntiCheat")
+                        .orNull
+                        ?.equals("true", ignoreCase = true) == true
+            )
+        }
+        return project.tasks.named(TASK_CHECK_NO_JUNIT)
+    }
 
     protected open fun buildSpiContext(project: Project, extension: KNodeExtension): KNodeExtensionBuildContext =
         KNodeExtensionBuildContext(
@@ -251,6 +378,6 @@ open class KNodeGradlePlugin : Plugin<Project> {
     companion object {
         const val TASK_GROUP = "knode"
         const val TASK_GENERATE_BOOTSTRAP = "generateKNodeBootstrap"
-        const val TASK_CHECK_NO_JUNIT = "verifyKNodeJestOnlyTests"
+        const val TASK_CHECK_NO_JUNIT = KJestGradlePlugin.TASK_VERIFY_JEST_ONLY_TESTS
     }
 }

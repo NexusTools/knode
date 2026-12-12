@@ -98,4 +98,6 @@ internal actual object JestPlatformRuntime {
     }
 
     actual fun tryPatchGlobalFakeTimers(controller: FakeTimersController): (() -> Unit)? = null
+
+    actual fun shouldDeferMainExecution(): Boolean = false
 }

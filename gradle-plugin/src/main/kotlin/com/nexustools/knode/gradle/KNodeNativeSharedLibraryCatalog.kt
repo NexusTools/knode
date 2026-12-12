@@ -19,10 +19,20 @@ open class KNodeNativeSharedLibraryCatalog {
         manifest: KNodeKlibManifestInfo,
         konanTarget: String
     ): KNodeSharedLibraryGroupPlan? {
+        if (!isNativeDesktopKonanTarget(konanTarget)) return null
+
         val unique = manifest.uniqueName.trim()
         val shortName = manifest.libraryShortName.trim()
         val lowerUnique = unique.lowercase(Locale.ROOT)
         val lowerShort = shortName.lowercase(Locale.ROOT)
+
+        if (isKonanRuntimeKlib(lowerUnique, lowerShort)) {
+            return KNodeSharedLibraryGroupPlan(
+                stem = KLIB_STEM,
+                tierOrder = TIER_KLIB,
+                isCoreRuntime = true
+            )
+        }
 
         if (isCoreRuntimeKlib(lowerUnique, lowerShort)) {
             return KNodeSharedLibraryGroupPlan(
@@ -94,6 +104,7 @@ open class KNodeNativeSharedLibraryCatalog {
         platformKlibsRootDir: File? = null
     ): List<KNodeSharedLibraryPlan> {
         val normTarget = toKonanTargetName(konanTarget)
+        if (!isNativeDesktopKonanTarget(normTarget)) return emptyList()
         val deduplicated = linkedMapOf<String, KNodeKlibManifestInfo>()
         for (manifest in manifests) {
             val key = manifest.uniqueName.lowercase(Locale.ROOT)
@@ -163,27 +174,21 @@ open class KNodeNativeSharedLibraryCatalog {
         }
 
         if (platformByUnique.isNotEmpty()) {
-            val coreTargetStem = if (CORE_STEM in manifestsByStem) {
-                CORE_STEM
-            } else {
-                manifestsByStem.keys.minWithOrNull(
-                    compareBy<String> { groupMetaByStem.getValue(it).tierOrder }.thenBy { it }
-                ) ?: CORE_STEM
-            }
-            if (coreTargetStem !in groupMetaByStem) {
-                groupMetaByStem[coreTargetStem] = KNodeSharedLibraryGroupPlan(
-                    stem = coreTargetStem,
-                    tierOrder = TIER_CORE,
+            val klibTargetStem = KLIB_STEM
+            if (klibTargetStem !in groupMetaByStem) {
+                groupMetaByStem[klibTargetStem] = KNodeSharedLibraryGroupPlan(
+                    stem = klibTargetStem,
+                    tierOrder = TIER_KLIB,
                     isCoreRuntime = true
                 )
             }
-            val targetList = manifestsByStem.getOrPut(coreTargetStem) { mutableListOf() }
+            val targetList = manifestsByStem.getOrPut(klibTargetStem) { mutableListOf() }
             val existingUnique = targetList.mapTo(HashSet()) { it.uniqueName.lowercase(Locale.ROOT) }
             for ((lowerPlat, info) in platformByUnique) {
                 if (existingUnique.add(lowerPlat)) {
                     targetList.add(info)
                 }
-                stemByUniqueName[lowerPlat] = coreTargetStem
+                stemByUniqueName[lowerPlat] = klibTargetStem
             }
         }
 
@@ -208,7 +213,11 @@ open class KNodeNativeSharedLibraryCatalog {
             }
 
             val meta = groupMetaByStem.getValue(stem)
-            if (stem != CORE_STEM && CORE_STEM in manifestsByStem && !meta.isCoreRuntime) {
+            if (stem != KLIB_STEM && KLIB_STEM in manifestsByStem) {
+                depsByStem.getValue(stem).add(KLIB_STEM)
+                dependentsByStem.getValue(KLIB_STEM).add(stem)
+            }
+            if (stem != KLIB_STEM && stem != CORE_STEM && CORE_STEM in manifestsByStem && !meta.isCoreRuntime) {
                 depsByStem.getValue(stem).add(CORE_STEM)
                 dependentsByStem.getValue(CORE_STEM).add(stem)
             }
@@ -466,8 +475,8 @@ open class KNodeNativeSharedLibraryCatalog {
     open fun formatImportLibraryFileName(stem: String, konanTarget: String): String? =
         if (isWindowsKonanTarget(konanTarget)) "$stem.dll.a" else null
 
-    protected open fun isCoreRuntimeKlib(lowerUnique: String, lowerShort: String): Boolean {
-        if (lowerUnique == "stdlib" ||
+    protected open fun isKonanRuntimeKlib(lowerUnique: String, lowerShort: String): Boolean =
+        lowerUnique == "stdlib" ||
             lowerUnique == "org.jetbrains.kotlin.native.stdlib" ||
             lowerUnique.startsWith("org.jetbrains.kotlin:kotlin-stdlib") ||
             isPlatformKlibUniqueName(lowerUnique) ||
@@ -477,9 +486,8 @@ open class KNodeNativeSharedLibraryCatalog {
             lowerShort == "stdlib" ||
             lowerShort == "atomicfu" ||
             lowerShort == "kotlinx-coroutines-core"
-        ) {
-            return true
-        }
+
+    protected open fun isCoreRuntimeKlib(lowerUnique: String, lowerShort: String): Boolean {
         return lowerUnique == "com.nexustools.knode:common" ||
             lowerUnique == "knode:common" ||
             lowerUnique == "com.nexustools.knode:system" ||
@@ -527,12 +535,14 @@ open class KNodeNativeSharedLibraryCatalog {
         }
         if (lowerUnique.startsWith("com.nexustools.knode.extensions.")) {
             val colonParts = lowerUnique.removePrefix("com.nexustools.knode.extensions.")
+                .substringBefore("-cinterop-")
                 .replace(':', '-')
                 .replace('.', '-')
             return "knode-ext-$colonParts"
         }
         if (lowerUnique.startsWith("com.nexustools.knode.extensions:")) {
             val extName = lowerUnique.removePrefix("com.nexustools.knode.extensions:")
+                .substringBefore("-cinterop-")
                 .replace('.', '-')
             return "knode-ext-$extName"
         }
@@ -552,9 +562,11 @@ open class KNodeNativeSharedLibraryCatalog {
         EXTENSION_PATH_TO_UNIQUE[normalizedPath]
 
     companion object {
+        const val KLIB_STEM = "klib"
         const val CORE_STEM = "knode"
         const val JEST_STEM = "knode-jest"
 
+        const val TIER_KLIB = 0
         const val TIER_CORE = 10
         const val TIER_DESKTOP = 20
         const val TIER_MODULES = 30
@@ -578,7 +590,18 @@ open class KNodeNativeSharedLibraryCatalog {
             KNodeExtensionsConfig.MODULE_MAIL_SMTP to "com.nexustools.knode.extensions.mail:smtp",
             KNodeExtensionsConfig.MODULE_MAIL_IMAP to "com.nexustools.knode.extensions.mail:imap",
             KNodeExtensionsConfig.MODULE_MAIL_POP3 to "com.nexustools.knode.extensions.mail:pop3",
-            KNodeExtensionsConfig.MODULE_MYSQL to "com.nexustools.knode.extensions:mysql"
+            KNodeExtensionsConfig.MODULE_MYSQL to "com.nexustools.knode.extensions:mysql",
+            KNodeExtensionsConfig.MODULE_WEBRTC to "com.nexustools.knode.extensions:webrtc",
+            KNodeExtensionsConfig.MODULE_GAMEPAD to "com.nexustools.knode.extensions:gamepad",
+            KNodeExtensionsConfig.MODULE_NULLLOGGER to "com.nexustools.knode.extensions:nulllogger",
+            KNodeExtensionsConfig.MODULE_FETCHCACHE to "com.nexustools.knode.extensions:fetchcache",
+            KNodeExtensionsConfig.MODULE_AITOOLING to "com.nexustools.knode.extensions:aitooling",
+            KNodeExtensionsConfig.MODULE_DAEMON to "com.nexustools.knode.extensions:daemon",
+            KNodeExtensionsConfig.MODULE_LOCATION to "com.nexustools.knode.extensions:location",
+            KNodeExtensionsConfig.MODULE_USB to "com.nexustools.knode.extensions:usb",
+            KNodeExtensionsConfig.MODULE_BLUETOOTH to "com.nexustools.knode.extensions:bluetooth",
+            KNodeExtensionsConfig.MODULE_WEBAUTHN to "com.nexustools.knode.extensions:webauthn",
+            KNodeExtensionsConfig.MODULE_SCHEMA to "com.nexustools.knode.extensions:schema"
         )
 
         private val EXTENSION_UNIQUE_TO_STEM: Map<String, String> = linkedMapOf(
@@ -598,7 +621,18 @@ open class KNodeNativeSharedLibraryCatalog {
             "com.nexustools.knode.extensions.mail:smtp" to "knode-ext-mail-smtp",
             "com.nexustools.knode.extensions.mail:imap" to "knode-ext-mail-imap",
             "com.nexustools.knode.extensions.mail:pop3" to "knode-ext-mail-pop3",
-            "com.nexustools.knode.extensions:mysql" to "knode-ext-mysql"
+            "com.nexustools.knode.extensions:mysql" to "knode-ext-mysql",
+            "com.nexustools.knode.extensions:webrtc" to "knode-ext-webrtc",
+            "com.nexustools.knode.extensions:gamepad" to "knode-ext-gamepad",
+            "com.nexustools.knode.extensions:nulllogger" to "knode-ext-nulllogger",
+            "com.nexustools.knode.extensions:fetchcache" to "knode-ext-fetchcache",
+            "com.nexustools.knode.extensions:aitooling" to "knode-ext-aitooling",
+            "com.nexustools.knode.extensions:daemon" to "knode-ext-daemon",
+            "com.nexustools.knode.extensions:location" to "knode-ext-location",
+            "com.nexustools.knode.extensions:usb" to "knode-ext-usb",
+            "com.nexustools.knode.extensions:bluetooth" to "knode-ext-bluetooth",
+            "com.nexustools.knode.extensions:webauthn" to "knode-ext-webauthn",
+            "com.nexustools.knode.extensions:schema" to "knode-ext-schema"
         )
 
         fun toKonanTargetName(rawTarget: String): String {

@@ -58,9 +58,12 @@ object NodeTestDiscovery {
         val candidates = listOfNotNull(
             System.getProperty("knode.nodejs.testRoot")?.takeIf { it.isNotBlank() }?.let { File(it) },
             System.getenv("KNODE_NODEJS_TEST_ROOT")?.takeIf { it.isNotBlank() }?.let { File(it) },
+            File(startDir, "../NJS/extern/node/test"),
+            File(startDir, "../../NJS/extern/node/test"),
+            File(startDir, "../../../NJS/extern/node/test"),
             File(startDir, "../../GenericUI/lib/NJS/extern/node/test"),
             File(startDir, "../GenericUI/lib/NJS/extern/node/test"),
-            File("D:/IdeaProjects/GenericUI/lib/NJS/extern/node/test")
+            File("D:/Projects/NJS/extern/node/test")
         )
         for (candidate in candidates) {
             val normalized = candidate.canonicalFile

@@ -24,7 +24,12 @@ kotlin {
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+        }
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_11
@@ -35,7 +40,6 @@ kotlin {
     iosSimulatorArm64()
 
     macosArm64()
-    macosX64()
 
     mingwX64 {
         binaries.all {
@@ -87,9 +91,11 @@ kotlin {
             api(project(":modules:timers"))
             api(project(":modules:crypto"))
         }
-        commonTest.dependencies {
-            implementation(project(":jest:core"))
-            implementation(project(":extensions:ftp:client"))
+        val commonJest = maybeCreate("commonJest").apply {
+            dependencies {
+                implementation(project(":jest:core"))
+                implementation(project(":extensions:ftp:client"))
+            }
         }
     }
 }

@@ -97,6 +97,7 @@ open class HttpServer internal constructor(
         lock.withLock { openSockets.add(socket) }
         val parser = wireBridge.createParser(responseMode = false, maxHeaderBytes = options.maxHeaderSize)
         var currentReq: HttpIncomingMessage? = null
+        var currentRes: HttpServerResponse? = null
         var keepAliveTimer: KNodeTimerHandle? = null
 
         fun cancelKeepAliveTimer() {
@@ -144,18 +145,23 @@ open class HttpServer internal constructor(
                         } else {
                             connHdr.equals("close", ignoreCase = true)
                         }
-                        val res = HttpServerResponse(
+                        lateinit var res: HttpServerResponse
+                        res = HttpServerResponse(
                             socket = socket,
                             wireBridge = wireBridge,
                             requestMethod = ev.method,
                             closeAfterResponse = closeConn
                         ) { shouldClose ->
+                            if (currentRes === res) {
+                                currentRes = null
+                            }
                             if (shouldClose || lock.withLock { closedFlag }) {
                                 socket.end().catchError { /* Transport may already be closing */ }
                             } else {
                                 scheduleKeepAliveIdle()
                             }
                         }
+                        currentRes = res
                         emit("request", req, res)
                     }
                     is Http1ParseSignal.BodyChunk -> {
@@ -193,6 +199,12 @@ open class HttpServer internal constructor(
 
         socket.onError { err ->
             cancelKeepAliveTimer()
+            val activeRes = currentRes
+            currentRes = null
+            if (activeRes != null && !activeRes.isDisposed && !activeRes.isFinished && !activeRes.isWireComplete) {
+                val destroyErr = if (activeRes.listenerCount("error") > 0) err else null
+                activeRes.destroy(destroyErr)
+            }
             lock.withLock { openSockets.remove(socket) }
             emit("clientError", err, socket)
             socket.destroy()
@@ -200,6 +212,11 @@ open class HttpServer internal constructor(
 
         socket.onClose {
             cancelKeepAliveTimer()
+            val activeRes = currentRes
+            currentRes = null
+            if (activeRes != null && !activeRes.isDisposed && !activeRes.isFinished && !activeRes.isWireComplete) {
+                activeRes.destroy()
+            }
             lock.withLock { openSockets.remove(socket) }
         }
     }

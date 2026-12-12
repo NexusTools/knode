@@ -129,14 +129,111 @@ enum class KNodeExtensionModule(
         modulePath = ":extensions:mysql",
         category = Category.DATABASES,
         browserWebCompatible = false
+    ),
+    WEBRTC(
+        id = "webrtc",
+        displayName = "WebRTC (PeerConnection & DataChannels)",
+        description = "ICE/STUN/TURN, DTLS-SRTP, SCTP DataChannels, and PeerConnection signaling.",
+        gradleDslCall = "webrtc()",
+        modulePath = ":extensions:webrtc",
+        category = Category.NETWORK
+    ),
+    GAMEPAD(
+        id = "gamepad",
+        displayName = "Gamepad & Controller Input",
+        description = "Cross-platform gamepad/controller discovery, button/axis polling, and haptics.",
+        gradleDslCall = "gamepad()",
+        modulePath = ":extensions:gamepad",
+        category = Category.INPUT
+    ),
+    NULLLOGGER(
+        id = "nulllogger",
+        displayName = "NullLogger (Structured Colored Logging)",
+        description = "Structured scoped logger with ANSI/browser/OS backends, timers, groups, and object inspection.",
+        gradleDslCall = "nulllogger()",
+        modulePath = ":extensions:nulllogger",
+        category = Category.SYSTEM
+    ),
+    FETCHCACHE(
+        id = "fetchcache",
+        displayName = "FetchCache (HTTP Disk/Memory Cache)",
+        description = "HTTP fetch response cache with memory/disk storage, ETag/Last-Modified revalidation, and Cache-Control.",
+        gradleDslCall = "fetchcache()",
+        modulePath = ":extensions:fetchcache",
+        category = Category.NETWORK,
+        dependencyIds = listOf("nulllogger")
+    ),
+    AITOOLING(
+        id = "aitooling",
+        displayName = "AI Tooling & Agent SDK",
+        description = "Unified multi-provider LLM, streaming SSE, tool calling, schema-typed tools, MCP, and agent loop.",
+        gradleDslCall = "aitooling()",
+        modulePath = ":extensions:aitooling",
+        category = Category.AI,
+        dependencyIds = listOf("nulllogger", "binaryCodecs", "schema")
+    ),
+    DAEMON(
+        id = "daemon",
+        displayName = "Background Daemon & Service",
+        description = "Shared daemon⇄daemongui bridge: IPC protocol, transports, DaemonHost, DaemonIpcService, DaemonLaunchContract, and log/health/metrics data.",
+        gradleDslCall = "daemon()",
+        modulePath = ":extensions:daemon",
+        category = Category.SYSTEM
+    ),
+    LOCATION(
+        id = "location",
+        displayName = "Geolocation & GPS",
+        description = "Cross-platform location, GPS/GNSS coordinates, geofencing, and heading sensors.",
+        gradleDslCall = "location()",
+        modulePath = ":extensions:location",
+        category = Category.DEVICE
+    ),
+    USB(
+        id = "usb",
+        displayName = "USB & WebUSB Devices",
+        description = "Cross-platform USB device enumeration, bulk/interrupt/control transfers, and hotplug.",
+        gradleDslCall = "usb()",
+        modulePath = ":extensions:usb",
+        category = Category.DEVICE
+    ),
+    BLUETOOTH(
+        id = "bluetooth",
+        displayName = "Bluetooth & BLE GATT",
+        description = "Cross-platform Bluetooth Low Energy scanning, GATT services, characteristics, and notifications.",
+        gradleDslCall = "bluetooth()",
+        modulePath = ":extensions:bluetooth",
+        category = Category.DEVICE
+    ),
+    WEBAUTHN(
+        id = "webAuthn",
+        displayName = "WebAuthn & Passkeys (FIDO2)",
+        description = "Passkey / FIDO2 credential registration, assertion verification, and platform authenticators.",
+        gradleDslCall = "webAuthn()",
+        modulePath = ":extensions:webauthn",
+        category = Category.SYSTEM
+    ),
+    SCHEMA(
+        id = "schema",
+        displayName = "Typed Data Schemas & Codegen",
+        description = "@SchemaData compile-time descriptors, JSON/Binary codecs, validation, and reactive conditions.",
+        gradleDslCall = "schema()",
+        modulePath = ":extensions:schema",
+        category = Category.DATA,
+        dependencyIds = listOf("binaryCodecs")
     );
 
     enum class Category(val title: String) {
         CORE_AND_CODECS("Core & Codecs"),
         PARSERS("Parsers"),
         REALTIME("WebSockets & Socket.IO"),
+        NETWORK("Networking & Real-Time"),
         PROTOCOLS("FTP & Mail Protocols"),
-        DATABASES("Databases")
+        DATABASES("Databases"),
+        AI("AI & LLM SDKs"),
+        INPUT("Hardware & Input"),
+        SYSTEM("System & Daemon"),
+        DEVICE("Hardware & Devices"),
+        DATA("Data & Schemas")
     }
 
     /**

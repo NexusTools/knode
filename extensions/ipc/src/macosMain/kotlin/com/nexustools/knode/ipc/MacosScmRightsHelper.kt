@@ -85,7 +85,7 @@ internal object MacosScmRightsHelper {
             cmsg.pointed.cmsg_type = SCM_RIGHTS
             cmsg.pointed.cmsg_len = (CMSG_HDR_ALIGNED + FD_DATA_SIZE).convert()
 
-            val fdPtr = (cmsgBuf + CMSG_HDR_ALIGNED).reinterpret<IntVar>()
+            val fdPtr = (cmsgBuf + CMSG_HDR_ALIGNED)!!.reinterpret<IntVar>()
             fdPtr.pointed.value = fdToSend
 
             val msg = alloc<msghdr>()
@@ -143,15 +143,15 @@ internal object MacosScmRightsHelper {
                 val ctrlLen = msg.msg_controllen.toInt()
                 var pos = 0
                 while (pos + sizeOf<cmsghdr>().toInt() <= ctrlLen) {
-                    val hdr = (cmsgBuf + pos).reinterpret<cmsghdr>()
+                    val hdr = (cmsgBuf + pos)!!.reinterpret<cmsghdr>()
                     val cLen = hdr.pointed.cmsg_len.toInt()
                     if (cLen < CMSG_HDR_ALIGNED || pos + cLen > ctrlLen) break
                     if (hdr.pointed.cmsg_level == SOL_SOCKET && hdr.pointed.cmsg_type == SCM_RIGHTS) {
                         val payloadBytes = cLen - CMSG_HDR_ALIGNED
                         val fdCount = payloadBytes / FD_DATA_SIZE
-                        val fdArray = (cmsgBuf + pos + CMSG_HDR_ALIGNED).reinterpret<IntVar>()
+                        val fdArray = (cmsgBuf + pos + CMSG_HDR_ALIGNED)!!.reinterpret<IntVar>()
                         for (i in 0 until fdCount) {
-                            val rfd = (fdArray + i).pointed.value
+                            val rfd = (fdArray + i)!!.pointed.value
                             if (rfd >= 0) {
                                 MacosUnixSocketSupport.setCloseOnExec(rfd)
                                 receivedFdsOut.add(rfd)

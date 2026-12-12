@@ -3,6 +3,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
     alias(libs.plugins.androidMultiplatformLibrary)
+    id("com.nexustools.knode.jest")
 }
 
 kotlin {
@@ -17,7 +18,12 @@ kotlin {
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+        }
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_11
@@ -28,7 +34,6 @@ kotlin {
     iosSimulatorArm64()
 
     macosArm64()
-    macosX64()
 
     mingwX64()
     linuxX64()
@@ -82,10 +87,6 @@ kotlin {
             dependsOn(macosMain)
         }
 
-        val macosX64Main by getting {
-            dependsOn(macosMain)
-        }
-
         val linuxMain = maybeCreate("linuxMain").apply {
             dependsOn(nativeMain)
         }
@@ -106,70 +107,70 @@ kotlin {
             dependsOn(mingwMain)
         }
 
-        val commonTest by getting {
+        val commonJest = maybeCreate("commonJest").apply {
             dependencies {
-                implementation(libs.kotlin.test)
+                implementation(project(":jest:core"))
             }
         }
 
-        val jvmTest by getting {
-            dependsOn(commonTest)
+        val jvmJest = maybeCreate("jvmJest").apply {
+            dependsOn(commonJest)
         }
 
-        val androidHostTest by getting {
-            dependsOn(commonTest)
+        val androidJest = maybeCreate("androidJest").apply {
+            dependsOn(commonJest)
         }
 
-        val nativeTest = maybeCreate("nativeTest").apply {
-            dependsOn(commonTest)
+        val nativeJest = maybeCreate("nativeJest").apply {
+            dependsOn(commonJest)
         }
 
-        val appleTest = maybeCreate("appleTest").apply {
-            dependsOn(nativeTest)
+        val appleJest = maybeCreate("appleJest").apply {
+            dependsOn(nativeJest)
         }
 
-        val iosTest = maybeCreate("iosTest").apply {
-            dependsOn(appleTest)
+        val iosJest = maybeCreate("iosJest").apply {
+            dependsOn(appleJest)
         }
 
-        val iosArm64Test by getting {
-            dependsOn(iosTest)
+        val iosArm64Jest = maybeCreate("iosArm64Jest").apply {
+            dependsOn(iosJest)
         }
 
-        val iosSimulatorArm64Test by getting {
-            dependsOn(iosTest)
+        val iosSimulatorArm64Jest = maybeCreate("iosSimulatorArm64Jest").apply {
+            dependsOn(iosJest)
         }
 
-        val macosTest = maybeCreate("macosTest").apply {
-            dependsOn(appleTest)
+        val macosJest = maybeCreate("macosJest").apply {
+            dependsOn(appleJest)
         }
 
-        val macosArm64Test by getting {
-            dependsOn(macosTest)
+        val macosArm64Jest = maybeCreate("macosArm64Jest").apply {
+            dependsOn(macosJest)
         }
 
-        val macosX64Test by getting {
-            dependsOn(macosTest)
+        val linuxJest = maybeCreate("linuxJest").apply {
+            dependsOn(nativeJest)
         }
 
-        val linuxTest = maybeCreate("linuxTest").apply {
-            dependsOn(nativeTest)
+        val linuxX64Jest = maybeCreate("linuxX64Jest").apply {
+            dependsOn(linuxJest)
         }
 
-        val linuxX64Test by getting {
-            dependsOn(linuxTest)
+        val linuxArm64Jest = maybeCreate("linuxArm64Jest").apply {
+            dependsOn(linuxJest)
         }
 
-        val linuxArm64Test by getting {
-            dependsOn(linuxTest)
+        val mingwJest = maybeCreate("mingwJest").apply {
+            dependsOn(nativeJest)
         }
 
-        val mingwTest = maybeCreate("mingwTest").apply {
-            dependsOn(nativeTest)
-        }
-
-        val mingwX64Test by getting {
-            dependsOn(mingwTest)
+        val mingwX64Jest = maybeCreate("mingwX64Jest").apply {
+            dependsOn(mingwJest)
         }
     }
+}
+
+kjest {
+    timeoutMs.set(120_000L)
 }

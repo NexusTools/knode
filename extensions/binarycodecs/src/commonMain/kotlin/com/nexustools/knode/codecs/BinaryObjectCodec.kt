@@ -409,7 +409,7 @@ object BinaryObjectCodec {
             val map = LinkedHashMap<String, BinaryValue>()
             if (pos < text.length && text[pos] == '}') {
                 pos++
-                return BinaryValue.ofMap(map)
+                return BinaryValue.ofObject(map)
             }
             while (pos < text.length) {
                 skipWs()
@@ -431,7 +431,7 @@ object BinaryObjectCodec {
                 }
                 if (pos < text.length && text[pos] == '}') {
                     pos++
-                    return BinaryValue.ofMap(map)
+                    return BinaryValue.ofObject(map)
                 }
                 throw IllegalArgumentException("Expected ',' or '}' at index $pos")
             }

@@ -14,6 +14,7 @@ import com.nexustools.knode.model.KNodeSocketAddress
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.runtime.knodeBlockingIoDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -28,7 +29,7 @@ open class DgramSocket internal constructor(
     private val options: KNodeDgramOptions
 ) : KNodeEventEmitter(), KNodeDgramSocket {
     private val lock = KNodePlatformLock()
-    private val ioScope = CoroutineScope(SupervisorJob() + knodeBlockingIoDispatcher)
+    private val ioScope = CoroutineScope(SupervisorJob() + knodeBlockingIoDispatcher + CoroutineExceptionHandler { _, _ -> })
     private val loop = KNodeEventLoop.current()
     private var handle: DgramSocketHandle? = null
     private var boundFlag = false
@@ -70,8 +71,13 @@ open class DgramSocket internal constructor(
                 }
             } catch (err: Throwable) {
                 loop.dispatchCallback {
-                    emit("error", err)
-                    resolvers.reject(err)
+                    try {
+                        if (listenerCount("error") > 0) {
+                            emit("error", err)
+                        }
+                    } finally {
+                        resolvers.reject(err)
+                    }
                 }
             }
             loop.hook.wakeUp()
@@ -109,8 +115,13 @@ open class DgramSocket internal constructor(
                 loop.dispatchCallback { resolvers.resolve(sent) }
             } catch (err: Throwable) {
                 loop.dispatchCallback {
-                    emit("error", err)
-                    resolvers.reject(err)
+                    try {
+                        if (listenerCount("error") > 0) {
+                            emit("error", err)
+                        }
+                    } finally {
+                        resolvers.reject(err)
+                    }
                 }
             }
             loop.hook.wakeUp()
@@ -259,7 +270,9 @@ open class DgramSocket internal constructor(
                 onError = { err ->
                     if (!lock.withLock { closedFlag }) {
                         loop.dispatchCallback {
-                            emit("error", err)
+                            if (listenerCount("error") > 0) {
+                                emit("error", err)
+                            }
                         }
                         loop.hook.wakeUp()
                     }

@@ -3,11 +3,11 @@ package com.nexustools.knode.runtime
 actual object KNodeDynamicLibraryLoader {
     private var loaderHook: KNodeNativeLibraryLoaderHook? = null
 
-    internal fun registerNativeLoader(hook: KNodeNativeLibraryLoaderHook) {
+    fun registerNativeLoader(hook: KNodeNativeLibraryLoaderHook) {
         loaderHook = hook
     }
 
-    internal fun clearNativeLoader() {
+    fun clearNativeLoader() {
         loaderHook = null
     }
 

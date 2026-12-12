@@ -19,8 +19,21 @@ import com.nexustools.knode.promise.KNodePromise
 internal class BasePlatformFetchModule : KNodeFetchModule {
     override fun createHeaders(init: Map<String, String>): KNodeFetchHeaders = FetchHeaders(init)
 
-    override fun fetch(url: String, init: KNodeFetchRequestInit): KNodePromise<KNodeFetchResponse> =
-        executeFetch(
+    override fun fetch(url: String, init: KNodeFetchRequestInit): KNodePromise<KNodeFetchResponse> {
+        val loop = KNodeEventLoop.current()
+        KNodeFetchRequestInit.invalidCacheModeException(init.cache)?.let { err ->
+            return KNodePromise.reject(err, loop)
+        }
+        if (init.cache == KNodeFetchRequestInit.CACHE_ONLY_IF_CACHED) {
+            return KNodePromise.reject(
+                KNodeException(
+                    message = "Fetch request with cache='only-if-cached' cannot hit network without an HTTP cache",
+                    code = "ERR_FETCH_ONLY_IF_CACHED"
+                ),
+                loop
+            )
+        }
+        return executeFetch(
             currentUrl = url,
             method = init.method.uppercase(),
             headers = init.headers,
@@ -30,6 +43,7 @@ internal class BasePlatformFetchModule : KNodeFetchModule {
             redirectsRemaining = 20,
             initSignal = init.signal
         )
+    }
 
     private fun executeFetch(
         currentUrl: String,
@@ -142,11 +156,12 @@ internal class BasePlatformFetchModule : KNodeFetchModule {
             }
         }
 
-        if (body != null && body.length > 0 && method != "GET" && method != "HEAD") {
+        val endPromise = if (body != null && body.length > 0 && method != "GET" && method != "HEAD") {
             req.end(body)
         } else {
             req.end()
         }
+        endPromise.then(onFulfilled = {}, onRejected = {})
         return resolvers.promise
     }
 

@@ -702,7 +702,8 @@ internal actual object WebPlatformBridge {
         headers: Map<String, String>,
         body: KNodeBuffer?,
         redirect: String,
-        signal: KNodeAbortSignal?
+        signal: KNodeAbortSignal?,
+        cache: String
     ): KNodePromise<JsAny> {
         if (!wHasFetch()) {
             return KNodePromise.reject(KNodeUnsupportedCapabilityException("fetch is unavailable in this environment"))
@@ -716,6 +717,7 @@ internal actual object WebPlatformBridge {
             wSetProp(init, "body", toUint8Array(body))
         }
         wSetProp(init, "redirect", wFromString(redirect))
+        wSetProp(init, "cache", wFromString(cache))
         var abortDisp: KNodeDisposable? = null
         if (signal != null) {
             val ac = construct0(wGlobalThis(), "AbortController")

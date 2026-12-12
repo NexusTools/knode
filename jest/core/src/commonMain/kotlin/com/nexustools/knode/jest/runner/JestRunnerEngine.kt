@@ -15,6 +15,7 @@ import com.nexustools.knode.jest.mock.JestController
 import com.nexustools.knode.jest.reporter.JestConsoleReporter
 import com.nexustools.knode.jest.reporter.JestHtmlReporter
 import com.nexustools.knode.jest.reporter.JestJsonReporter
+import com.nexustools.knode.jest.reporter.JestJUnitXmlReporter
 import com.nexustools.knode.jest.reporter.JestReporter
 import com.nexustools.knode.jest.reporter.JestTeamCityReporter
 import com.nexustools.knode.jest.snapshot.SnapshotManager
@@ -51,6 +52,13 @@ class JestRunnerEngine(
 ) {
     private val clockHook = KNodeEventLoop.default.hook
     private val stateLock = KNodePlatformLock()
+
+    private fun activeEnvironments(): List<JestEnvironment> {
+        val global = JestEnvironmentRegistry.all()
+        if (global.isEmpty()) return environments
+        if (environments.isEmpty()) return global
+        return (environments + global).distinct()
+    }
 
     suspend fun run(suites: List<JestSuiteNode> = JestSuiteRegistry.all()): JestRunReport {
         val startMs = clockHook.currentTimeMillis()
@@ -93,9 +101,10 @@ class JestRunnerEngine(
         for (rootSuite in orderedSuites) {
             jestController.resetRunnerOverrides()
             notifySuiteStart(rootSuite)
+            val suiteEnvs = activeEnvironments()
             val suiteOutcomes = mutableListOf<JestTestOutcome>()
             try {
-                for (env in environments) {
+                for (env in suiteEnvs) {
                     env.setupSuite(rootSuite)
                 }
                 executeSuiteNode(
@@ -121,7 +130,7 @@ class JestRunnerEngine(
                     isBailed = { bailedOut }
                 )
             } finally {
-                for (env in environments.asReversed()) {
+                for (env in suiteEnvs.asReversed()) {
                     env.teardownSuite(rootSuite)
                 }
                 jestController.fakeTimers.useRealTimers()
@@ -374,10 +383,11 @@ class JestRunnerEngine(
             node.resolveRetryTimes(),
             jestController.configuredRetryCount
         )
+        val resolvedNodeDefault = node.resolveDefaultTimeoutMs(-1L).takeIf { it > 0L }
         val effectiveTimeoutMs = when {
             test.timeoutMs != 5000L -> test.timeoutMs
-            node.defaultTimeoutMs != null -> node.defaultTimeoutMs!!
             jestController.configuredTimeoutMs != null -> jestController.configuredTimeoutMs!!
+            resolvedNodeDefault != null -> maxOf(resolvedNodeDefault, config.timeoutMs)
             else -> config.timeoutMs
         }
 
@@ -461,7 +471,8 @@ class JestRunnerEngine(
                     }
                     try {
                         JestTestContext.withActive(testContext) {
-                            for (env in environments) {
+                            val testEnvs = activeEnvironments()
+                            for (env in testEnvs) {
                                 env.setupTest(testContext)
                             }
                             try {
@@ -530,7 +541,7 @@ class JestRunnerEngine(
                                     startNanos = attemptStartNanos,
                                     failureError = failureError
                                 )
-                                for (env in environments.asReversed()) {
+                                for (env in testEnvs.asReversed()) {
                                     env.teardownTest(testContext, provisionalOutcome)
                                 }
                             }
@@ -713,6 +724,12 @@ class JestRunnerEngine(
             args: Array<String> = emptyArray(),
             suites: List<JestSuiteNode> = JestSuiteRegistry.all()
         ) {
+            if (JestPlatformRuntime.shouldDeferMainExecution()) {
+                for (suite in suites) {
+                    JestSuiteRegistry.register(suite)
+                }
+                return
+            }
             val resolvedArgs = JestPlatformRuntime.readArgs(args)
             val config = JestRunConfig.fromArgs(resolvedArgs)
             val reporters = buildReporters(config)
@@ -744,6 +761,14 @@ class JestRunnerEngine(
             if (config.html) {
                 val htmlPath = config.outputFile?.takeIf { !config.json } ?: "build/reports/kjest/index.html"
                 list.add(JestHtmlReporter(outputFile = htmlPath))
+            }
+            if (!config.junitXmlOutputPath.isNullOrBlank() || !config.junitXmlPerSuiteDir.isNullOrBlank()) {
+                list.add(
+                    JestJUnitXmlReporter(
+                        outputFile = config.junitXmlOutputPath,
+                        perSuiteOutputDir = config.junitXmlPerSuiteDir
+                    )
+                )
             }
             return list
         }

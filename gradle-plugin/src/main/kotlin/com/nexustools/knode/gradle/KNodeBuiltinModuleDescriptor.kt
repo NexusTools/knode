@@ -23,7 +23,7 @@ enum class KNodeBuiltinModuleDescriptor(
         sharedLibStem = "knode-mod-fs",
         nativeRegisterSymbol = "knode_mod_fs_register",
         providerFqn = "com.nexustools.knode.modules.fs.KNodeFsModuleProvider",
-        directModuleDependencies = listOf("stream", "os", "path")
+        directModuleDependencies = listOf("stream")
     ),
     PATH(
         moduleIdName = "PATH",

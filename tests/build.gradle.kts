@@ -24,7 +24,12 @@ kotlin {
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
-        withHostTest {}
+        withHostTestBuilder {
+            sourceSetTreeName = "jest"
+        }.configure {
+            isIncludeAndroidResources = true
+            isReturnDefaultValues = true
+        }
 
         compilerOptions {
             jvmTarget = JvmTarget.JVM_11
@@ -35,7 +40,6 @@ kotlin {
     iosSimulatorArm64()
 
     macosArm64()
-    macosX64()
 
     mingwX64 {
         binaries.all {
@@ -95,71 +99,110 @@ kotlin {
             api(project(":common"))
             implementation(libs.kotlinx.coroutines.core)
         }
-        commonTest.dependencies {
-            implementation(project(":jest:core"))
-            implementation(project(":common"))
-            implementation(libs.kotlinx.coroutines.core)
-            implementation(project(":modules:assert"))
-            implementation(project(":modules:async-hooks"))
-            implementation(project(":modules:child-process"))
-            implementation(project(":modules:cluster"))
-            implementation(project(":modules:console"))
-            implementation(project(":modules:crypto"))
-            implementation(project(":modules:dgram"))
-            implementation(project(":modules:diagnostics-channel"))
-            implementation(project(":modules:dns"))
-            implementation(project(":modules:fetch"))
-            implementation(project(":modules:fs"))
-            implementation(project(":modules:http"))
-            implementation(project(":modules:http2"))
-            implementation(project(":modules:https"))
-            implementation(project(":modules:inspector"))
-            implementation(project(":modules:module"))
-            implementation(project(":modules:net"))
-            implementation(project(":modules:os"))
-            implementation(project(":modules:path"))
-            implementation(project(":modules:perf-hooks"))
-            implementation(project(":modules:punycode"))
-            implementation(project(":modules:querystring"))
-            implementation(project(":modules:readline"))
-            implementation(project(":modules:stream"))
-            implementation(project(":modules:string-decoder"))
-            implementation(project(":modules:timers"))
-            implementation(project(":modules:tls"))
-            implementation(project(":modules:tty"))
-            implementation(project(":modules:url"))
-            implementation(project(":modules:util"))
-            implementation(project(":modules:v8"))
-            implementation(project(":modules:vm"))
-            implementation(project(":modules:webstreams"))
-            implementation(project(":modules:worker-threads"))
-            implementation(project(":modules:zlib"))
+        val commonJest = maybeCreate("commonJest").apply {
+            dependencies {
+                implementation(project(":jest:core"))
+                implementation(project(":common"))
+                implementation(libs.kotlinx.coroutines.core)
+                implementation(project(":modules:assert"))
+                implementation(project(":modules:async-hooks"))
+                implementation(project(":modules:child-process"))
+                implementation(project(":modules:cluster"))
+                implementation(project(":modules:console"))
+                implementation(project(":modules:crypto"))
+                implementation(project(":modules:dgram"))
+                implementation(project(":modules:diagnostics-channel"))
+                implementation(project(":modules:dns"))
+                implementation(project(":modules:fetch"))
+                implementation(project(":modules:fs"))
+                implementation(project(":modules:http"))
+                implementation(project(":modules:http2"))
+                implementation(project(":modules:https"))
+                implementation(project(":modules:inspector"))
+                implementation(project(":modules:module"))
+                implementation(project(":modules:net"))
+                implementation(project(":modules:os"))
+                implementation(project(":modules:path"))
+                implementation(project(":modules:perf-hooks"))
+                implementation(project(":modules:punycode"))
+                implementation(project(":modules:querystring"))
+                implementation(project(":modules:readline"))
+                implementation(project(":modules:stream"))
+                implementation(project(":modules:string-decoder"))
+                implementation(project(":modules:timers"))
+                implementation(project(":modules:tls"))
+                implementation(project(":modules:tty"))
+                implementation(project(":modules:url"))
+                implementation(project(":modules:util"))
+                implementation(project(":modules:v8"))
+                implementation(project(":modules:vm"))
+                implementation(project(":modules:webstreams"))
+                implementation(project(":modules:worker-threads"))
+                implementation(project(":modules:zlib"))
+            }
         }
-        named("jvmTest").dependencies {
-            implementation(project(":system"))
-            implementation(project(":jvm"))
-            implementation(project(":desktop"))
+        maybeCreate("jvmJest").apply {
+            dependsOn(commonJest)
+            dependencies {
+                implementation(project(":system"))
+                implementation(project(":jvm"))
+                implementation(project(":desktop"))
+            }
         }
-        named("androidHostTest").dependencies {
-            implementation(project(":system"))
-            implementation(project(":jvm"))
-            implementation(project(":mobile"))
+        maybeCreate("androidJest").apply {
+            dependsOn(commonJest)
+            dependencies {
+                implementation(project(":system"))
+                implementation(project(":jvm"))
+                implementation(project(":mobile"))
+            }
         }
-        named("nativeTest").dependencies {
-            implementation(project(":system"))
+        val nativeJest = maybeCreate("nativeJest").apply {
+            dependsOn(commonJest)
+            dependencies {
+                implementation(project(":system"))
+            }
         }
-        named("nativeDesktopTest").dependencies {
-            implementation(project(":desktop"))
+        val nativeDesktopJest = maybeCreate("nativeDesktopJest").apply {
+            dependsOn(nativeJest)
+            dependencies {
+                implementation(project(":desktop"))
+            }
         }
-        named("appleTest").dependencies {
-            implementation(project(":apple"))
+        maybeCreate("mingwJest").apply {
+            dependsOn(nativeDesktopJest)
         }
-        named("iosTest").dependencies {
-            implementation(project(":mobile"))
+        maybeCreate("linuxJest").apply {
+            dependsOn(nativeDesktopJest)
         }
-        named("jsAndWasmTest").dependencies {
-            implementation(project(":web"))
-            implementation(project(":nodejs"))
+        val appleJest = maybeCreate("appleJest").apply {
+            dependsOn(nativeJest)
+            dependencies {
+                implementation(project(":apple"))
+            }
+        }
+        maybeCreate("macosJest").apply {
+            dependsOn(appleJest)
+            dependsOn(nativeDesktopJest)
+        }
+        maybeCreate("iosJest").apply {
+            dependsOn(appleJest)
+            dependencies {
+                implementation(project(":mobile"))
+            }
+        }
+        val jsAndWasmJest = maybeCreate("jsAndWasmJest").apply {
+            dependsOn(commonJest)
+            dependencies {
+                implementation(project(":web"))
+                implementation(project(":nodejs"))
+            }
+        }
+        maybeCreate("jsJest").apply {
+            dependsOn(jsAndWasmJest)
+        }
+        maybeCreate("wasmJsJest").apply {
+            dependsOn(jsAndWasmJest)
         }
     }
 }

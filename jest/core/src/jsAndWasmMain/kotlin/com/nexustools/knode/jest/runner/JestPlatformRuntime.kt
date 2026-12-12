@@ -108,4 +108,6 @@ internal actual object JestPlatformRuntime {
             nowMsFn = { controller.now().toDouble() },
             perfNowFn = { controller.performanceNow() }
         )
+
+    actual fun shouldDeferMainExecution(): Boolean = JestJsPlatformBridge.shouldDeferMainExecution()
 }

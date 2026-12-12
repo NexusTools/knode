@@ -25,4 +25,5 @@ internal expect object JestPlatformRuntime {
     fun getActiveTestContext(): Any?
     fun setActiveTestContext(context: Any?)
     fun tryPatchGlobalFakeTimers(controller: FakeTimersController): (() -> Unit)?
+    fun shouldDeferMainExecution(): Boolean
 }

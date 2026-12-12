@@ -1,1 +1,2 @@
 com.nexustools.knode.gradle.spi.KNodeBuiltinExtensionsContributor
+com.nexustools.knode.gradle.spi.KNodeSchemaExtensionContributor

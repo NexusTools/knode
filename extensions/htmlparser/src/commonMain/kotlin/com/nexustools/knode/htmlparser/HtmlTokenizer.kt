@@ -33,6 +33,7 @@ class HtmlTokenizer internal constructor(
     private var activeChunk: String? = null
     private var activePos: Int = 0
     private var globalIndex: Int = 0
+    private var lastCharWasCr: Boolean = false
 
     // Token buffers (strictly bounded to active token slice / current chunk)
     private var tokenStartIndex: Int = 0
@@ -140,6 +141,7 @@ class HtmlTokenizer internal constructor(
         activeChunk = null
         activePos = 0
         globalIndex = 0
+        lastCharWasCr = false
         tokenStartIndex = 0
         nameBuffer.clear()
         textBuffer.clear()
@@ -166,6 +168,9 @@ class HtmlTokenizer internal constructor(
         decodeEntities = newOptions.decodeEntities
         recognizeCdata = newOptions.recognizeCDATA
     }
+
+    internal val isForeignMode: Boolean
+        get() = foreignMode
 
     internal fun setForeignMode(enabled: Boolean) {
         foreignMode = enabled
@@ -197,7 +202,16 @@ class HtmlTokenizer internal constructor(
             }
 
             while (running && activePos < chunk.length) {
-                stepChar(chunk[activePos])
+                val rawChar = chunk[activePos]
+                if (lastCharWasCr && rawChar == '\n') {
+                    lastCharWasCr = false
+                    activePos++
+                    globalIndex++
+                    continue
+                }
+                lastCharWasCr = false
+                val normalized = if (rawChar == '\r') '\n' else rawChar
+                stepChar(normalized)
             }
 
             if (activePos >= chunk.length) {
@@ -209,8 +223,10 @@ class HtmlTokenizer internal constructor(
     }
 
     private fun consume() {
+        val raw = activeChunk?.getOrNull(activePos)
         activePos++
         globalIndex++
+        lastCharWasCr = (raw == '\r')
     }
 
     private fun stepChar(c: Char) {
@@ -286,10 +302,19 @@ class HtmlTokenizer internal constructor(
                 consume()
             }
             c == '?' -> {
-                piBuffer.clear()
-                piBuffer.append('?')
-                piSawQuestion = false
-                state = HtmlTokenizerState.IN_PROCESSING_INSTRUCTION
+                if (!xmlMode) {
+                    // WHATWG §13.2.5.10: '<?' in HTML mode enters bogus comment state keeping leading '?'
+                    textBuffer.clear()
+                    textBuffer.append('?')
+                    textSegmentStart = tokenStartIndex
+                    commentStartedEmitting = false
+                    state = HtmlTokenizerState.IN_SPECIAL_COMMENT
+                } else {
+                    piBuffer.clear()
+                    piBuffer.append('?')
+                    piSawQuestion = false
+                    state = HtmlTokenizerState.IN_PROCESSING_INSTRUCTION
+                }
                 consume()
             }
             c == '<' -> {
@@ -649,9 +674,12 @@ class HtmlTokenizer internal constructor(
                     cdataMatchIndex = 0
                     state = HtmlTokenizerState.BEFORE_CDATA
                 } else {
-                    declBuffer.clear()
-                    declBuffer.append('[')
-                    state = HtmlTokenizerState.IN_DECLARATION
+                    // WHATWG §13.2.5.41: '<![CDATA[...]]>' outside foreign content emits a bogus comment
+                    textBuffer.clear()
+                    textBuffer.append('[')
+                    textSegmentStart = tokenStartIndex
+                    commentStartedEmitting = false
+                    state = HtmlTokenizerState.IN_SPECIAL_COMMENT
                 }
                 consume()
             }

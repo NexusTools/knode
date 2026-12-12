@@ -30,6 +30,8 @@ object KJestCliOptionsParser {
                 "--testPathPattern",
                 "--outputFile",
                 "--snapshotDir",
+                "--junitXml",
+                "--junitXmlDir",
                 "--testTimeout",
                 "--maxWorkers", "-w",
                 "--seed" -> {
@@ -70,6 +72,8 @@ object KJestCliOptionsParser {
           -w, --maxWorkers <n>            Maximum concurrent test workers
               --testTimeout <ms>          Default timeout per test in milliseconds
               --snapshotDir <path>        Override snapshot output directory
+              --junitXml <path>           Write combined JUnit XML report to file
+              --junitXmlDir <dir>         Write per-suite JUnit XML files (TEST-*.xml) to directory
               --randomize                 Randomize suite and test execution order
               --seed <long>               Seed for randomized execution order
               --colors / --no-color       Enable or disable ANSI color output

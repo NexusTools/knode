@@ -286,7 +286,17 @@ open class TLSSocket(
             emit("connect")
             emit("secureConnect")
             startReadLoop()
-            flushPendingWrites(loop)
+            val shouldFlush = socketLock.withLock {
+                if (!destroyedFlag && transport != null && !writingActive && pendingWrites.isNotEmpty()) {
+                    writingActive = true
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldFlush) {
+                flushPendingWrites(loop)
+            }
         }
     }
 

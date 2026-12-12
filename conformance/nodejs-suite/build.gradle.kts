@@ -19,8 +19,10 @@ kotlin {
             api(project(":jest:core"))
             implementation(libs.kotlinx.coroutines.core)
         }
-        jvmTest.dependencies {
-            implementation(project(":jest:core"))
+        val jvmJest = maybeCreate("jvmJest").apply {
+            dependencies {
+                implementation(project(":jest:core"))
+            }
         }
     }
 }
@@ -52,52 +54,6 @@ val syncNodejsSuiteConfig = tasks.register("syncNodejsSuiteConfig") {
     }
 }
 
-afterEvaluate {
-    tasks.findByName("kjestJvmTest")?.dependsOn(syncNodejsSuiteConfig)
-}
-
-val jvmTestComp = kotlin.jvm().compilations["test"]
-
-tasks.register<JavaExec>("runNodejsTier1Conformance") {
-    group = "verification"
-    description = "Executes all Tier 1 upstream Node.js conformance suites against NJS + knode"
-    mainClass.set("com.nexustools.knode.jest.generated.GeneratedKJestMainKt")
-    classpath = files(jvmTestComp.output.allOutputs, jvmTestComp.runtimeDependencyFiles)
-    workingDir = projectDir
-    systemProperty("knode.nodejs.tier", "tier1")
-    providers.gradleProperty("knode.njs.executable").orNull?.let {
-        systemProperty("knode.njs.executable", it)
-    }
-    providers.gradleProperty("knode.nodejs.testRoot").orNull?.let {
-        systemProperty("knode.nodejs.testRoot", it)
-    }
-    providers.gradleProperty("knode.nodejs.workers").orNull?.let {
-        systemProperty("knode.nodejs.workers", it)
-    }
-    providers.gradleProperty("knode.nodejs.baseline").orNull?.let {
-        systemProperty("knode.nodejs.baseline", it)
-    }
-    dependsOn("compileTestKotlinJvm")
-}
-
-tasks.register<JavaExec>("runNodejsAllConformance") {
-    group = "verification"
-    description = "Executes Tier 1 + Tier 2 upstream Node.js conformance suites and classifies Tier 3 ABI_EXTERNAL"
-    mainClass.set("com.nexustools.knode.jest.generated.GeneratedKJestMainKt")
-    classpath = files(jvmTestComp.output.allOutputs, jvmTestComp.runtimeDependencyFiles)
-    workingDir = projectDir
-    systemProperty("knode.nodejs.tier", "all")
-    providers.gradleProperty("knode.njs.executable").orNull?.let {
-        systemProperty("knode.njs.executable", it)
-    }
-    providers.gradleProperty("knode.nodejs.testRoot").orNull?.let {
-        systemProperty("knode.nodejs.testRoot", it)
-    }
-    providers.gradleProperty("knode.nodejs.workers").orNull?.let {
-        systemProperty("knode.nodejs.workers", it)
-    }
-    providers.gradleProperty("knode.nodejs.baseline").orNull?.let {
-        systemProperty("knode.nodejs.baseline", it)
-    }
-    dependsOn("compileTestKotlinJvm")
+tasks.matching { it.name == "jestJvm" }.configureEach {
+    dependsOn(syncNodejsSuiteConfig)
 }
