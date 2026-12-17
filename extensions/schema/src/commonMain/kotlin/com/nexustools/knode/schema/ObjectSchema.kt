@@ -14,13 +14,13 @@ data class ObjectSchema(
     val reactiveRules: List<SchemaReactiveRule> = emptyList(),
     val version: Int = 1
 ) {
-    val nodesByKey: Map<String, SchemaNode> by lazy {
+    val nodesByKey: Map<String, SchemaNode> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val map = LinkedHashMap<String, SchemaNode>()
         collectNodes(nodes, map)
         map
     }
 
-    val fieldsByKey: Map<String, SchemaFieldSpec> by lazy {
+    val fieldsByKey: Map<String, SchemaFieldSpec> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val map = LinkedHashMap<String, SchemaFieldSpec>()
         collectFields(nodes, map)
         map

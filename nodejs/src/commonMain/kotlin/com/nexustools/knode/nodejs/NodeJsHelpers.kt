@@ -2,8 +2,6 @@
 
 package com.nexustools.knode.nodejs
 
-import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.events.KNodeAbortSignal
@@ -12,6 +10,8 @@ import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeFsDirent
 import com.nexustools.knode.model.KNodeFsStats
 import com.nexustools.knode.model.KNodeSocketAddress
+import kotlin.js.ExperimentalWasmJsInterop
+import kotlin.js.JsAny
 
 internal class NodeJsOpaqueHandle(val raw: JsAny)
 
@@ -19,115 +19,172 @@ internal object NodeJsHelpers {
     fun activeEventLoop(): KNodeEventLoop? =
         KNodeEventLoop.currentOrNull()?.takeIf { it.isRunning }
 
-    fun toJsValue(value: Any?): JsAny? = when (value) {
+    private class IdentityPair(val kt: Any, val js: JsAny)
+    private class JsIdentityPair(val js: JsAny, val kt: Any)
+
+    fun toJsValue(value: Any?, longAsBigInt: Boolean = false): JsAny? =
+        toJsValueInternal(value, longAsBigInt, null)
+
+    private fun toJsValueInternal(
+        value: Any?,
+        longAsBigInt: Boolean,
+        seen: MutableList<IdentityPair>?
+    ): JsAny? = when (value) {
         null -> null
         is NodeJsOpaqueHandle -> value.raw
-        is String -> NodeJsModuleBridge.fromString(value)
-        is Boolean -> NodeJsModuleBridge.fromBoolean(value)
-        is Int -> NodeJsModuleBridge.fromInt(value)
-        is Double -> NodeJsModuleBridge.fromDouble(value)
-        is Float -> NodeJsModuleBridge.fromDouble(value.toDouble())
-        is Long -> NodeJsModuleBridge.fromDouble(value.toDouble())
-        is Short -> NodeJsModuleBridge.fromInt(value.toInt())
-        is Byte -> NodeJsModuleBridge.fromInt(value.toInt())
-        is KNodeBuffer -> NodeJsModuleBridge.toUint8Array(value)
-        is ByteArray -> NodeJsModuleBridge.bytesToUint8Array(value)
+        is String -> jsFromString(value)
+        is Boolean -> jsFromBoolean(value)
+        is Int -> jsFromInt(value)
+        is Double -> jsFromDouble(value)
+        is Float -> jsFromDouble(value.toDouble())
+        is Long -> if (longAsBigInt) jsBigInt(value.toString()) else jsFromDouble(value.toDouble())
+        is Short -> jsFromInt(value.toInt())
+        is Byte -> jsFromInt(value.toInt())
+        is KNodeBuffer -> kBufferToJsView(value)
+        is ByteArray -> bytesToJsView(value)
         is List<*> -> {
-            val arr = NodeJsModuleBridge.newArray()
-            for (item in value) NodeJsModuleBridge.arrayPush(arr, toJsValue(item))
+            val activeSeen = seen ?: mutableListOf()
+            for (entry in activeSeen) {
+                if (entry.kt === value) return entry.js
+            }
+            val arr = newJsArray()
+            activeSeen.add(IdentityPair(value, arr))
+            for (item in value) jsArrayPush(arr, toJsValueInternal(item, longAsBigInt, activeSeen))
             arr
         }
         is Map<*, *> -> {
-            val obj = NodeJsModuleBridge.newObject()
+            val activeSeen = seen ?: mutableListOf()
+            for (entry in activeSeen) {
+                if (entry.kt === value) return entry.js
+            }
+            val obj = newJsObject()
+            activeSeen.add(IdentityPair(value, obj))
             for (entry in value.entries) {
-                NodeJsModuleBridge.setProp(obj, entry.key.toString(), toJsValue(entry.value))
+                jsSetProp(obj, entry.key.toString(), toJsValueInternal(entry.value, longAsBigInt, activeSeen))
             }
             obj
         }
-        else -> NodeJsModuleBridge.fromString(value.toString())
+        else -> jsFromString(value.toString())
     }
 
     fun fromJsValue(raw: JsAny?): Any? {
-        if (raw == null || NodeJsModuleBridge.isNullOrUndefined(raw)) return null
-        return when (NodeJsModuleBridge.typeOf(raw)) {
-            "string" -> NodeJsModuleBridge.asString(raw)
-            "boolean" -> NodeJsModuleBridge.asBoolean(raw)
-            "number" -> NodeJsModuleBridge.asDouble(raw)
+        if (raw == null || jsIsNullOrUndefined(raw)) return null
+        return when (jsTypeOf(raw)) {
+            "string" -> jsAsString(raw)
+            "boolean" -> jsAsBoolean(raw)
+            "number" -> jsAsDouble(raw)
             else -> NodeJsOpaqueHandle(raw)
         }
     }
 
+    fun fromJsStructuredValue(raw: JsAny?): Any? =
+        fromJsStructuredValueInternal(raw, null)
+
+    private fun fromJsStructuredValueInternal(
+        raw: JsAny?,
+        seen: MutableList<JsIdentityPair>?
+    ): Any? {
+        if (raw == null || jsIsNullOrUndefined(raw)) return null
+        return when (jsTypeOf(raw)) {
+            "string" -> jsAsString(raw)
+            "boolean" -> jsAsBoolean(raw)
+            "number" -> {
+                val d = jsAsDouble(raw) ?: return null
+                val i = d.toInt()
+                if (d.isFinite() && i.toDouble() == d && (d != 0.0 || 1.0 / d > 0.0)) i else d
+            }
+            else -> when {
+                jsIsUint8Array(raw) -> jsViewToKBuffer(raw)
+                jsIsArray(raw) -> {
+                    val activeSeen = seen ?: mutableListOf()
+                    for (entry in activeSeen) {
+                        if (jsStrictEquals(entry.js, raw)) return entry.kt
+                    }
+                    val len = jsArrayLength(raw)
+                    val out = ArrayList<Any?>(len)
+                    activeSeen.add(JsIdentityPair(raw, out))
+                    for (i in 0 until len) {
+                        out.add(fromJsStructuredValueInternal(jsArrayGet(raw, i), activeSeen))
+                    }
+                    out
+                }
+                jsTypeOf(raw) == "object" -> {
+                    val activeSeen = seen ?: mutableListOf()
+                    for (entry in activeSeen) {
+                        if (jsStrictEquals(entry.js, raw)) return entry.kt
+                    }
+                    val out = linkedMapOf<String, Any?>()
+                    activeSeen.add(JsIdentityPair(raw, out))
+                    for (k in jsObjectKeys(raw)) {
+                        out[k] = fromJsStructuredValueInternal(jsGetProp(raw, k), activeSeen)
+                    }
+                    out
+                }
+                else -> NodeJsOpaqueHandle(raw)
+            }
+        }
+    }
+
     fun toJsStringArray(list: List<String>): JsAny {
-        val arr = NodeJsModuleBridge.newArray()
+        val arr = newJsArray()
         for (item in list) {
-            NodeJsModuleBridge.arrayPush(arr, NodeJsModuleBridge.fromString(item))
+            jsArrayPush(arr, jsFromString(item))
         }
         return arr
     }
 
     fun toJsStringArray(vararg items: String): JsAny {
-        val arr = NodeJsModuleBridge.newArray()
+        val arr = newJsArray()
         for (item in items) {
-            NodeJsModuleBridge.arrayPush(arr, NodeJsModuleBridge.fromString(item))
+            jsArrayPush(arr, jsFromString(item))
         }
         return arr
     }
 
-    fun toKotlinStringList(raw: JsAny?): List<String> {
-        if (raw == null || NodeJsModuleBridge.isNullOrUndefined(raw)) return emptyList()
-        val len = NodeJsModuleBridge.arrayLength(raw)
-        return List(len) { i ->
-            NodeJsModuleBridge.asString(NodeJsModuleBridge.arrayGet(raw, i)) ?: ""
-        }
-    }
+    fun toKotlinStringList(raw: JsAny?): List<String> = nodeToKotlinStringList(raw)
 
     fun toJsStringMap(map: Map<String, String>): JsAny {
-        val obj = NodeJsModuleBridge.newObject()
+        val obj = newJsObject()
         for ((k, v) in map) {
-            NodeJsModuleBridge.setProp(obj, k, NodeJsModuleBridge.fromString(v))
+            jsSetProp(obj, k, jsFromString(v))
         }
         return obj
     }
 
     fun toKotlinStringMap(raw: JsAny?): Map<String, String> {
-        if (raw == null || NodeJsModuleBridge.isNullOrUndefined(raw)) return emptyMap()
-        val keys = NodeJsModuleBridge.objectKeys(raw)
+        if (raw == null || jsIsNullOrUndefined(raw)) return emptyMap()
+        val keys = jsObjectKeys(raw)
         val out = linkedMapOf<String, String>()
         for (key in keys) {
-            val v = NodeJsModuleBridge.getProp(raw, key)
-            if (v != null && !NodeJsModuleBridge.isNullOrUndefined(v)) {
-                out[key] = NodeJsModuleBridge.asString(v) ?: ""
+            val v = jsGetProp(raw, key)
+            if (v != null && !jsIsNullOrUndefined(v)) {
+                out[key] = jsAsString(v) ?: ""
             }
         }
         return out
     }
 
     fun toKNodeBufferAny(raw: JsAny?): KNodeBuffer {
-        if (raw == null || NodeJsModuleBridge.isNullOrUndefined(raw)) return KNodeBuffer.EMPTY
-        if (NodeJsModuleBridge.isBufferOrUint8Array(raw)) {
-            return NodeJsModuleBridge.fromUint8Array(raw)
+        if (raw == null || jsIsNullOrUndefined(raw)) return KNodeBuffer.EMPTY
+        if (jsIsUint8Array(raw)) {
+            return jsViewToKBuffer(raw)
         }
-        val text = NodeJsModuleBridge.asString(raw) ?: return KNodeBuffer.EMPTY
+        val text = jsAsString(raw) ?: return KNodeBuffer.EMPTY
         return KNodeBuffer.from(text, KNodeBufferEncoding.UTF8)
     }
 
     fun emitterListenerDisposable(
-        emitter: JsAny,
+        emitter: NodeEventEmitterExternal,
         event: String,
         jsListener: JsAny
     ): KNodeDisposable {
-        NodeJsModuleBridge.call2(emitter, "on", NodeJsModuleBridge.fromString(event), jsListener)
+        emitter.on(event, jsListener)
         return object : KNodeDisposable {
             override var isDisposed: Boolean = false
             override fun dispose() {
                 if (!isDisposed) {
                     isDisposed = true
-                    NodeJsModuleBridge.call2(
-                        emitter,
-                        "off",
-                        NodeJsModuleBridge.fromString(event),
-                        jsListener
-                    )
+                    emitter.off(event, jsListener)
                 }
             }
         }
@@ -135,75 +192,49 @@ internal object NodeJsHelpers {
 
     fun attachAbortSignal(signal: KNodeAbortSignal?, onAbort: () -> Unit): Pair<JsAny?, KNodeDisposable?> {
         if (signal == null) return null to null
-        val g = NodeJsModuleBridge.globalThisObject()
-        val ac = NodeJsModuleBridge.construct0(g, "AbortController")
-        val jsSig = NodeJsModuleBridge.getProp(ac, "signal")
+        val ac = jsNewAbortController()
+        val jsSig = ac.signal
         if (signal.aborted) {
-            val reason = signal.reason?.let { NodeJsModuleBridge.toJsError(it) }
-            NodeJsModuleBridge.call1(ac, "abort", reason)
+            val reason = signal.reason
+            if (reason != null) ac.abort(toJsError(reason)) else ac.abort()
             onAbort()
             return jsSig to null
         }
         val disp = signal.addAbortListener { err ->
-            NodeJsModuleBridge.call1(ac, "abort", NodeJsModuleBridge.toJsError(err))
+            ac.abort(toJsError(err))
             onAbort()
         }
         return jsSig to disp
     }
 
-    fun mapStats(raw: JsAny): KNodeFsStats = KNodeFsStats(
-        isFile = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isFile")) ?: false,
-        isDirectory = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isDirectory")) ?: false,
-        isSymbolicLink = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isSymbolicLink")) ?: false,
-        isBlockDevice = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isBlockDevice")) ?: false,
-        isCharacterDevice = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isCharacterDevice")) ?: false,
-        isFifo = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isFIFO")) ?: false,
-        isSocket = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isSocket")) ?: false,
-        dev = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "dev"))?.toLong() ?: 0L,
-        mode = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "mode")) ?: 0,
-        nlink = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "nlink"))?.toLong() ?: 1L,
-        uid = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "uid")) ?: 0,
-        gid = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "gid")) ?: 0,
-        rdev = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "rdev"))?.toLong() ?: 0L,
-        size = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "size"))?.toLong() ?: 0L,
-        blksize = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "blksize"))?.toLong() ?: 4096L,
-        blocks = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "blocks"))?.toLong() ?: 0L,
-        atimeMs = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "atimeMs")) ?: 0.0,
-        mtimeMs = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "mtimeMs")) ?: 0.0,
-        ctimeMs = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "ctimeMs")) ?: 0.0,
-        birthtimeMs = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "birthtimeMs")) ?: 0.0
+    fun mapStats(raw: JsAny): KNodeFsStats = mapStatsFast(raw)
+
+    fun mapDirent(raw: NodeFsDirentExternal, fallbackParent: String): KNodeFsDirent = KNodeFsDirent(
+        name = raw.name ?: "",
+        parentPath = raw.parentPath ?: raw.path ?: fallbackParent,
+        isFile = raw.isFile(),
+        isDirectory = raw.isDirectory(),
+        isSymbolicLink = raw.isSymbolicLink(),
+        isBlockDevice = raw.isBlockDevice(),
+        isCharacterDevice = raw.isCharacterDevice(),
+        isFifo = raw.isFIFO(),
+        isSocket = raw.isSocket()
     )
 
-    fun mapDirent(raw: JsAny, fallbackParent: String): KNodeFsDirent {
-        val parentProp = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "parentPath"))
-            ?: NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "path"))
-            ?: fallbackParent
-        return KNodeFsDirent(
-            name = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "name")) ?: "",
-            parentPath = parentProp,
-            isFile = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isFile")) ?: false,
-            isDirectory = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isDirectory")) ?: false,
-            isSymbolicLink = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isSymbolicLink")) ?: false,
-            isBlockDevice = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isBlockDevice")) ?: false,
-            isCharacterDevice = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isCharacterDevice")) ?: false,
-            isFifo = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isFIFO")) ?: false,
-            isSocket = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isSocket")) ?: false
-        )
-    }
-
     fun mapSocketAddress(raw: JsAny?): KNodeSocketAddress? {
-        if (raw == null || NodeJsModuleBridge.isNullOrUndefined(raw)) return null
-        if (NodeJsModuleBridge.typeOf(raw) == "string") {
+        if (raw == null || jsIsNullOrUndefined(raw)) return null
+        if (jsTypeOf(raw) == "string") {
             return KNodeSocketAddress(
-                address = NodeJsModuleBridge.asString(raw) ?: "",
+                address = jsAsString(raw) ?: "",
                 family = "unix",
                 port = 0
             )
         }
+        val addr = castJsAny<NodeSocketAddressExternal>(raw)
         return KNodeSocketAddress(
-            address = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "address")) ?: "",
-            family = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "family")) ?: "IPv4",
-            port = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "port")) ?: 0
+            address = addr.address ?: "",
+            family = addr.family ?: "IPv4",
+            port = jsAsInt(addr.port) ?: 0
         )
     }
 }

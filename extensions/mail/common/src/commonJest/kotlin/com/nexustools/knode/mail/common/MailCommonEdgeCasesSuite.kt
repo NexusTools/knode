@@ -1,5 +1,6 @@
 package com.nexustools.knode.mail.common
 
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 

@@ -1,5 +1,6 @@
 package com.nexustools.knode.jest.gradle
 
+import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.plugins.ide.idea.model.IdeaModel
 import org.jetbrains.kotlin.gradle.dsl.KotlinJvmProjectExtension
@@ -18,19 +19,27 @@ import java.io.File
 object KJestSourceSetHierarchyConfigurator {
     fun ensureDefaultHierarchyAppliedIfNeeded(
         project: Project,
-        kmp: KotlinMultiplatformExtension
+        kmp: KotlinMultiplatformExtension,
+        allowedSourceSetTreeSuffixes: List<String> = emptyList()
     ) {
-        val hasAppliedTemplates = runCatching {
+        val hasAppliedTemplates = try {
             val hierarchyGetter = kmp.javaClass.methods.firstOrNull {
                 (it.name == "getHierarchy" || it.name.startsWith("getHierarchy\$")) && it.parameterCount == 0
-            }
-            val hierarchyObj = hierarchyGetter?.invoke(kmp)
+            } ?: throw GradleException(
+                "Incompatible Kotlin Gradle Plugin API on ${kmp.javaClass.name}: missing getHierarchy() method"
+            )
+            val hierarchyObj = hierarchyGetter.invoke(kmp)
             val templatesGetter = hierarchyObj?.javaClass?.methods?.firstOrNull {
                 it.name == "getAppliedTemplates" && it.parameterCount == 0
             }
             val templates = templatesGetter?.invoke(hierarchyObj) as? Collection<*>
             templates != null && templates.isNotEmpty()
-        }.getOrDefault(false)
+        } catch (err: ReflectiveOperationException) {
+            throw GradleException(
+                "Failed to inspect Kotlin Multiplatform hierarchy templates on '${project.path}': ${err.message}",
+                err
+            )
+        }
         if (hasAppliedTemplates) return
 
         val applyProp = project.providers.gradleProperty("kotlin.mpp.applyDefaultHierarchyTemplate").orNull
@@ -38,7 +47,7 @@ object KJestSourceSetHierarchyConfigurator {
 
         val hasManualNonJestHierarchy = kmp.sourceSets.any { ss ->
             !ss.name.endsWith("Jest") &&
-                !ss.name.endsWith("JestElectricRunner") &&
+                allowedSourceSetTreeSuffixes.none { suffix -> suffix.isNotBlank() && ss.name.endsWith(suffix.trim()) } &&
                 ss.dependsOn.isNotEmpty()
         }
         if (hasManualNonJestHierarchy) return
@@ -48,7 +57,8 @@ object KJestSourceSetHierarchyConfigurator {
 
     fun tryReclassifyAndroidHostTestTree(
         hostTestComp: KotlinCompilation<*>,
-        treeName: String
+        treeName: String,
+        allowedSourceSetTreeSuffixes: List<String> = emptyList()
     ): Boolean {
         if (isCompilationInTree(hostTestComp, treeName)) {
             return true
@@ -66,11 +76,11 @@ object KJestSourceSetHierarchyConfigurator {
             it.name == "commonTest" ||
                 it.name.endsWith("Test") ||
                 it.name.endsWith("Jest") ||
-                it.name.endsWith("JestElectricRunner")
+                allowedSourceSetTreeSuffixes.any { suffix -> suffix.isNotBlank() && it.name.endsWith(suffix.trim()) }
         }) {
             return false
         }
-        return runCatching {
+        return try {
             val cl = hostTestComp.javaClass.classLoader
             val classifierKt = Class.forName(
                 "org.jetbrains.kotlin.gradle.plugin.hierarchy.KotlinSourceSetTreeClassifierKt",
@@ -89,12 +99,19 @@ object KJestSourceSetHierarchyConfigurator {
             )
             val setter = classifierKt.methods.firstOrNull {
                 it.name == "setSourceSetTreeClassifier" && it.parameterCount == 2
-            } ?: return@runCatching false
+            } ?: throw GradleException(
+                "Incompatible Kotlin Gradle Plugin API: KotlinSourceSetTreeClassifierKt.setSourceSetTreeClassifier not found"
+            )
             val nameInstance = nameClassifierCls.getConstructor(String::class.java).newInstance(treeName)
             check(classifierCls.isInstance(nameInstance))
             setter.invoke(null, hostTestComp, nameInstance)
             true
-        }.getOrDefault(false)
+        } catch (err: ReflectiveOperationException) {
+            throw GradleException(
+                "Failed to reclassify Android hostTest compilation '${hostTestComp.name}' to tree '$treeName': ${err.message}",
+                err
+            )
+        }
     }
 
     fun isCompilationInTree(
@@ -103,7 +120,7 @@ object KJestSourceSetHierarchyConfigurator {
     ): Boolean = resolveCompilationTreeName(compilation) == treeName
 
     private fun resolveCompilationTreeName(compilation: KotlinCompilation<*>): String? {
-        return runCatching {
+        return try {
             val cl = compilation.javaClass.classLoader
             val classifierKt = Class.forName(
                 "org.jetbrains.kotlin.gradle.plugin.hierarchy.KotlinSourceSetTreeClassifierKt",
@@ -112,8 +129,10 @@ object KJestSourceSetHierarchyConfigurator {
             )
             val getter = classifierKt.methods.firstOrNull {
                 it.name == "getSourceSetTreeClassifier" && it.parameterCount == 1
-            } ?: return@runCatching null
-            val classifier = getter.invoke(null, compilation) ?: return@runCatching null
+            } ?: throw GradleException(
+                "Incompatible Kotlin Gradle Plugin API: KotlinSourceSetTreeClassifierKt.getSourceSetTreeClassifier not found"
+            )
+            val classifier = getter.invoke(null, compilation) ?: return null
             when (classifier.javaClass.simpleName) {
                 "Name" -> classifier.javaClass.getMethod("getName").invoke(classifier) as? String
                 "Default" -> compilation.name
@@ -124,7 +143,12 @@ object KJestSourceSetHierarchyConfigurator {
                 }
                 else -> null
             }
-        }.getOrNull()
+        } catch (err: ReflectiveOperationException) {
+            throw GradleException(
+                "Failed to inspect Kotlin source-set tree classifier for '${compilation.name}': ${err.message}",
+                err
+            )
+        }
     }
 
     fun registerIdeaTestRoots(
@@ -152,7 +176,11 @@ object KJestSourceSetHierarchyConfigurator {
         treeName: String,
         allowLegacyBridge: Boolean
     ): Map<String, KotlinCompilation<*>> {
-        ensureDefaultHierarchyAppliedIfNeeded(project, kmp)
+        ensureDefaultHierarchyAppliedIfNeeded(
+            project = project,
+            kmp = kmp,
+            allowedSourceSetTreeSuffixes = extension.allowedSourceSetTreeSuffixes.getOrElse(emptyList())
+        )
 
         kmp.applyHierarchyTemplate {
             withSourceSetTree(KotlinSourceSetTree(treeName))

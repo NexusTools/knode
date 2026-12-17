@@ -210,5 +210,35 @@ val pathExtendedSuite = jestSuite("PathExtended") {
             expect(PathGlobMatcher.matches("C:\\Src\\Main.KT", "c:/src/[a-z]*.kt", windows = true)).toBe(true)
             expect(PathGlobMatcher.matches("a//b/c", "a/b/c", windows = false)).toBe(true)
         }
+
+        it("fastJoinOverloadsMatchVarargSemanticsAcrossPosixWin32AndKNodePath") {
+            val p = PosixPathEngine
+            expect(p.join("", "")).toBe(".")
+            expect(p.join("", "b")).toBe("b")
+            expect(p.join("a", "")).toBe("a")
+            expect(p.join("/foo", "bar/..")).toBe("/foo")
+            expect(p.join("", "", "")).toBe(".")
+            expect(p.join("", "b", "")).toBe("b")
+            expect(p.join("", "", "c")).toBe("c")
+            expect(p.join("a", "", "c")).toBe("a/c")
+            expect(p.join("/foo", "bar", "baz/..")).toBe("/foo/bar")
+
+            val w = Win32PathEngine
+            expect(w.join("", "")).toBe(".")
+            expect(w.join("", "b")).toBe("b")
+            expect(w.join("a", "")).toBe("a")
+            expect(w.join("///a", "b")).toBe("\\a\\b")
+            expect(w.join("", "", "")).toBe(".")
+            expect(w.join("", "b", "")).toBe("b")
+            expect(w.join("", "", "c")).toBe("c")
+            expect(w.join("a", "", "c")).toBe("a\\c")
+            expect(w.join("\\\\server\\share", "a", "b")).toBe("\\\\server\\share\\a\\b")
+
+            val expectedSep = KNodePath.sep
+            expect(KNodePath.join("alpha", "beta")).toBe("alpha${expectedSep}beta")
+            expect(KNodePath.join("alpha", "beta", "gamma")).toBe("alpha${expectedSep}beta${expectedSep}gamma")
+            expect(KNodePath.join("", "")).toBe(".")
+            expect(KNodePath.join("", "", "")).toBe(".")
+        }
     }
 }

@@ -79,8 +79,7 @@ open class Http2Stream internal constructor(
         if (streamLock.withLock { closedFlag || destroyedFlag || outboundEnded }) {
             return KNodePromise.resolve(Unit, KNodeEventLoop.current())
         }
-        session.sendDataFrame(streamId, chunk.toByteArray(), endStream = false)
-        return KNodePromise.resolve(Unit, KNodeEventLoop.current())
+        return session.sendDataFrame(streamId, chunk.toByteArray(), endStream = false)
     }
 
     override fun finalWrite(): KNodePromise<Unit> {
@@ -91,7 +90,7 @@ open class Http2Stream internal constructor(
             }
         }
         if (shouldSendEnd) {
-            session.sendDataFrame(streamId, ByteArray(0), endStream = true)
+            return session.sendDataFrame(streamId, ByteArray(0), endStream = true)
         }
         return KNodePromise.resolve(Unit, KNodeEventLoop.current())
     }

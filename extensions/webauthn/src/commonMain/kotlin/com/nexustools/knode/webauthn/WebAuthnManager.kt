@@ -17,7 +17,7 @@ class WebAuthnManager(
         get() = currentProvider().isSupported
 
     fun currentProvider(): WebAuthnProvider = lock.withLock {
-        providerOverride ?: defaultProvider ?: WebAuthnProviderFactory.createDefaultProvider().also {
+        providerOverride ?: defaultProvider ?: createPlatformWebAuthnProvider().also {
             defaultProvider = it
         }
     }

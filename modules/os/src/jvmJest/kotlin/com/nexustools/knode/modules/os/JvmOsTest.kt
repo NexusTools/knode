@@ -45,10 +45,15 @@ val jvmOsSuite = jestSuite("JvmOs") {
             expect(firstEntries.isNotEmpty()).toBe(true)
             expect(firstEntries.any { it.mac.contains(':') && it.cidr?.contains('/') == true }).toBe(true)
 
-            val prio = KNodeOs.getPriority(0)
-            expect(prio in -20..19).toBe(true)
-            val selfPid = ProcessHandle.current().pid().toInt()
-            expect(KNodeOs.getPriority(selfPid)).toBe(prio)
+            try {
+                val prio = KNodeOs.getPriority(0)
+                expect(prio in -20..19).toBe(true)
+                val selfPid = ProcessHandle.current().pid().toInt()
+                expect(KNodeOs.getPriority(selfPid)).toBe(prio)
+                KNodeOs.setPriority(0, prio)
+            } catch (_: KNodeUnsupportedCapabilityException) {
+                // Expected on JDK < 22 without FFM native bridge or /proc
+            }
 
             expectThrowsCode<KNodeSystemException>("ESRCH") { KNodeOs.getPriority(-5) }
             expectThrowsCode<KNodeSystemException>("ESRCH") { KNodeOs.getPriority(999_999_999) }
@@ -57,11 +62,7 @@ val jvmOsSuite = jestSuite("JvmOs") {
             expectThrowsCode<KNodeException>("ERR_OUT_OF_RANGE") { KNodeOs.setPriority(0, 20) }
             expectThrowsCode<KNodeSystemException>("ESRCH") { KNodeOs.setPriority(-1, 0) }
             expectThrowsCode<KNodeSystemException>("ESRCH") { KNodeOs.setPriority(999_999_999, 0) }
-            try {
-                KNodeOs.setPriority(0, prio)
-            } catch (_: KNodeUnsupportedCapabilityException) {
-                // Expected on JDK < 22 without FFM native bridge
-            }
+            expect(OsClkTckSupport.clkTckHz() > 0L).toBe(true)
 
             expect(KNodeOs.cpus().isNotEmpty()).toBe(true)
             if (KNodeOs.platform() == "win32") {
@@ -136,43 +137,40 @@ val jvmOsSuite = jestSuite("JvmOs") {
             )
             for ((osName, expectedPlatform, expectedType) in platformCases) {
                 withSystemProperty("os.name", osName) {
-                    val mod = JvmOsModule()
-                    expect(mod.platform()).toBe(expectedPlatform)
-                    expect(mod.type()).toBe(expectedType)
+                    expect(KNodeOs.platform()).toBe(expectedPlatform)
+                    expect(KNodeOs.type()).toBe(expectedType)
                     if (expectedPlatform == "win32") {
-                        expect(mod.eol).toBe("\r\n")
-                        expect(mod.devNull).toBe("\\\\.\\nul")
+                        expect(KNodeOs.eol).toBe("\r\n")
+                        expect(KNodeOs.devNull).toBe("\\\\.\\nul")
                     } else {
-                        expect(mod.eol).toBe("\n")
-                        expect(mod.devNull).toBe("/dev/null")
+                        expect(KNodeOs.eol).toBe("\n")
+                        expect(KNodeOs.devNull).toBe("/dev/null")
                     }
-                    expect(mod.freemem() >= 0L).toBe(true)
-                    expect(mod.totalmem() > 0L).toBe(true)
-                    expect(mod.uptime() >= 0.0).toBe(true)
-                    expect(mod.loadavg().size).toBe(3)
-                    expect(mod.cpus().isNotEmpty()).toBe(true)
-                    val user = mod.userInfo()
+                    expect(KNodeOs.freemem() >= 0L).toBe(true)
+                    expect(KNodeOs.totalmem() > 0L).toBe(true)
+                    expect(KNodeOs.uptime() >= 0.0).toBe(true)
+                    expect(KNodeOs.loadavg().size).toBe(3)
+                    expect(KNodeOs.cpus().isNotEmpty()).toBe(true)
+                    val user = KNodeOs.userInfo()
                     expect(user.homedir).toBeNotNull()
-                    expect(mod.arch().isNotBlank()).toBe(true)
-                    expect(mod.machine().isNotBlank()).toBe(true)
-                    expect(mod.hostname().isNotBlank()).toBe(true)
-                    expect(mod.homedir().isNotBlank()).toBe(true)
-                    expect(mod.tmpdir().isNotBlank()).toBe(true)
+                    expect(KNodeOs.arch().isNotBlank()).toBe(true)
+                    expect(KNodeOs.machine().isNotBlank()).toBe(true)
+                    expect(KNodeOs.hostname().isNotBlank()).toBe(true)
+                    expect(KNodeOs.homedir().isNotBlank()).toBe(true)
+                    expect(KNodeOs.tmpdir().isNotBlank()).toBe(true)
                 }
             }
 
             withSystemProperty("os.version", "") {
-                val mod = JvmOsModule()
-                expect(mod.release()).toBe("")
-                expect(mod.version()).toBe(System.getProperty("os.name").orEmpty())
+                expect(KNodeOs.release()).toBe("")
+                expect(KNodeOs.version()).toBe(System.getProperty("os.name").orEmpty())
             }
             withSystemProperty("os.version", "1.2.3") {
-                val mod = JvmOsModule()
-                expect(mod.release()).toBe("1.2.3")
-                expect(mod.version().endsWith(" 1.2.3")).toBe(true)
+                expect(KNodeOs.release()).toBe("1.2.3")
+                expect(KNodeOs.version().endsWith(" 1.2.3")).toBe(true)
             }
             withSystemProperty("user.name", "") {
-                expect(JvmOsModule().userInfo().username).toBeNotNull()
+                expect(KNodeOs.userInfo().username).toBeNotNull()
             }
         }
     }

@@ -136,6 +136,23 @@ val knodePerfHooksSuite = jestSuite("KNodePerfHooks") {
             expect(monitor.max).toBe(0L)
             expect(monitor.min).toBe(0L)
             expect(monitor.mean).toBe(0.0)
+            expect(monitor.percentile(50.0)).toBe(0L)
+
+            // HDR histogram tracks multi-magnitude delays accurately after reset
+            expect(monitor.enable()).toBe(true)
+            repeat(50) { idx ->
+                val advance = if (idx < 45) 11L else 35L
+                clock.advanceMs(advance)
+                loop.runOnce()
+            }
+            expect(monitor.disable()).toBe(true)
+            val p50 = monitor.percentile(50.0)
+            val p99 = monitor.percentile(99.0)
+            expect(p50 >= monitor.min).toBe(true)
+            expect(p50 <= p99).toBe(true)
+            expect(p99 <= monitor.max).toBe(true)
+            expect(p99 > p50).toBe(true)
+
             monitor.dispose()
             expect(monitor.isDisposed).toBe(true)
             expect(monitor.enable()).toBe(false)

@@ -6,11 +6,14 @@ import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 /**
  * CDP inspector session implementing [KNodeInspectorSession] via a pluggable [KNodeInspectorBackend]
  * or registered local CDP method handlers.
  */
+@OptIn(ExperimentalAtomicApi::class)
 class Session(
     private val backendSessionFactory: () -> KNodeInspectorSession? = {
         KNodeInspector.currentBackend()?.createSession()
@@ -22,23 +25,26 @@ class Session(
     private var backendSession: KNodeInspectorSession? = null
     private var backendNotifDisp: KNodeDisposable? = null
     private var connected: Boolean = false
-    private var disposedFlag: Boolean = false
+    private var connecting: Boolean = false
+    private val disposedFlag = AtomicBoolean(false)
 
     override val isDisposed: Boolean
-        get() = lock.withLock { disposedFlag }
+        get() = disposedFlag.load()
 
     fun registerMethodHandler(
         method: String,
         handler: (paramsJson: String?) -> KNodePromise<String?>
     ) {
         lock.withLock {
-            localHandlers[method] = handler
+            if (!disposedFlag.load()) {
+                localHandlers[method] = handler
+            }
         }
     }
 
     fun emitNotification(method: String, paramsJson: String? = null) {
         val snapshot = lock.withLock {
-            if (!connected || disposedFlag) emptyList() else notificationListeners.toList()
+            if (!connected || disposedFlag.load()) emptyList() else notificationListeners.toList()
         }
         for (listener in snapshot) {
             listener(method, paramsJson)
@@ -46,23 +52,71 @@ class Session(
     }
 
     override fun connect() {
-        val delegate = backendSessionFactory()
         lock.withLock {
-            if (disposedFlag) {
+            if (disposedFlag.load()) {
                 throw KNodeException("Inspector session has been disposed", code = "ERR_INVALID_STATE")
             }
-            if (connected) {
+            if (connected || connecting) {
                 throw KNodeException("The inspector session is already connected", code = "ERR_INSPECTOR_ALREADY_CONNECTED")
             }
-            connected = true
-            backendSession = delegate
+            connecting = true
+        }
+        val delegate = try {
+            backendSessionFactory()
+        } catch (t: Throwable) {
+            lock.withLock { connecting = false }
+            throw t
+        }
+        val notifDisp = if (delegate != null) {
+            try {
+                delegate.onNotification { method, paramsJson ->
+                    val listeners = lock.withLock {
+                        if (!connected || disposedFlag.load()) emptyList() else notificationListeners.toList()
+                    }
+                    for (l in listeners) l(method, paramsJson)
+                }
+            } catch (t: Throwable) {
+                lock.withLock { connecting = false }
+                delegate.dispose()
+                throw t
+            }
+        } else {
+            null
+        }
+        val abortedDueToDispose = lock.withLock {
+            connecting = false
+            if (disposedFlag.load()) {
+                true
+            } else {
+                connected = true
+                backendSession = delegate
+                backendNotifDisp = notifDisp
+                false
+            }
+        }
+        if (abortedDueToDispose) {
+            notifDisp?.dispose()
+            delegate?.dispose()
+            throw KNodeException("Inspector session has been disposed", code = "ERR_INVALID_STATE")
         }
         if (delegate != null) {
-            backendNotifDisp = delegate.onNotification { method, paramsJson ->
-                val listeners = lock.withLock { notificationListeners.toList() }
-                for (l in listeners) l(method, paramsJson)
+            try {
+                delegate.connect()
+            } catch (t: Throwable) {
+                val (d, nd) = lock.withLock {
+                    if (backendSession === delegate) {
+                        connected = false
+                        backendSession = null
+                        backendNotifDisp = null
+                        delegate to notifDisp
+                    } else {
+                        null to null
+                    }
+                }
+                nd?.dispose()
+                d?.dispose()
+                throw t
             }
-            delegate.connect()
         }
     }
 
@@ -86,7 +140,7 @@ class Session(
 
     override fun post(method: String, paramsJson: String?): KNodePromise<String?> {
         val (isConnected, delegate, localHandler) = lock.withLock {
-            Triple(connected, backendSession, localHandlers[method])
+            Triple(connected && !disposedFlag.load(), backendSession, localHandlers[method])
         }
         if (!isConnected) {
             return KNodePromise.reject(
@@ -112,15 +166,21 @@ class Session(
     }
 
     override fun onNotification(listener: (method: String, paramsJson: String?) -> Unit): KNodeDisposable {
+        val disposed = AtomicBoolean(false)
         lock.withLock {
-            notificationListeners.add(listener)
+            if (!disposedFlag.load()) {
+                notificationListeners.add(listener)
+            } else {
+                disposed.store(true)
+            }
         }
         return object : KNodeDisposable {
-            override var isDisposed: Boolean = false
+            override val isDisposed: Boolean
+                get() = disposed.load()
+
             override fun dispose() {
-                lock.withLock {
-                    if (!isDisposed) {
-                        isDisposed = true
+                if (disposed.compareAndSet(expectedValue = false, newValue = true)) {
+                    lock.withLock {
                         notificationListeners.remove(listener)
                     }
                 }
@@ -129,11 +189,20 @@ class Session(
     }
 
     override fun dispose() {
-        disconnect()
-        lock.withLock {
-            disposedFlag = true
+        if (!disposedFlag.compareAndSet(expectedValue = false, newValue = true)) return
+        val pair = lock.withLock {
+            connected = false
+            val d = backendSession
+            val nd = backendNotifDisp
+            backendSession = null
+            backendNotifDisp = null
             notificationListeners.clear()
             localHandlers.clear()
+            d to nd
         }
+        val (delegate, disp) = pair
+        disp?.dispose()
+        delegate?.disconnect()
+        delegate?.dispose()
     }
 }

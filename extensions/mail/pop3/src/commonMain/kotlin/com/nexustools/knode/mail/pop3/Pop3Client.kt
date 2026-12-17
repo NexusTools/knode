@@ -20,6 +20,7 @@ import com.nexustools.knode.model.KNodeStreamOptions
 import com.nexustools.knode.modules.net.KNodeNet
 import com.nexustools.knode.modules.stream.Readable
 import com.nexustools.knode.modules.tls.KNodeTls
+import com.nexustools.knode.modules.tls.KNodeTlsUpgrade
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.promise.KNodePromiseResolvers
 import com.nexustools.knode.runtime.KNodeModuleId
@@ -203,7 +204,7 @@ open class Pop3Client(
                 ?: throw MailException("POP3 socket closed before STLS", command = "STLS")
             detachTransport()
             val leftover = drainLeftoverBytes()
-            Pop3TlsUpgrader.upgradeClient(
+            KNodeTlsUpgrade.upgradeClient(
                 socket = rawSock,
                 initialBufferedBytes = leftover,
                 tlsOptions = options.tlsOptions.copy(

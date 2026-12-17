@@ -145,6 +145,18 @@ val knodeNodeJsRuntimeSuite = jestSuite("KNodeNodeJsRuntime") {
 
                 KNode.timers.setTimeoutPromise(1L).await()
 
+                val als = KNode.asyncHooks.createAsyncLocalStorage<String>()
+                var observedInsideTimer: String? = null
+                als.run("als-ctx-1") {
+                    expect(als.getStore()).toBe("als-ctx-1")
+                    KNode.timers.setTimeoutPromise(1L).then {
+                        observedInsideTimer = als.getStore()
+                    }
+                }
+                KNode.timers.setTimeoutPromise(10L).await()
+                expect(observedInsideTimer).toBe("als-ctx-1")
+                expect(als.getStore()).toBeNull()
+
                 val rs = KNode.webstreams.createReadableStream()
                 expect(rs.locked).toBe(false)
                 val reader = rs.getReader()

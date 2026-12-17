@@ -149,6 +149,27 @@ val workerThreadsExtendedSuite = jestSuite("WorkerThreadsExtended") {
                 }
                 loop.run()
                 expect(secondTermCode).toBe(1)
+                // 4. Worker stdout and stderr capture streams written from worker context
+                registerTempEntry("stdio-worker") { _, port ->
+                    KNodeWorkerThreads.workerStdout?.write("out-line\n")
+                    KNodeWorkerThreads.workerStderr?.write("err-line\n")
+                    port.close()
+                    0
+                }
+                var capturedOut = ""
+                var capturedErr = ""
+                var stdioExit = -1
+                loop.withCurrent {
+                    val w = KNodeWorkerThreads.createWorker("stdio-worker")
+                    w.stdout.onData { buf -> capturedOut += buf.toString() }
+                    w.stderr.onData { buf -> capturedErr += buf.toString() }
+                    w.onExit { stdioExit = it }
+                }
+                loop.run()
+                expect(stdioExit).toBe(0)
+                expect(capturedOut).toBe("out-line\n")
+                expect(capturedErr).toBe("err-line\n")
+
                 expect(WorkerEntryRegistry.find("interval-worker")).toBeNotNull()
                 WorkerEntryRegistry.unregister("interval-worker")
                 expect(WorkerEntryRegistry.find("interval-worker")).toBeNull()

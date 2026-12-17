@@ -154,10 +154,10 @@ open class KNodeMultiplatformConfigurator {
                                 "target factory 'macosX64()' is unavailable in this Kotlin Gradle Plugin version."
                         )
                     }
-                } catch (t: Throwable) {
+                } catch (err: ReflectiveOperationException) {
                     project.logger.warn(
                         "Skipping deprecated/removed 'macosX64' Kotlin target on project '${project.path}': " +
-                            (t.cause?.message ?: t.message ?: t.javaClass.simpleName)
+                            (err.cause?.message ?: err.message ?: err.javaClass.simpleName)
                     )
                 }
             }
@@ -251,7 +251,7 @@ open class KNodeMultiplatformConfigurator {
             it.name == "withHostTestBuilder" && it.parameterCount == 1
         } ?: return
 
-        runCatching {
+        try {
             val callback: (Any) -> Unit = { builder ->
                 builder.javaClass.methods.firstOrNull {
                     it.name == "setSourceSetTreeName" && it.parameterCount == 1 && it.parameterTypes[0] == String::class.java
@@ -271,6 +271,12 @@ open class KNodeMultiplatformConfigurator {
                 }
                 configureMethod.invoke(configurable, hostTestCfg)
             }
+        } catch (err: ReflectiveOperationException) {
+            throw GradleException(
+                "Incompatible AGP Android KMP withHostTestBuilder API on '${project.path}': " +
+                    (err.cause?.message ?: err.message ?: err.javaClass.simpleName),
+                err
+            )
         }
     }
 

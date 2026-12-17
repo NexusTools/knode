@@ -1,6 +1,8 @@
 package com.nexustools.knode.modules.http
 
 import com.nexustools.knode.KNode
+import com.nexustools.knode.api.KNodeHttpClientRequest
+import com.nexustools.knode.api.KNodeHttpServer
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.events.KNodeAbortController
 import com.nexustools.knode.exception.KNodeException
@@ -232,12 +234,14 @@ val knodeHttpSuite = jestSuite("KNodeHttp") {
                 abortedReq.onError { preAbortedErr = it }
                 abortedReq.end().then(onFulfilled = {}, onRejected = {})
 
-                // 2. Request timeout callback
+                // 2. Request timeout callback (keep loop alive until the unref'd request timer fires)
+                loop.addRef()
                 val timeoutReq = KNodeHttp.request("http://127.0.0.1:1/timeout")
                 timeoutReq.onError { /* ignore connection error */ }
                 timeoutReq.setTimeout(5L) {
                     timeoutFired = true
                     timeoutReq.abort()
+                    loop.removeRef()
                 }
 
                 // 3. Connection refused against closed ephemeral port
@@ -407,6 +411,197 @@ val knodeHttpSuite = jestSuite("KNodeHttp") {
             expect(streamingResClosed).toBe(true)
             expect(streamingResDisposed).toBe(true)
             expect(openStreamRes).toBeNotNull()
+        }
+
+        it("prematureHttpClientRequestAbortDisposesActiveResponseAndRejectsLateWrites") {
+            KNodeModuleRegistry.registerProvider(KNodeHttpModuleProvider)
+            if (!KNodeHttp.isNativeBackend()) {
+                return@it
+            }
+
+            val loop = KNodeEventLoop()
+            var responseCloseFired = false
+            var observedDisposed = false
+            var writeAfterCloseRejected = false
+            var failure: Throwable? = null
+
+            lateinit var server: KNodeHttpServer
+            server = KNodeHttp.createServer { _, res ->
+                res.statusCode = 200
+                res.setHeader("Content-Type", "application/octet-stream")
+                res.onClose {
+                    responseCloseFired = true
+                    observedDisposed = res.isDisposed
+                    try {
+                        res.write(KNodeBuffer.from("after-close"))
+                    } catch (_: Throwable) {
+                        writeAfterCloseRejected = true
+                    }
+                    loop.setTimeout(20L) {
+                        server.close()
+                    }
+                }
+                res.write(KNodeBuffer.from("initial-chunk-"))
+                res.flush()
+            }
+
+            val safetyTimer = loop.setTimeout(2_000L) {
+                failure = AssertionError("Timed out waiting for premature client disconnect cleanup")
+                server.close()
+            }
+            safetyTimer.unref()
+
+            loop.withCurrent {
+                server.listen(0, "127.0.0.1") {
+                    val port = server.address()!!.port
+                    lateinit var req: KNodeHttpClientRequest
+                    req = KNodeHttp.request(
+                        url = "http://127.0.0.1:$port/stream",
+                        options = KNodeHttpRequestOptions(method = "GET")
+                    ) { resp ->
+                        resp.onData {
+                            req.abort()
+                        }
+                    }
+                    req.onError { /* expected on client abort */ }
+                    req.end()
+                }
+                server.onError { err ->
+                    failure = err
+                    server.close()
+                }
+            }
+            loop.run()
+            safetyTimer.cancel()
+
+            failure?.let { throw it }
+            expect(responseCloseFired).toBe(true)
+            expect(observedDisposed).toBe(true)
+            expect(writeAfterCloseRejected).toBe(true)
+        }
+
+        it("chunkedFlushCompletesAcrossMultipleWritesWithoutDeadlock") {
+            KNodeModuleRegistry.registerProvider(KNodeHttpModuleProvider)
+            if (!KNodeHttp.isNativeBackend()) {
+                return@it
+            }
+
+            val loop = KNodeEventLoop()
+            var flushedCount = 0
+            var receivedBytes = 0
+            var status = 0
+            var failure: Throwable? = null
+
+            lateinit var server: KNodeHttpServer
+            server = KNodeHttp.createServer { _, res ->
+                res.statusCode = 200
+                res.setHeader("Content-Type", "application/octet-stream")
+                val chunk = KNodeBuffer.wrap(ByteArray(32 * 1024) { (it and 0x7F).toByte() })
+                fun writeNext(remaining: Int) {
+                    if (remaining <= 0) {
+                        res.end()
+                        return
+                    }
+                    res.write(chunk)
+                    res.flush().then(
+                        onFulfilled = {
+                            flushedCount++
+                            writeNext(remaining - 1)
+                        },
+                        onRejected = { err ->
+                            failure = err
+                            server.close()
+                        }
+                    )
+                }
+                writeNext(8)
+            }
+
+            loop.withCurrent {
+                server.listen(0, "127.0.0.1") {
+                    val port = server.address()!!.port
+                    val req = KNodeHttp.request(
+                        url = "http://127.0.0.1:$port/chunks",
+                        options = KNodeHttpRequestOptions(method = "GET")
+                    ) { resp ->
+                        status = resp.statusCode ?: 0
+                        resp.onData { buf -> receivedBytes += buf.length }
+                        resp.onEnd { server.close() }
+                        resp.onError { err ->
+                            failure = err
+                            server.close()
+                        }
+                    }
+                    req.onError { err ->
+                        failure = err
+                        server.close()
+                    }
+                    req.end()
+                }
+                server.onError { err ->
+                    failure = err
+                    server.close()
+                }
+            }
+            loop.run()
+
+            failure?.let { throw it }
+            expect(status).toBe(200)
+            expect(flushedCount).toBe(8)
+            expect(receivedBytes).toBe(8 * 32 * 1024)
+        }
+
+        it("httpServerEmitsClientErrorOnTruncatedChunkEofAndClientWritesHonorFlush") {
+            if (!KNodeHttp.isNativeBackend()) return@it
+
+            val loop = KNodeEventLoop()
+            var clientErrSeen: Throwable? = null
+            var echoBody = ""
+            var failure: Throwable? = null
+
+            val server = KNodeHttp.createServer { req, res ->
+                val body = StringBuilder()
+                req.onData { body.append(it.toString()) }
+                req.onError { /* Request aborts cleanly on malformed EOF */ }
+                req.onEnd {
+                    res.writeHead(200)
+                    res.end(KNodeBuffer.from("echo:${body.length}"))
+                }
+            }
+            (server as HttpServer).on("clientError") { args ->
+                if (clientErrSeen == null) clientErrSeen = args.firstOrNull() as? Throwable
+                server.close()
+            }
+
+            loop.withCurrent {
+                server.listen(0, "127.0.0.1") {
+                    val port = server.address()!!.port
+                    // 1) Normal request exceeding socket default highWaterMark exercises writeChunk backpressure flush
+                    val bigPayload = KNodeBuffer.alloc(128 * 1024, 0x41)
+                    val req = KNodeHttp.request("http://127.0.0.1:$port/big", KNodeHttpRequestOptions(method = "POST")) { resp ->
+                        resp.onData { echoBody += it.toString() }
+                        resp.onEnd {
+                            // 2) Send truncated chunked HTTP/1.1 body over raw TCP and close -> server emits clientError
+                            lateinit var rawSock: com.nexustools.knode.api.KNodeNetSocket
+                            rawSock = com.nexustools.knode.modules.net.KNodeNet.connect(port, "127.0.0.1") {
+                                rawSock.end(
+                                    KNodeBuffer.from(
+                                        "POST /bad HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\nA\r\nhi"
+                                    )
+                                ).catchError { }
+                            }
+                            rawSock.onError { }
+                        }
+                    }
+                    req.onError { err -> failure = err; server.close() }
+                    req.end(bigPayload)
+                }
+            }
+            loop.run()
+
+            failure?.let { throw it }
+            expect(echoBody).toBe("echo:${128 * 1024}")
+            expect(clientErrSeen).toBeNotNull()
         }
     }
 }

@@ -35,23 +35,34 @@ object JvmDesktopRuntime {
             ?: System.getenv("USERPROFILE")?.takeIf { it.isNotBlank() }
             ?: "."
 
-    fun tempDirectory(): String =
-        System.getProperty("java.io.tmpdir")?.takeIf { it.isNotBlank() }
+    fun tempDirectory(): String {
+        val configured = System.getProperty("java.io.tmpdir")?.takeIf { it.isNotBlank() }
             ?: System.getenv("TMPDIR")?.takeIf { it.isNotBlank() }
             ?: System.getenv("TEMP")?.takeIf { it.isNotBlank() }
-            ?: "/tmp"
+            ?: System.getenv("TMP")?.takeIf { it.isNotBlank() }
+        if (configured != null) return configured
+        val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
+        return if (os.startsWith("win") || os.contains("windows")) {
+            val winDir = System.getenv("SystemRoot")?.takeIf { it.isNotBlank() }
+                ?: System.getenv("WINDIR")?.takeIf { it.isNotBlank() }
+                ?: "C:\\Windows"
+            "$winDir\\Temp"
+        } else {
+            "/tmp"
+        }
+    }
 
     fun appDataDirectory(appName: String): String {
         val cleanName = appName.trim().ifEmpty { "knode" }
         val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
         return when {
-            os.contains("win") -> {
+            os.contains("mac") || os.contains("darwin") -> {
+                File(File(userHomeDirectory(), "Library/Application Support"), cleanName).absolutePath
+            }
+            os.startsWith("win") || os.contains("windows") -> {
                 val base = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
                     ?: File(userHomeDirectory(), "AppData\\Roaming").absolutePath
                 File(base, cleanName).absolutePath
-            }
-            os.contains("mac") || os.contains("darwin") -> {
-                File(File(userHomeDirectory(), "Library/Application Support"), cleanName).absolutePath
             }
             else -> {
                 val base = System.getenv("XDG_DATA_HOME")?.takeIf { it.isNotBlank() }
@@ -65,8 +76,8 @@ object JvmDesktopRuntime {
         val cleanName = appName.trim().ifEmpty { "knode" }
         val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
         return when {
-            os.contains("win") -> appDataDirectory(cleanName)
             os.contains("mac") || os.contains("darwin") -> appDataDirectory(cleanName)
+            os.startsWith("win") || os.contains("windows") -> appDataDirectory(cleanName)
             else -> {
                 val base = System.getenv("XDG_CONFIG_HOME")?.takeIf { it.isNotBlank() }
                     ?: File(userHomeDirectory(), ".config").absolutePath
@@ -79,13 +90,13 @@ object JvmDesktopRuntime {
         val cleanName = appName.trim().ifEmpty { "knode" }
         val os = System.getProperty("os.name").orEmpty().lowercase(Locale.ROOT)
         return when {
-            os.contains("win") -> {
+            os.contains("mac") || os.contains("darwin") -> {
+                File(File(userHomeDirectory(), "Library/Caches"), cleanName).absolutePath
+            }
+            os.startsWith("win") || os.contains("windows") -> {
                 val base = System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }
                     ?: File(userHomeDirectory(), "AppData\\Local").absolutePath
                 File(File(base, cleanName), "Cache").absolutePath
-            }
-            os.contains("mac") || os.contains("darwin") -> {
-                File(File(userHomeDirectory(), "Library/Caches"), cleanName).absolutePath
             }
             else -> {
                 val base = System.getenv("XDG_CACHE_HOME")?.takeIf { it.isNotBlank() }

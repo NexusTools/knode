@@ -1,5 +1,7 @@
 package com.nexustools.knode.usb
 
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
+
 /**
  * Honest iOS (`iosArm64` & `iosSimulatorArm64`) [UsbProvider] reporting `isSupported = false`
  * because iOS does not expose generic user-space USB host device enumeration/transfers.
@@ -62,8 +64,9 @@ internal class IosUsbProvider : UsbProvider {
 
     override fun dispose() {}
 
-    private fun unsupported(): UsbException = UsbException(
-        UsbException.NOT_SUPPORTED_ERROR,
+    private fun unsupported(): KNodeUnsupportedCapabilityException = UsbUnsupportedException(
         "Generic USB host access is not supported on iOS."
     )
 }
+
+internal actual fun createPlatformUsbProvider(): UsbProvider = IosUsbProvider()

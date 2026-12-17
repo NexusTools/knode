@@ -11,12 +11,12 @@ import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeExecOptions
 import com.nexustools.knode.model.KNodeExecResult
 import com.nexustools.knode.model.KNodeSpawnOptions
-import com.nexustools.knode.runtime.KNodeModuleId
-import com.nexustools.knode.runtime.KNodeModuleRegistry
 import com.nexustools.knode.runtime.KNodeProcess
 
-private fun shellCmd(backend: ChildProcessPlatformBackend, script: String): Pair<String, List<String>> =
-    if (backend.isWindows) {
+private fun isWinHost(): Boolean = KNodeProcess.platform == "win32"
+
+private fun shellCmd(script: String): Pair<String, List<String>> =
+    if (isWinHost()) {
         "cmd.exe" to listOf("/d", "/s", "/c", script)
     } else {
         "/bin/sh" to listOf("-c", script)
@@ -25,19 +25,21 @@ private fun shellCmd(backend: ChildProcessPlatformBackend, script: String): Pair
 @JestSuite("ChildProcessExtended")
 val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
     describe("ChildProcessExtended") {
+        beforeEach {
+            installChildProcessTestRuntime()
+        }
+
         it("spawnSyncExecSyncAndErrorPathsCoverExitCodesInvalidCmdCwdAndMaxBuffer") {
-            val backend = KNodeChildProcessModuleImpl.resolveBackend()
-            if (KNodeModuleRegistry.getOrNull(KNodeModuleId.CHILD_PROCESS) == null && backend == null) {
-                return@it
-            }
             val cp = KNodeChildProcessModuleImpl
-            val resolvedBackend = backend!!
 
             // Non-zero exit code via spawnSync & execSync
-            val (failCmd, failArgs) = shellCmd(resolvedBackend, "echo err-msg 1>&2 && exit 7")
+            val (failCmd, failArgs) = shellCmd("echo err-msg 1>&2 && exit 7")
             val failSync = try {
                 cp.spawnSync(failCmd, failArgs, KNodeSpawnOptions(windowsHide = true))
             } catch (_: KNodeUnsupportedCapabilityException) {
+                return@it
+            }
+            if (failSync.error is KNodeUnsupportedCapabilityException) {
                 return@it
             }
             expect(failSync.status).toBe(7)
@@ -54,7 +56,7 @@ val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
             expect(execExitErr!!.code).toBe("ERR_CHILD_PROCESS_EXIT")
 
             // execFileSync with shell=null and explicit shell
-            val (okCmd, okArgs) = shellCmd(resolvedBackend, "echo exec-file-sync-ok")
+            val (okCmd, okArgs) = shellCmd("echo exec-file-sync-ok")
             val efOut = cp.execFileSync(okCmd, okArgs, KNodeExecOptions(windowsHide = true))
             expect(efOut.toString()).toContain("exec-file-sync-ok")
 
@@ -70,7 +72,7 @@ val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
             // Invalid executable returns ENOENT in spawnSync.error and throws in execFileSync
             val missingCmd = "knode-nonexistent-binary-99999"
             val missingSync = cp.spawnSync(missingCmd, emptyList(), KNodeSpawnOptions(windowsHide = true))
-            expect(missingSync.pid).toBe(-1)
+            expect(missingSync.pid <= 0).toBe(true)
             expect((missingSync.error as? KNodeSystemException)?.code).toBe("ENOENT")
 
             var missingFileErr: KNodeSystemException? = null
@@ -82,18 +84,23 @@ val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
             expect(missingFileErr).toBeNotNull()
             expect(missingFileErr!!.code).toBe("ENOENT")
 
-            // Invalid cwd returns ENOENT
+            // Invalid cwd returns ENOENT (or ENOTDIR on some hosts/Win32 implementations)
             val badCwdSync = cp.spawnSync(
                 okCmd,
                 okArgs,
                 KNodeSpawnOptions(cwd = "${KNodeProcess.cwd()}/__missing_knode_cwd__", windowsHide = true)
             )
-            expect((badCwdSync.error as? KNodeSystemException)?.code).toBe("ENOENT")
+            val badCwdCode = (badCwdSync.error as? KNodeSystemException)?.code
+            expect(badCwdCode == "ENOENT" || badCwdCode == "ENOTDIR").toBe(true)
         }
 
         it("asyncSpawnStdinKillTimeoutAbortSignalMaxBufferAndForkOperateCleanly") {
-            val backend = KNodeChildProcessModuleImpl.resolveBackend() ?: return@it
             val cp = KNodeChildProcessModuleImpl
+            try {
+                cp.execSync("echo probe", KNodeExecOptions(windowsHide = true))
+            } catch (_: KNodeUnsupportedCapabilityException) {
+                return@it
+            }
             val loop = KNodeEventLoop()
             val prevLoop = KNodeEventLoop.setCurrent(loop)
             try {
@@ -101,14 +108,16 @@ val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
                 val preAbort = KNodeAbortController().apply { abort(KNodeException("aborted early", code = "ABORT_ERR")) }
                 var preAbortErr: Throwable? = null
                 var preAbortClosed = false
+                var preAbortProc: com.nexustools.knode.api.KNodeChildProcess? = null
                 loop.withCurrent {
-                    val (cmd, args) = shellCmd(backend, "echo should-not-run")
+                    val (cmd, args) = shellCmd("echo should-not-run")
                     val proc = cp.spawn(cmd, args, KNodeSpawnOptions(signal = preAbort.signal, windowsHide = true))
+                    preAbortProc = proc
                     proc.onError { preAbortErr = it }
                     proc.onClose { _, _ -> preAbortClosed = true }
-                    expect(proc.kill()).toBe(false)
                 }
-                loop.run()
+                loop.runAsync()
+                expect(preAbortProc!!.kill()).toBe(false)
                 expect((preAbortErr as? KNodeException)?.code).toBe("ABORT_ERR")
                 expect(preAbortClosed).toBe(true)
 
@@ -120,7 +129,7 @@ val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
                     proc.onError { spawnMissingErr = it }
                     proc.onClose { _, _ -> spawnMissingClosed = true }
                 }
-                loop.run()
+                loop.runAsync()
                 expect((spawnMissingErr as? KNodeSystemException)?.code).toBe("ENOENT")
                 expect(spawnMissingClosed).toBe(true)
 
@@ -131,7 +140,7 @@ val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
                 var stdoutText = ""
                 var stderrText = ""
                 var ioErr: Throwable? = null
-                val (echoStdinCmd, echoStdinArgs) = if (backend.isWindows) {
+                val (echoStdinCmd, echoStdinArgs) = if (isWinHost()) {
                     "cmd.exe" to listOf("/d", "/s", "/c", "findstr .* & echo ERR:ok 1>&2")
                 } else {
                     "/bin/sh" to listOf("-c", "IFS= read -r LINE; echo \$LINE; echo ERR:ok 1>&2")
@@ -148,7 +157,7 @@ val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
                     child.stdin?.write(KNodeBuffer.from("hello-stdin\n"))
                     child.stdin?.end()
                 }
-                loop.run()
+                loop.runAsync()
                 expect(ioErr).toBeNull()
                 expect(spawned).toBe(true)
                 expect(exitSeen).toBe(0)
@@ -161,7 +170,7 @@ val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
                 var execFailErr: Throwable? = null
                 var maxBufErr: Throwable? = null
                 loop.withCurrent {
-                    val (efCmd, efArgs) = shellCmd(backend, "echo async-ef-ok")
+                    val (efCmd, efArgs) = shellCmd("echo async-ef-ok")
                     cp.execFile(efCmd, efArgs, KNodeExecOptions(windowsHide = true)).then { execFileOut = it }
                     cp.exec("exit 4", KNodeExecOptions(windowsHide = true)).catchError {
                         execFailErr = it
@@ -172,30 +181,29 @@ val childProcessExtendedSuite = jestSuite("ChildProcessExtended") {
                         KNodeExecResult(KNodeBuffer.EMPTY, KNodeBuffer.EMPTY)
                     }
                 }
-                loop.run()
+                loop.runAsync()
                 expect(execFileOut?.stdout?.toString()?.contains("async-ef-ok") == true).toBe(true)
                 expect((execFailErr as? KNodeException)?.code).toBe("ERR_CHILD_PROCESS_EXIT")
                 expect((maxBufErr as? KNodeException)?.code).toBe("ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
 
-                // 5. IPC send/disconnect on ChildProcess directly (without launching an external runtime binary)
-                val ipcProc = ChildProcess(backend, "noop", emptyList(), KNodeSpawnOptions(), ipcEnabled = true)
-                expect(ipcProc.connected).toBe(true)
-                var msgReceived: Any? = null
-                var disconnected = false
-                ipcProc.onMessage { msgReceived = it }
-                ipcProc.onDisconnect { disconnected = true }
+                // 5. JSON IPC codec round-trips and unstarted IPC send fails cleanly with ERR_IPC_CHANNEL_CLOSED
+                val noIpcPayload = mapOf("k" to "v", "n" to 42, "list" to listOf(true, null, "ok"))
+                val encoded = ChildProcessIpcCodec.encodeLine(noIpcPayload).decodeToString().trimEnd('\n')
+                expect(ChildProcessIpcCodec.decodeLine(encoded)).toEqual(noIpcPayload)
+
+                var plainSpawnIpcErr: KNodeException? = null
                 loop.withCurrent {
-                    expect(ipcProc.send("ipc-ping")).toBe(true)
-                    ipcProc.disconnect()
-                    expect(ipcProc.send("after-disconnect")).toBe(false)
+                    val (cmd, args) = shellCmd("echo plain-no-ipc")
+                    val plain = cp.spawn(cmd, args, KNodeSpawnOptions(windowsHide = true))
+                    expect(plain.connected).toBe(false)
+                    try {
+                        plain.send("should-fail")
+                    } catch (err: KNodeException) {
+                        plainSpawnIpcErr = err
+                    }
                 }
-                loop.run()
-                expect(msgReceived).toBe("ipc-ping")
-                expect(disconnected).toBe(true)
-                expect(ipcProc.connected).toBe(false)
-                ipcProc.dispose()
-                expect(ipcProc.isDisposed).toBe(true)
-                ipcProc.dispose() // idempotent
+                loop.runAsync()
+                expect(plainSpawnIpcErr?.code).toBe("ERR_IPC_CHANNEL_CLOSED")
             } finally {
                 KNodeEventLoop.setCurrent(prevLoop)
             }

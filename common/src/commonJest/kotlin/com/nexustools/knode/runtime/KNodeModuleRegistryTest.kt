@@ -12,6 +12,7 @@ import com.nexustools.knode.api.KNodeFsWatcher
 import com.nexustools.knode.api.KNodePathModule
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.exception.KNodeModuleNotEnabledException
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeReadable
@@ -175,11 +176,66 @@ val knodeModuleRegistrySuite = jestSuite("KNodeModuleRegistry") {
             expect(cryptoCreates).toBe(0)
 
             expect(KNode.isModuleLoaded(KNodeModuleId.PATH)).toBe(true)
-            expect(KNode.pathSlot.isLoaded).toBe(true)
+            expect(KNodeModuleRegistry.getFastOrNull(KNodeModuleId.PATH)).toBe(pathMod)
+            expect(KNodeModuleRegistry.getFastOrLoad(KNodeModuleId.PATH)).toBe(pathMod)
             expect(KNode.isModuleLoaded(KNodeModuleId.FS)).toBe(false)
-            expect(KNode.fsSlot.isLoaded).toBe(false)
+            expect(KNodeModuleRegistry.getFastOrNull(KNodeModuleId.FS)).toBeNull()
             expect(KNode.isModuleLoaded(KNodeModuleId.CRYPTO)).toBe(false)
-            expect(KNode.cryptoSlot.isLoaded).toBe(false)
+            expect(KNodeModuleRegistry.loadedModules()).toEqual(setOf(KNodeModuleId.PATH))
+            expect(KNodeModuleRegistry.registeredModules()).toEqual(
+                setOf(KNodeModuleId.PATH, KNodeModuleId.FS, KNodeModuleId.CRYPTO)
+            )
+            expect(KNodeModuleRegistry.isRegistered(KNodeModuleId.PATH)).toBe(true)
+            expect(KNodeModuleRegistry.isRegistered(KNodeModuleId.DNS)).toBe(false)
+        }
+
+        it("supportsInstanceRegistrationProviderRegistrationFastPathAndContractErrors") {
+            KNodeModuleRegistry.clear()
+            val pathInst = StubPathModule()
+            KNodeModuleRegistry.registerInstance(KNodeModuleId.PATH, pathInst)
+            expect(KNodeModuleRegistry.isLoaded(KNodeModuleId.PATH)).toBe(true)
+            expect(KNodeModuleRegistry.isRegistered(KNodeModuleId.PATH)).toBe(true)
+            expect(KNode.path).toBe(pathInst)
+            expect(KNodeModuleRegistry.getFastOrLoad(KNodeModuleId.PATH)).toBe(pathInst)
+
+            val fsInst = StubFsModule()
+            KNodeModuleRegistry.registerProvider(object : KNodeBuiltinModuleProvider<KNodeFsModule> {
+                override val moduleId: KNodeModuleId = KNodeModuleId.FS
+                override fun create(): KNodeFsModule = fsInst
+            })
+            expect(KNode.isModuleLoaded(KNodeModuleId.FS)).toBe(false)
+            expect(KNode.fs).toBe(fsInst)
+            expect(KNode.isModuleLoaded(KNodeModuleId.FS)).toBe(true)
+
+            KNodeModuleRegistry.lazyDynamicLoadingEnabled = true
+            expect(KNodeModuleRegistry.lazyDynamicLoadingEnabled).toBe(true)
+            KNodeModuleRegistry.lazyDynamicLoadingEnabled = false
+            expect(KNodeModuleRegistry.lazyDynamicLoadingEnabled).toBe(false)
+
+            // Invalid module contract throws typed KNodeException
+            KNodeModuleRegistry.registerInstance(KNodeModuleId.CRYPTO, pathInst)
+            var contractErr: com.nexustools.knode.exception.KNodeException? = null
+            try {
+                KNode.crypto
+            } catch (err: com.nexustools.knode.exception.KNodeException) {
+                contractErr = err
+            }
+            expect(contractErr).toBeNotNull()
+            expect(contractErr!!.code).toBe("ERR_INVALID_MODULE_CONTRACT")
+
+            // Unknown builtin specifier throws ERR_UNKNOWN_BUILTIN_MODULE
+            var unknownErr: com.nexustools.knode.exception.KNodeException? = null
+            try {
+                KNode.require("node:nonexistent")
+            } catch (err: com.nexustools.knode.exception.KNodeException) {
+                unknownErr = err
+            }
+            expect(unknownErr).toBeNotNull()
+            expect(unknownErr!!.code).toBe("ERR_UNKNOWN_BUILTIN_MODULE")
+            expect(KNode.getBuiltinModule("node:nonexistent")).toBeNull()
+
+            KNode.resetSlot(KNodeModuleId.PATH)
+            KNode.resetSlots()
         }
 
         it("unenabledModuleFailsFastAndAll35ModuleIdsResolve") {
@@ -199,6 +255,71 @@ val knodeModuleRegistrySuite = jestSuite("KNodeModuleRegistry") {
             expect(error).toBeNotNull()
             expect(error!!.moduleId).toBe(KNodeModuleId.DNS)
             expect(KNode.getBuiltinModule("node:dns")).toBeNull()
+        }
+
+        it("resolvesAll35KNodePropertiesAndProbesLazyDynamicLoading") {
+            KNodeModuleRegistry.clear()
+            val prevLazy = KNodeModuleRegistry.lazyDynamicLoadingEnabled
+            try {
+                KNodeModuleRegistry.lazyDynamicLoadingEnabled = true
+                expect(KNodeModuleRegistry.getOrNull(KNodeModuleId.ZLIB)).toBeNull()
+            } finally {
+                KNodeModuleRegistry.lazyDynamicLoadingEnabled = prevLazy
+            }
+
+            val mismatchedProvider = StubPathModule()
+            for (id in KNodeModuleId.entries) {
+                KNodeModuleRegistry.registerInstance(id, mismatchedProvider)
+            }
+            expect(KNode.path).toBe(mismatchedProvider)
+
+            val accessors: List<Pair<KNodeModuleId, () -> Any>> = listOf(
+                KNodeModuleId.FS to { KNode.fs },
+                KNodeModuleId.OS to { KNode.os },
+                KNodeModuleId.STREAM to { KNode.stream },
+                KNodeModuleId.NET to { KNode.net },
+                KNodeModuleId.TLS to { KNode.tls },
+                KNodeModuleId.DGRAM to { KNode.dgram },
+                KNodeModuleId.DNS to { KNode.dns },
+                KNodeModuleId.HTTP to { KNode.http },
+                KNodeModuleId.HTTPS to { KNode.https },
+                KNodeModuleId.HTTP2 to { KNode.http2 },
+                KNodeModuleId.CRYPTO to { KNode.crypto },
+                KNodeModuleId.ZLIB to { KNode.zlib },
+                KNodeModuleId.URL to { KNode.url },
+                KNodeModuleId.QUERYSTRING to { KNode.querystring },
+                KNodeModuleId.PUNYCODE to { KNode.punycode },
+                KNodeModuleId.UTIL to { KNode.util },
+                KNodeModuleId.STRING_DECODER to { KNode.stringDecoder },
+                KNodeModuleId.ASSERT to { KNode.assert },
+                KNodeModuleId.TIMERS to { KNode.timers },
+                KNodeModuleId.CONSOLE to { KNode.console },
+                KNodeModuleId.TTY to { KNode.tty },
+                KNodeModuleId.CHILD_PROCESS to { KNode.childProcess },
+                KNodeModuleId.WORKER_THREADS to { KNode.workerThreads },
+                KNodeModuleId.CLUSTER to { KNode.cluster },
+                KNodeModuleId.READLINE to { KNode.readline },
+                KNodeModuleId.PERF_HOOKS to { KNode.perfHooks },
+                KNodeModuleId.ASYNC_HOOKS to { KNode.asyncHooks },
+                KNodeModuleId.DIAGNOSTICS_CHANNEL to { KNode.diagnosticsChannel },
+                KNodeModuleId.VM to { KNode.vm },
+                KNodeModuleId.V8 to { KNode.v8 },
+                KNodeModuleId.INSPECTOR to { KNode.inspector },
+                KNodeModuleId.MODULE to { KNode.module },
+                KNodeModuleId.FETCH to { KNode.fetch },
+                KNodeModuleId.WEBSTREAMS to { KNode.webstreams }
+            )
+            expect(accessors.size).toBe(34)
+            for ((id, getter) in accessors) {
+                var code: String? = null
+                try {
+                    getter()
+                } catch (err: KNodeException) {
+                    code = err.code
+                }
+                expect(code).toBe("ERR_INVALID_MODULE_CONTRACT")
+                expect(KNodeModuleRegistry.isLoaded(id)).toBe(true)
+            }
         }
     }
 }

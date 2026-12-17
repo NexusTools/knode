@@ -1,0 +1,57 @@
+package = com.nexustools.knode.modules.zlib.applecompression
+headers = compression.h
+linkerOpts = -lcompression
+---
+#include <compression.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+static inline void *knode_apple_compression_stream_create(int encode, int *out_ok) {
+    compression_stream *stream = (compression_stream *)calloc(1, sizeof(compression_stream));
+    if (stream == NULL) {
+        if (out_ok != NULL) *out_ok = 0;
+        return NULL;
+    }
+    compression_stream_operation op = encode ? COMPRESSION_STREAM_ENCODE : COMPRESSION_STREAM_DECODE;
+    compression_status st = compression_stream_init(stream, op, COMPRESSION_BROTLI);
+    if (st == COMPRESSION_STATUS_ERROR) {
+        free(stream);
+        if (out_ok != NULL) *out_ok = 0;
+        return NULL;
+    }
+    if (out_ok != NULL) *out_ok = 1;
+    return (void *)stream;
+}
+
+static inline int knode_apple_compression_stream_process(
+    void *raw_stream,
+    const uint8_t *src_ptr,
+    size_t src_size,
+    uint8_t *dst_ptr,
+    size_t dst_size,
+    int finalize,
+    size_t *out_src_rem,
+    size_t *out_dst_rem
+) {
+    if (raw_stream == NULL) return -1;
+    compression_stream *stream = (compression_stream *)raw_stream;
+    stream->src_ptr = src_ptr;
+    stream->src_size = src_size;
+    stream->dst_ptr = dst_ptr;
+    stream->dst_size = dst_size;
+    int flags = finalize ? COMPRESSION_STREAM_FINALIZE : 0;
+    compression_status st = compression_stream_process(stream, flags);
+    if (out_src_rem != NULL) *out_src_rem = stream->src_size;
+    if (out_dst_rem != NULL) *out_dst_rem = stream->dst_size;
+    if (st == COMPRESSION_STATUS_ERROR) return -1;
+    if (st == COMPRESSION_STATUS_END) return 1;
+    return 0;
+}
+
+static inline void knode_apple_compression_stream_destroy(void *raw_stream) {
+    if (raw_stream != NULL) {
+        compression_stream *stream = (compression_stream *)raw_stream;
+        compression_stream_destroy(stream);
+        free(stream);
+    }
+}

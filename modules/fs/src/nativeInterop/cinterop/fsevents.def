@@ -1,0 +1,126 @@
+package = com.nexustools.knode.modules.fs.fsevents
+linkerOpts = -framework CoreServices -framework CoreFoundation
+---
+#include <CoreServices/CoreServices.h>
+#include <dispatch/dispatch.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+static inline uint32_t knode_fsevents_item_event_mask(void) {
+    return (uint32_t)(kFSEventStreamEventFlagItemCreated |
+                      kFSEventStreamEventFlagItemRemoved |
+                      kFSEventStreamEventFlagItemRenamed |
+                      kFSEventStreamEventFlagItemModified |
+                      kFSEventStreamEventFlagItemInodeMetaMod |
+                      kFSEventStreamEventFlagItemChangeOwner |
+                      kFSEventStreamEventFlagItemXattrMod);
+}
+
+static inline uint32_t knode_fsevents_rename_event_mask(void) {
+    return (uint32_t)(kFSEventStreamEventFlagItemCreated |
+                      kFSEventStreamEventFlagItemRemoved |
+                      kFSEventStreamEventFlagItemRenamed);
+}
+
+typedef void (*knode_fsevents_cb)(const char *path, uint32_t flags, void *ctx);
+
+typedef struct knode_fsevents_session {
+    FSEventStreamRef stream;
+    dispatch_queue_t queue;
+    knode_fsevents_cb cb;
+    void *ctx;
+    volatile int stopped;
+} knode_fsevents_session;
+
+static void knode_fsevents_trampoline(
+    ConstFSEventStreamRef streamRef,
+    void *clientCallBackInfo,
+    size_t numEvents,
+    void *eventPaths,
+    const FSEventStreamEventFlags *eventFlags,
+    const FSEventStreamEventId *eventIds
+) {
+    (void)streamRef;
+    (void)eventIds;
+    knode_fsevents_session *sess = (knode_fsevents_session *)clientCallBackInfo;
+    if (sess == NULL || sess->stopped) return;
+    const char **paths = (const char **)eventPaths;
+    for (size_t i = 0; i < numEvents; i++) {
+        if (sess->stopped) break;
+        sess->cb(paths[i], (uint32_t)eventFlags[i], sess->ctx);
+    }
+}
+
+static void knode_fsevents_noop_barrier(void *ctx) {
+    (void)ctx;
+}
+
+static knode_fsevents_session *knode_fsevents_start(
+    const char *root_path,
+    knode_fsevents_cb cb,
+    void *ctx
+) {
+    CFStringRef cfPath = CFStringCreateWithCString(kCFAllocatorDefault, root_path, kCFStringEncodingUTF8);
+    if (cfPath == NULL) return NULL;
+    CFArrayRef paths = CFArrayCreate(kCFAllocatorDefault, (const void **)&cfPath, 1, &kCFTypeArrayCallBacks);
+    CFRelease(cfPath);
+    if (paths == NULL) return NULL;
+
+    knode_fsevents_session *sess = (knode_fsevents_session *)calloc(1, sizeof(knode_fsevents_session));
+    if (sess == NULL) {
+        CFRelease(paths);
+        return NULL;
+    }
+    sess->cb = cb;
+    sess->ctx = ctx;
+    sess->stopped = 0;
+
+    FSEventStreamContext streamCtx = { 0, sess, NULL, NULL, NULL };
+    FSEventStreamCreateFlags flags = kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer;
+    FSEventStreamRef stream = FSEventStreamCreate(
+        kCFAllocatorDefault,
+        knode_fsevents_trampoline,
+        &streamCtx,
+        paths,
+        kFSEventStreamEventIdSinceNow,
+        0.01,
+        flags
+    );
+    CFRelease(paths);
+    if (stream == NULL) {
+        free(sess);
+        return NULL;
+    }
+
+    dispatch_queue_t q = dispatch_queue_create("com.nexustools.knode.fsevents", DISPATCH_QUEUE_SERIAL);
+    if (q == NULL) {
+        FSEventStreamRelease(stream);
+        free(sess);
+        return NULL;
+    }
+    dispatch_queue_set_specific(q, sess, sess, NULL);
+    sess->stream = stream;
+    sess->queue = q;
+    FSEventStreamSetDispatchQueue(stream, q);
+    if (!FSEventStreamStart(stream)) {
+        FSEventStreamInvalidate(stream);
+        FSEventStreamRelease(stream);
+        dispatch_release(q);
+        free(sess);
+        return NULL;
+    }
+    return sess;
+}
+
+static void knode_fsevents_stop(knode_fsevents_session *sess) {
+    if (sess == NULL) return;
+    sess->stopped = 1;
+    FSEventStreamStop(sess->stream);
+    FSEventStreamInvalidate(sess->stream);
+    FSEventStreamRelease(sess->stream);
+    if (dispatch_get_specific(sess) != sess) {
+        dispatch_sync_f(sess->queue, sess, knode_fsevents_noop_barrier);
+    }
+    dispatch_release(sess->queue);
+    free(sess);
+}

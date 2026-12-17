@@ -8,11 +8,11 @@ internal actual object JestJsPlatformBridge {
         return js(
             "(function(n){" +
                 "if (typeof globalThis.process !== 'undefined' && typeof globalThis.process.getBuiltinModule === 'function') {" +
-                "  try { return globalThis.process.getBuiltinModule('node:' + n) || globalThis.process.getBuiltinModule(n); } catch(e) {}" +
+                "  try { return globalThis.process.getBuiltinModule('node:' + n) || globalThis.process.getBuiltinModule(n); } catch(e) { if (e && e.code !== 'MODULE_NOT_FOUND' && e.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') console.warn('[kjest] getBuiltinModule failed:', e); }" +
                 "}" +
-                "if (typeof require === 'function') { try { return require(n); } catch(e) {} }" +
+                "if (typeof require === 'function') { try { return require(n); } catch(e) { if (e && e.code !== 'MODULE_NOT_FOUND' && e.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') console.warn('[kjest] require failed:', e); } }" +
                 "if (typeof globalThis.process !== 'undefined' && globalThis.process.mainModule && typeof globalThis.process.mainModule.require === 'function') {" +
-                "  try { return globalThis.process.mainModule.require(n); } catch(e) {}" +
+                "  try { return globalThis.process.mainModule.require(n); } catch(e) { if (e && e.code !== 'MODULE_NOT_FOUND' && e.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') console.warn('[kjest] mainModule.require failed:', e); }" +
                 "}" +
                 "return null;" +
             "})"
@@ -103,7 +103,7 @@ internal actual object JestJsPlatformBridge {
                 "      });" +
                 "    }" +
                 "  }" +
-                "} catch(e) {}" +
+                "} catch(e) { console.error('[kjest] notifyBrowserComplete failed:', e); }" +
             "})"
         )(code)
     }
@@ -131,7 +131,7 @@ internal actual object JestJsPlatformBridge {
                         "      return true;" +
                         "    }" +
                         "  }" +
-                        "} catch(e) {}" +
+                        "} catch(e) { console.error('[kjest] fsWriteText browser report failed:', e); }" +
                         "return false;" +
                     "})"
                 )(path, content) as Boolean
@@ -190,7 +190,7 @@ internal actual object JestJsPlatformBridge {
     }
 
     actual fun shouldDeferMainExecution(): Boolean =
-        js("typeof globalThis !== 'undefined' && globalThis.__GENERICUI_DEFER_MAIN_RUNNER__ === true") as Boolean
+        js("typeof globalThis !== 'undefined' && globalThis.__KJEST_DEFER_MAIN_RUNNER__ === true") as Boolean
 
     private fun drainLines(buf: StringBuilder, isErr: Boolean) {
         while (true) {
@@ -218,7 +218,7 @@ internal actual object JestJsPlatformBridge {
                 "      globalThis.fetch(cb + '/__kjest_log', { method: 'POST', body: msg + '\\n', keepalive: true });" +
                 "    }" +
                 "  }" +
-                "} catch(e) {}" +
+                "} catch(e) { console.error('[kjest] emitBrowserLog failed:', e); }" +
             "})"
         )(line)
     }

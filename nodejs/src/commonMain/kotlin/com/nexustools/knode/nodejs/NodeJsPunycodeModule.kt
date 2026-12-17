@@ -4,36 +4,40 @@ package com.nexustools.knode.nodejs
 
 import com.nexustools.knode.api.KNodePunycodeModule
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:punycode`.
  */
 class NodeJsPunycodeModule : KNodePunycodeModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:punycode")
-    }
+    private var cached: NodePunycodeExternal? = null
+
+    private inline fun raw(): NodePunycodeExternal =
+        cached ?: loadNodeBuiltin<NodePunycodeExternal>("node:punycode").also { cached = it }
 
     override val version: String
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(rawModule, "version")) ?: ""
+        get() = raw().version ?: ""
 
-    override fun decode(input: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "decode", NodeJsModuleBridge.fromString(input))
-        ) ?: ""
+    override fun decode(input: String): String = mapNodeError { raw().decode(input) }
 
-    override fun encode(input: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "encode", NodeJsModuleBridge.fromString(input))
-        ) ?: ""
+    override fun encode(input: String): String = mapNodeError { raw().encode(input) }
 
-    override fun toASCII(domain: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "toASCII", NodeJsModuleBridge.fromString(domain))
-        ) ?: ""
+    override fun toASCII(domain: String): String = mapNodeError { raw().toASCII(domain) }
 
-    override fun toUnicode(domain: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "toUnicode", NodeJsModuleBridge.fromString(domain))
-        ) ?: ""
+    override fun toUnicode(domain: String): String {
+        val at = domain.lastIndexOf('@')
+        val normalized = if (at >= 0) {
+            domain.substring(0, at + 1) + normalizeDomainPart(domain.substring(at + 1))
+        } else {
+            normalizeDomainPart(domain)
+        }
+        return mapNodeError { raw().toUnicode(normalized) }
+    }
+
+    private fun normalizeDomainPart(part: String): String {
+        if (!part.contains("xn--", ignoreCase = true)) return part
+        return part.split('.').joinToString(".") { label ->
+            val lower = label.lowercase()
+            if (lower.startsWith("xn--")) lower else label
+        }
+    }
 }

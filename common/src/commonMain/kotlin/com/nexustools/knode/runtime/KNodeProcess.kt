@@ -9,7 +9,9 @@ import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.loop.knodeMonotonicNanos
 import com.nexustools.knode.promise.KNodePromise
+import kotlin.concurrent.Volatile
 
 /**
  * Node.js-compatible `process` singleton exposing environment, stdio, lifecycle hooks,
@@ -62,7 +64,7 @@ object KNodeProcess : KNodeEventEmitter() {
             heapUsed = 0L
         )
 
-        override fun hrtimeNanos(): Long = KNodeEventLoop.default.hook.monotonicNanos()
+        override fun hrtimeNanos(): Long = knodeMonotonicNanos()
 
         override fun exit(code: Int): Nothing =
             throw KNodeUnsupportedCapabilityException("process.exit($code) requires an installed platform backend")
@@ -121,10 +123,11 @@ object KNodeProcess : KNodeEventEmitter() {
         override fun dispose() = fail()
     }
 
-    private val backendLock = KNodePlatformLock()
     private val defaultBackend = DefaultProcessBackend()
+
+    @Volatile
     private var activeBackend: KNodeProcessBackend = defaultBackend
-    private val startTimeNanos: Long = KNodeEventLoop.default.hook.monotonicNanos()
+    private val startTimeNanos: Long = knodeMonotonicNanos()
 
     private val unconfiguredStdin = UnconfiguredReadable("process.stdin")
     private val unconfiguredStdout = UnconfiguredWritable("process.stdout")
@@ -169,7 +172,10 @@ object KNodeProcess : KNodeEventEmitter() {
         "kotlin" to KotlinVersion.CURRENT.toString()
     )
 
+    @Volatile
     var title: String = "knode"
+
+    @Volatile
     var exitCode: Int? = null
 
     val eventLoop: KNodeEventLoop
@@ -248,15 +254,11 @@ object KNodeProcess : KNodeEventEmitter() {
     }
 
     fun installBackend(backend: KNodeProcessBackend) {
-        backendLock.withLock {
-            activeBackend = backend
-        }
+        activeBackend = backend
     }
 
     fun resetBackend() {
-        backendLock.withLock {
-            activeBackend = defaultBackend
-        }
+        activeBackend = defaultBackend
     }
 
     fun cwd(): String = currentBackend().cwd()
@@ -297,6 +299,5 @@ object KNodeProcess : KNodeEventEmitter() {
     fun getBuiltinModule(specifier: String): KNodeBuiltinModule? =
         KNode.getBuiltinModule(specifier)
 
-    private fun currentBackend(): KNodeProcessBackend =
-        backendLock.withLock { activeBackend }
+    private fun currentBackend(): KNodeProcessBackend = activeBackend
 }

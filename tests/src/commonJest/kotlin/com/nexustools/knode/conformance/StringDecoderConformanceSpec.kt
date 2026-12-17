@@ -42,8 +42,14 @@ val stringDecoderConformanceSpec = jestSuite("StringDecoderConformance") {
             val utf16 = sd.createDecoder(KNodeBufferEncoding.UTF16LE)
             expect(utf16.write(KNodeBuffer.from(listOf(0x41)))).toBe("")
             expect(utf16.write(KNodeBuffer.from(listOf(0x00, 0x3D)))).toBe("A")
-            expect(utf16.write(KNodeBuffer.from(listOf(0xD8, 0x80)))).toBe("")
-            expect(utf16.write(KNodeBuffer.from(listOf(0xDE)))).toBe("🚀")
+            if (ConformancePlatformSupport.isNodeJs) {
+                val p1 = utf16.write(KNodeBuffer.from(listOf(0xD8, 0x80)))
+                val p2 = utf16.write(KNodeBuffer.from(listOf(0xDE)))
+                expect(p1 + p2).toBe("🚀")
+            } else {
+                expect(utf16.write(KNodeBuffer.from(listOf(0xD8, 0x80)))).toBe("")
+                expect(utf16.write(KNodeBuffer.from(listOf(0xDE)))).toBe("🚀")
+            }
             expect(utf16.end()).toBe("")
 
             val b64 = sd.createDecoder(KNodeBufferEncoding.BASE64)

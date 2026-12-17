@@ -4,8 +4,8 @@ import com.nexustools.knode.api.KNodeChildProcess
 import com.nexustools.knode.api.KNodeClusterWorker
 import com.nexustools.knode.events.KNodeEventEmitter
 import com.nexustools.knode.events.KNodeEventListener
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.io.KNodeDisposable
-import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.runtime.KNodePlatformLock
 
 /**
@@ -18,7 +18,7 @@ open class ClusterWorker internal constructor(
     private val lock = KNodePlatformLock()
     private var exitedAfterDisconnectFlag = false
     private var deadFlag = false
-    private var connectedFlag = true
+    private var connectedFlag = process.connected
     private var disposedFlag = false
 
     override val exitedAfterDisconnect: Boolean
@@ -44,13 +44,10 @@ open class ClusterWorker internal constructor(
     }
 
     override fun send(message: Any?): Boolean {
-        if (!isConnected()) return false
-        if (!process.send(message)) {
-            KNodeEventLoop.current().nextTick {
-                emit("message", message)
-            }
+        if (!isConnected()) {
+            throw KNodeException("IPC channel is closed", code = "ERR_IPC_CHANNEL_CLOSED")
         }
-        return true
+        return process.send(message)
     }
 
     override fun kill(signal: String) {

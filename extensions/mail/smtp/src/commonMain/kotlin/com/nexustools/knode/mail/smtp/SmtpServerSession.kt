@@ -9,8 +9,10 @@ import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.mail.common.DotStuffingCodec
 import com.nexustools.knode.mail.common.MailAuthMechanism
 import com.nexustools.knode.mail.common.MailSecurityMode
+import com.nexustools.knode.modules.tls.KNodeTlsUpgrade
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
@@ -224,7 +226,7 @@ class SmtpServerSession internal constructor(
                     sendResponse(SmtpResponse.single(220, "2.0.0 Ready to start TLS"))
                     socket.flush().await()
                     val upgraded = try {
-                        SmtpTlsUpgrader.upgradeServer(
+                        KNodeTlsUpgrade.upgradeServer(
                             socket = socket,
                             initialBufferedBytes = leftover,
                             tlsOptions = options.tlsOptions,
@@ -270,9 +272,19 @@ class SmtpServerSession internal constructor(
                 try {
                     socket.flush().await()
                     socket.end().await()
-                } catch (_: Throwable) {
+                } catch (err: Exception) {
+                    if (err is CancellationException) throw err
+                    val msg = err.message.orEmpty()
+                    val benignClose = msg.contains("closed", ignoreCase = true) ||
+                        msg.contains("ECONNRESET", ignoreCase = true) ||
+                        msg.contains("EPIPE", ignoreCase = true) ||
+                        msg.contains("EOF", ignoreCase = true)
+                    if (!benignClose && server.listenerCount("error") > 0) {
+                        server.emit("error", err)
+                    }
+                } finally {
+                    close()
                 }
-                close()
             }
             else -> sendResponse(SmtpResponse.single(502, "5.5.1 Unrecognized command '$verb'"))
         }

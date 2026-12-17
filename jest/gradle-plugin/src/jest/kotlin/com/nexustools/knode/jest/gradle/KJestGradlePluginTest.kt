@@ -44,7 +44,11 @@ object KJestGradlePluginTest {
                 assertEquals(120L, ext.taskTimeoutSeconds.get())
                 assertEquals(false, ext.coverage.get())
                 assertEquals("jest", ext.sourceSetTreeName.get())
-                assertEquals(true, ext.allowLegacyTestSourceSets.get())
+                assertEquals(false, ext.allowLegacyTestSourceSets.get())
+                assertEquals(true, ext.autoCreateCompilationTree.get())
+                assertEquals(false, ext.allowSkipModifierSelfTests.get())
+                assertEquals(emptyList<String>(), ext.allowedSourceSetTreeSuffixes.get())
+                assertEquals(emptyList<String>(), ext.extraSuiteFactoryPatterns.get())
                 assertEquals(true, ext.enforceAntiCheat.get())
                 assertEquals(true, ext.autoAddJestCoreDependency.get())
                 assertEquals(false, ext.nativeCoverage.get())
@@ -98,8 +102,8 @@ object KJestGradlePluginTest {
                 )
                 assertEquals(true, jvmExec?.junitXmlEnabled?.get())
                 assertEquals(
-                    File(dir, "build/test-results/jestJvm").absolutePath,
-                    jvmExec?.junitXmlOutputDir?.get()?.asFile?.absolutePath
+                    File(dir, "build/test-results/jestJvm").canonicalPath,
+                    jvmExec?.junitXmlOutputDir?.get()?.asFile?.canonicalPath
                 )
 
                 val legacyTest = project.tasks.findByName("test")

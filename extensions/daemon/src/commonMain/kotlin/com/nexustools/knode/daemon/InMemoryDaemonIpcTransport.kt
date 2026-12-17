@@ -19,6 +19,7 @@ class InMemoryDaemonIpcTransport : DaemonIpcTransport {
     private val lock = KNodePlatformLock()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val eventListeners = mutableListOf<(DaemonIpcEvent) -> Unit>()
+    private val responseFlushedListeners = mutableListOf<(DaemonIpcRequest, DaemonIpcResponse) -> Unit>()
     private var serverHandler: (suspend (DaemonIpcRequest) -> DaemonIpcResponse)? = null
     private var serverActive: Boolean = false
     private var clientConnected: Boolean = false
@@ -96,19 +97,29 @@ class InMemoryDaemonIpcTransport : DaemonIpcTransport {
 
         val deferred = CompletableDeferred<DaemonIpcResponse>()
         scope.launch {
+            var resolvedResp: DaemonIpcResponse? = null
             try {
                 val resp = handler(wireRequest)
                 val encodedResp = BinaryJson.encodeValue(resp.toBinaryValue())
                 val decodedRespBv = BinaryJson.decodeValueOrNull(encodedResp)
                 val wireResp = decodedRespBv?.let { DaemonIpcResponse.fromBinaryValue(it) } ?: resp
+                resolvedResp = wireResp
                 deferred.complete(wireResp)
             } catch (t: Throwable) {
-                deferred.complete(
-                    DaemonIpcResponse.error(
-                        replyToId = request.id,
-                        message = t.message ?: t::class.simpleName ?: "IPC request failed"
-                    )
+                val errResp = DaemonIpcResponse.error(
+                    replyToId = request.id,
+                    message = t.message ?: t::class.simpleName ?: "IPC request failed"
                 )
+                resolvedResp = errResp
+                deferred.complete(errResp)
+            } finally {
+                val finalResp = resolvedResp
+                if (finalResp != null) {
+                    val listeners = lock.withLock { responseFlushedListeners.toList() }
+                    for (listener in listeners) {
+                        listener(wireRequest, finalResp)
+                    }
+                }
             }
         }
         return withTimeout(timeoutMs.coerceAtLeast(50L)) {
@@ -139,10 +150,22 @@ class InMemoryDaemonIpcTransport : DaemonIpcTransport {
         }
     }
 
+    override fun onResponseFlushed(listener: (DaemonIpcRequest, DaemonIpcResponse) -> Unit): () -> Unit {
+        lock.withLock {
+            responseFlushedListeners.add(listener)
+        }
+        return {
+            lock.withLock {
+                responseFlushedListeners.remove(listener)
+            }
+        }
+    }
+
     override fun close() {
         super.close()
         lock.withLock {
             eventListeners.clear()
+            responseFlushedListeners.clear()
         }
         scope.cancel()
     }

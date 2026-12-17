@@ -25,9 +25,9 @@ class NodeJsEventLoopHook(
         }
     }
 
-    override fun currentTimeMillis(): Long = NodeJsModuleBridge.currentTimeMillis().toLong()
+    override fun currentTimeMillis(): Long = jsDateNow().toLong()
 
-    override fun monotonicNanos(): Long = NodeJsModuleBridge.hrtimeNanos().toLong()
+    override fun monotonicNanos(): Long = jsHrtimeNanos().toLong()
 
     override fun wakeUp() {
         // Node.js libuv loop handles asynchronous wakeup automatically.

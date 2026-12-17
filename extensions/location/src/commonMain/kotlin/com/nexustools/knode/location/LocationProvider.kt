@@ -54,3 +54,5 @@ interface LocationProvider {
 
     fun readDeviceMotion(): DeviceMotionData?
 }
+
+internal expect fun createPlatformLocationProvider(): LocationProvider

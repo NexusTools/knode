@@ -1,5 +1,6 @@
 package com.nexustools.knode.jest
 
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteRegistry
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.jest.expect.AssertionFailureError
@@ -148,6 +149,82 @@ val jestJUnitXmlReporterTestSuite = jestSuite("JestJUnitXmlReporterTest") {
                 PlatformSnapshotStorage.delete(combinedPath)
                 PlatformSnapshotStorage.delete(fileA)
                 PlatformSnapshotStorage.delete(fileB)
+            }
+        }
+
+        it("covers empty reports, stdout writer, surrogate XML escaping, collision filenames, and pre-1970 timestamps") {
+            val written = StringBuilder()
+            val stdoutReporter = JestJUnitXmlReporter(writer = { written.append(it) })
+            val emptyReport = JestRunReport(outcomes = emptyList(), durationMs = Double.NaN, startTimeMs = -86_400_000L)
+            stdoutReporter.onRunComplete(emptyReport)
+            expect(written.toString()).toContain("<testsuites tests=\"0\" failures=\"0\" errors=\"0\" skipped=\"0\" time=\"0.000\"/>")
+
+            val emptyNamedXml = JestJUnitXmlReporter.formatRunReport(emptyReport, suiteNameOverride = "SoloEmpty")
+            expect(emptyNamedXml).toContain("""<testsuites name="SoloEmpty" tests="0"""")
+            expect(emptyNamedXml).toContain("""<testsuite name="SoloEmpty" tests="0" failures="0" errors="0" skipped="0" time="0.000" timestamp="1969-12-31T00:00:00Z">""")
+
+            val dir = "build/test-tmp/junit-edge-out"
+            val pathA = "$dir/TEST-Suite_A.xml"
+            val pathA2 = "$dir/TEST-Suite_A-2.xml"
+            val pathSanitized = "$dir/TEST-suite.xml"
+            val pathEmptyOverride = "$dir/TEST-EmptyDirSuite.xml"
+            try {
+                // Empty per-suite dir with suiteNameOverride
+                JestJUnitXmlReporter(perSuiteOutputDir = dir, suiteNameOverride = "EmptyDirSuite").onRunComplete(emptyReport)
+                expect(PlatformSnapshotStorage.exists(pathEmptyOverride)).toBe(true)
+
+                // Empty per-suite dir without suiteNameOverride writes nothing
+                JestJUnitXmlReporter(perSuiteOutputDir = dir).onRunComplete(emptyReport)
+
+                // Colliding sanitized suite names, blank sanitized name, expectedFailure+retries, null error+failureMessage
+                val edgeOutcomes = listOf(
+                    JestTestOutcome(
+                        suiteName = "Suite/A",
+                        testName = "retry-expected-fail",
+                        fullName = "Suite/A > retry-expected-fail",
+                        ancestors = emptyList(),
+                        status = JestTestStatus.PASSED,
+                        durationMs = -5.0,
+                        expectedFailure = true,
+                        retryCount = 2
+                    ),
+                    JestTestOutcome(
+                        suiteName = "Suite:A",
+                        testName = "unknown-failure",
+                        fullName = "Suite:A > unknown-failure",
+                        ancestors = emptyList(),
+                        status = JestTestStatus.FAILED,
+                        durationMs = 10.0,
+                        error = null,
+                        failureMessage = null
+                    ),
+                    JestTestOutcome(
+                        suiteName = "!!!",
+                        testName = "blank-name-suite",
+                        fullName = "!!! > blank-name-suite",
+                        ancestors = listOf("!!!"),
+                        status = JestTestStatus.PASSED,
+                        durationMs = 1.0
+                    )
+                )
+                val edgeReport = JestRunReport(edgeOutcomes, durationMs = 11.0, startTimeMs = 0L)
+                val perSuiteReporter = JestJUnitXmlReporter(perSuiteOutputDir = dir, suiteNameOverride = "IgnoredOnMulti")
+                perSuiteReporter.onRunComplete(edgeReport)
+                expect(PlatformSnapshotStorage.readText(pathA)).toContain("expectedFailure=true, retries=2")
+                expect(PlatformSnapshotStorage.readText(pathA2)).toContain("""<failure message="Test failed" type="AssertionError">""")
+                expect(PlatformSnapshotStorage.exists(pathSanitized)).toBe(true)
+
+                // Surrogate pairs, lone high/low surrogates, PUA char \uE001, and entities
+                val loneHigh = charArrayOf(0xD83D.toChar()).concatToString()
+                val loneLow = charArrayOf(0xDE80.toChar()).concatToString()
+                val raw = "ok\uD83D\uDE80hi${loneHigh}lo${loneLow}pua\uE001>&<\"'"
+                expect(JestJUnitXmlReporter.stripIllegalXmlChars(raw)).toBe("ok\uD83D\uDE80hilopua\uE001>&<\"'")
+                expect(JestJUnitXmlReporter.escapeXml(raw)).toBe("ok\uD83D\uDE80hilopua\uE001&gt;&amp;&lt;&quot;&apos;")
+            } finally {
+                PlatformSnapshotStorage.delete(pathA)
+                PlatformSnapshotStorage.delete(pathA2)
+                PlatformSnapshotStorage.delete(pathSanitized)
+                PlatformSnapshotStorage.delete(pathEmptyOverride)
             }
         }
     }

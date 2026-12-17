@@ -1,91 +1,23 @@
 package com.nexustools.knode.ipc
 
-import java.io.EOFException
-import java.io.IOException
-import java.io.RandomAccessFile
-import kotlin.concurrent.Volatile
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 
 /**
- * Fallback Windows Named Pipe client connection via [RandomAccessFile] for JVMs older than JDK 22
- * or where `java.lang.foreign` native access is disabled.
+ * Windows Named Pipe client connector backed by [JvmWindowsNamedPipeBridge] (`WaitNamedPipeW` + overlapped I/O)
+ * and failing fast with [KNodeUnsupportedCapabilityException] when the FFM Win32 bridge is unavailable.
  */
-internal class JvmFallbackNamedPipeClientConnection private constructor(
-    private val raf: RandomAccessFile,
-    maxPacketBytes: Int
-) : BaseFramedIpcConnection(maxPacketBytes = maxPacketBytes) {
-
-    @Volatile
-    var lastTeardownError: Throwable? = null
-        private set
-
-    override fun writeFrameBytes(framedBytes: ByteArray): Boolean {
-        return try {
-            raf.write(framedBytes)
-            true
-        } catch (e: IOException) {
-            lastTeardownError = lastTeardownError ?: e
-            emitError(e)
-            close()
-            false
+internal object JvmFallbackNamedPipeClientConnection {
+    fun connect(
+        pipeName: String,
+        timeoutMs: Int,
+        config: IpcConfig
+    ): IpcConnection? {
+        if (!JvmWindowsNamedPipeBridge.isSupported()) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "ipc.windowsNamedPipe",
+                message = "Win32 Named Pipe client requires JDK 22+ FFM bridge with WaitNamedPipeW and overlapped timeouts."
+            )
         }
-    }
-
-    override fun readFrameBytes(
-        count: Int,
-        initialTimeoutMs: Int,
-        isHeader: Boolean
-    ): ByteArray? {
-        return try {
-            val out = ByteArray(count)
-            raf.readFully(out)
-            out
-        } catch (e: EOFException) {
-            lastTeardownError = lastTeardownError ?: e
-            close()
-            null
-        } catch (e: IOException) {
-            lastTeardownError = lastTeardownError ?: e
-            emitError(e)
-            close()
-            null
-        }
-    }
-
-    override fun closeTransport() {
-        try {
-            raf.close()
-        } catch (e: IOException) {
-            lastTeardownError = lastTeardownError ?: e
-        }
-    }
-
-    companion object {
-        fun connect(
-            pipeName: String,
-            timeoutMs: Int,
-            config: IpcConfig
-        ): IpcConnection? {
-            if (pipeName.isBlank()) return null
-            val effectiveTimeoutMs = timeoutMs.coerceAtLeast(1).toLong()
-            val deadlineNanos = System.nanoTime() + effectiveTimeoutMs * 1_000_000L
-            while (true) {
-                try {
-                    val raf = RandomAccessFile(pipeName, "rw")
-                    return JvmFallbackNamedPipeClientConnection(raf, config.maxPacketBytes)
-                } catch (e: IOException) {
-                    val msg = e.message?.lowercase().orEmpty()
-                    val busy = msg.contains("busy") || msg.contains("231")
-                    if (!busy || System.nanoTime() >= deadlineNanos) {
-                        return null
-                    }
-                    try {
-                        Thread.sleep(15L)
-                    } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        return null
-                    }
-                }
-            }
-        }
+        return JvmWindowsNamedPipeBridge.connect(pipeName, timeoutMs, config)
     }
 }

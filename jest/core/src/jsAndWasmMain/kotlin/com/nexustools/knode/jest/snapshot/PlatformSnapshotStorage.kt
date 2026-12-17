@@ -12,7 +12,7 @@ internal actual object PlatformSnapshotStorage {
     }
 
     actual fun writeText(path: String, content: String) {
-        if (!JestJsPlatformBridge.fsWriteText(path, content)) {
+        if (!JestJsPlatformBridge.fsWriteText(path, content) || !JestJsPlatformBridge.isNodeJs()) {
             inMemorySnapshots[normalizeKey(path)] = content
         }
     }

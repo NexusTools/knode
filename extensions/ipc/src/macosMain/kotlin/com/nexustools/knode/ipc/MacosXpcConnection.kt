@@ -12,6 +12,7 @@ import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeStreamOptions
 import com.nexustools.knode.modules.stream.Duplex
 import com.nexustools.knode.promise.KNodePromise
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.ULongVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
@@ -62,7 +63,7 @@ internal class MacosXpcConnection(
     private val announced = AtomicBoolean(false)
     private val closeNotified = AtomicBoolean(false)
 
-    private val listenerMutex = IpcMutex()
+    private val listenerMutex = KNodePlatformLock()
     private val packetListeners = mutableListOf<(IpcPacket) -> Unit>()
     private val closeListeners = mutableListOf<() -> Unit>()
     private val errorListeners = mutableListOf<(Throwable) -> Unit>()

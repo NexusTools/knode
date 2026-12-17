@@ -1,6 +1,7 @@
 package com.nexustools.knode.jest
 
 import com.nexustools.knode.exception.KNodeAssertionError
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.JestSuiteRegistry
 import com.nexustools.knode.jest.dsl.jestSuite
@@ -342,6 +343,53 @@ val jestRunnerEngineDeepTestSuite: JestSuiteNode = jestSuite("JestRunnerEngineDe
             val jsonStdoutReporters = JestRunnerEngine.buildReporters(JestRunConfig(json = true))
             expect(jsonStdoutReporters).toHaveLength(1)
             expect(jsonStdoutReporters[0]).toBeInstanceOf(JestJsonReporter::class)
+
+            val htmlDefaultReporters = JestRunnerEngine.buildReporters(JestRunConfig(html = true))
+            expect(htmlDefaultReporters[0]).toBeInstanceOf(JestConsoleReporter::class)
+            expect(htmlDefaultReporters[1]).toBeInstanceOf(JestHtmlReporter::class)
+
+            val htmlCustomReporters = JestRunnerEngine.buildReporters(JestRunConfig(html = true, outputFile = "build/test-tmp/out.html"))
+            expect(htmlCustomReporters[1]).toBeInstanceOf(JestHtmlReporter::class)
+        }
+
+        it("handles hook timeouts, JestEnvironment per-test lifecycle, and JestRunnerEngine.runSuites") {
+            val envEvents = mutableListOf<String>()
+            val testEnv = object : com.nexustools.knode.jest.runner.JestEnvironment {
+                override val name: String = "DeepTestEnv"
+                override suspend fun setupTest(context: com.nexustools.knode.jest.dsl.JestTestContext) {
+                    envEvents.add("setup:${context.testName}")
+                }
+                override suspend fun teardownTest(
+                    context: com.nexustools.knode.jest.dsl.JestTestContext,
+                    outcome: JestTestOutcome?
+                ) {
+                    envEvents.add("teardown:${context.testName}:${outcome?.status}")
+                }
+            }
+            com.nexustools.knode.jest.runner.JestEnvironmentRegistry.register(testEnv)
+            try {
+                val hookTimeoutSuite = jestSuite("hook-timeout-suite") {
+                    beforeEach(timeoutMs = 15L) {
+                        delay(200)
+                    }
+                    it("fails due to hook timeout") {
+                        expect(1).toBe(1)
+                    }
+                }
+                JestSuiteRegistry.remove(hookTimeoutSuite)
+
+                val timeoutReport = JestRunnerEngine.runSuites(
+                    suites = listOf(hookTimeoutSuite),
+                    config = JestRunConfig(colors = false),
+                    reporters = emptyList()
+                )
+                expect(timeoutReport.failedCount).toBe(1)
+                expect(timeoutReport.outcomes.single().failureMessage).toContain("Exceeded timeout of 15ms in beforeEach hook")
+                expect(envEvents).toContain("setup:fails due to hook timeout")
+                expect(envEvents.any { it.startsWith("teardown:fails due to hook timeout:") }).toBe(true)
+            } finally {
+                com.nexustools.knode.jest.runner.JestEnvironmentRegistry.unregister(testEnv)
+            }
         }
     }
 }

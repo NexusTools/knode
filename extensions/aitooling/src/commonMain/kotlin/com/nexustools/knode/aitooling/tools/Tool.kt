@@ -3,6 +3,7 @@ package com.nexustools.knode.aitooling.tools
 import com.nexustools.knode.codecs.BinaryObjectCodec
 import com.nexustools.knode.codecs.BinaryValue
 import com.nexustools.knode.exception.KNodeException
+import kotlinx.coroutines.CancellationException
 
 /**
  * Executable AI tool supporting JSON argument parsing, required-parameter validation,
@@ -35,6 +36,7 @@ class Tool<TContext>(
             val parsed = try {
                 BinaryObjectCodec.jsonToValue(jsonString)
             } catch (err: Throwable) {
+                if (err is CancellationException) throw err
                 throw KNodeException(
                     message = "Invalid JSON arguments provided for tool $name: ${err.message}",
                     cause = err,

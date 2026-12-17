@@ -11,6 +11,7 @@ val jvmDesktopRuntimeSuite = jestSuite("JvmDesktopRuntime") {
         it("desktopJvmRuntimeInstallsAndResolvesStandardDirectories") {
             val prevLazy = KNodeModuleRegistry.lazyDynamicLoadingEnabled
             try {
+                JvmDesktopRuntime.install()
                 JvmDesktopRuntime.install(lazyDynamicLoading = true)
                 expect(JvmDesktopRuntime.isInstalled).toBe(true)
                 expect(KNodeModuleRegistry.lazyDynamicLoadingEnabled).toBe(true)
@@ -49,12 +50,25 @@ val jvmDesktopRuntimeSuite = jestSuite("JvmDesktopRuntime") {
             val origHome = System.getProperty("user.home")
             val origTmp = System.getProperty("java.io.tmpdir")
             try {
-                // macOS branches
+                // macOS and Darwin branches
                 System.setProperty("os.name", "Mac OS X")
                 System.setProperty("user.home", "/Users/knode")
-                expect(JvmDesktopRuntime.appDataDirectory("demo").endsWith("Library/Application Support/demo".replace('/', java.io.File.separatorChar))).toBe(true)
+                val expectedMacApp = java.io.File(java.io.File("/Users/knode", "Library/Application Support"), "demo").absolutePath
+                val expectedMacCache = java.io.File(java.io.File("/Users/knode", "Library/Caches"), "demo").absolutePath
+                expect(JvmDesktopRuntime.appDataDirectory("demo")).toBe(expectedMacApp)
+                expect(JvmDesktopRuntime.configDirectory("demo")).toBe(expectedMacApp)
+                expect(JvmDesktopRuntime.cacheDirectory("demo")).toBe(expectedMacCache)
+
+                System.setProperty("os.name", "Darwin")
+                expect(JvmDesktopRuntime.appDataDirectory("demo")).toBe(expectedMacApp)
+                expect(JvmDesktopRuntime.configDirectory("demo")).toBe(expectedMacApp)
+                expect(JvmDesktopRuntime.cacheDirectory("demo")).toBe(expectedMacCache)
+
+                // Windows branches
+                System.setProperty("os.name", "Windows 11")
+                expect(JvmDesktopRuntime.appDataDirectory("demo")).toContain("demo")
                 expect(JvmDesktopRuntime.configDirectory("demo")).toBe(JvmDesktopRuntime.appDataDirectory("demo"))
-                expect(JvmDesktopRuntime.cacheDirectory("demo").endsWith("Library/Caches/demo".replace('/', java.io.File.separatorChar))).toBe(true)
+                expect(JvmDesktopRuntime.cacheDirectory("demo")).toContain("Cache")
 
                 // Linux / XDG branches
                 System.setProperty("os.name", "Linux")

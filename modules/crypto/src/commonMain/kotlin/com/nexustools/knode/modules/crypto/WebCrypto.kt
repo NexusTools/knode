@@ -20,6 +20,6 @@ class WebCrypto internal constructor(
 
     fun digest(algorithm: String, data: KNodeBuffer): KNodePromise<KNodeBuffer> {
         val normalized = algorithm.trim().lowercase().replace("-", "")
-        return KNodePromise.resolve(cryptoModule.createHash(normalized).update(data).digest())
+        return dispatchCryptoDigest(cryptoModule, normalized, data)
     }
 }

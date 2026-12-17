@@ -10,8 +10,10 @@ import com.nexustools.knode.mail.common.MailAuthMechanism
 import com.nexustools.knode.mail.common.MailAuthProvider
 import com.nexustools.knode.mail.common.MailSecurityMode
 import com.nexustools.knode.mail.common.MimeParser
+import com.nexustools.knode.modules.tls.KNodeTlsUpgrade
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
@@ -208,9 +210,19 @@ class ImapServerSession internal constructor(
                 try {
                     socket.flush().await()
                     socket.end().await()
-                } catch (_: Throwable) {
+                } catch (err: Exception) {
+                    if (err is CancellationException) throw err
+                    val msg = err.message.orEmpty()
+                    val benignClose = msg.contains("closed", ignoreCase = true) ||
+                        msg.contains("ECONNRESET", ignoreCase = true) ||
+                        msg.contains("EPIPE", ignoreCase = true) ||
+                        msg.contains("EOF", ignoreCase = true)
+                    if (!benignClose && server.listenerCount("error") > 0) {
+                        server.emit("error", err)
+                    }
+                } finally {
+                    close()
                 }
-                close()
             }
             "STARTTLS" -> handleStartTls(tag)
             "LOGIN" -> handleLogin(tag, args)
@@ -284,7 +296,7 @@ class ImapServerSession internal constructor(
         wireReader.reset()
         sendLine("$tag OK Begin TLS negotiation now")
         socket.flush().await()
-        val upgraded = ImapTlsUpgrader.upgradeServer(
+        val upgraded = KNodeTlsUpgrade.upgradeServer(
             socket = socket,
             initialBufferedBytes = leftover,
             tlsOptions = options.tlsOptions,

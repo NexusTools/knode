@@ -13,9 +13,10 @@ import com.nexustools.knode.runtime.KNodePlatformLock
 class WritableStreamDefaultWriter internal constructor(
     private var ownerStream: WritableStream?
 ) : KNodeWebWritableStreamWriter {
+    private val eventLoop = ownerStream?.eventLoop
     private val lock = KNodePlatformLock()
-    private var closedResolvers: KNodePromiseResolvers<Unit> = KNodePromise.withResolvers()
-    private var readyResolvers: KNodePromiseResolvers<Unit> = KNodePromise.withResolvers()
+    private var closedResolvers: KNodePromiseResolvers<Unit> = KNodePromise.withResolvers(eventLoop)
+    private var readyResolvers: KNodePromiseResolvers<Unit> = KNodePromise.withResolvers(eventLoop)
 
     init {
         ownerStream?.attachWriter(this)
@@ -33,7 +34,8 @@ class WritableStreamDefaultWriter internal constructor(
     override fun write(chunk: KNodeBuffer): KNodePromise<Unit> {
         val stream = lock.withLock { ownerStream }
             ?: return KNodePromise.reject(
-                KNodeException("WritableStreamDefaultWriter has been released", code = "ERR_INVALID_STATE")
+                KNodeException("WritableStreamDefaultWriter has been released", code = "ERR_INVALID_STATE"),
+                eventLoop
             )
         return stream.writeChunk(chunk)
     }
@@ -41,7 +43,8 @@ class WritableStreamDefaultWriter internal constructor(
     override fun close(): KNodePromise<Unit> {
         val stream = lock.withLock { ownerStream }
             ?: return KNodePromise.reject(
-                KNodeException("WritableStreamDefaultWriter has been released", code = "ERR_INVALID_STATE")
+                KNodeException("WritableStreamDefaultWriter has been released", code = "ERR_INVALID_STATE"),
+                eventLoop
             )
         return stream.closeInternal()
     }
@@ -49,7 +52,8 @@ class WritableStreamDefaultWriter internal constructor(
     override fun abort(reason: Throwable?): KNodePromise<Unit> {
         val stream = lock.withLock { ownerStream }
             ?: return KNodePromise.reject(
-                KNodeException("WritableStreamDefaultWriter has been released", code = "ERR_INVALID_STATE")
+                KNodeException("WritableStreamDefaultWriter has been released", code = "ERR_INVALID_STATE"),
+                eventLoop
             )
         return stream.abortInternal(reason)
     }
@@ -79,7 +83,7 @@ class WritableStreamDefaultWriter internal constructor(
                 if (currentPending) readyResolvers else null
             } else {
                 if (!currentPending) {
-                    readyResolvers = KNodePromise.withResolvers()
+                    readyResolvers = KNodePromise.withResolvers(eventLoop)
                 }
                 null
             }
@@ -93,7 +97,7 @@ class WritableStreamDefaultWriter internal constructor(
             if (r.promise.state.name == "PENDING") {
                 r
             } else {
-                KNodePromise.withResolvers<Unit>().also { readyResolvers = it }
+                KNodePromise.withResolvers<Unit>(eventLoop).also { readyResolvers = it }
             }
         }
         // WHATWG WritableStreamDefaultWriterEnsureReadyPromiseRejected: mark [[PromiseIsHandled]] = true

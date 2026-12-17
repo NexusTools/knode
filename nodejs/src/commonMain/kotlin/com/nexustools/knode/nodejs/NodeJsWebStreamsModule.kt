@@ -23,304 +23,229 @@ import kotlin.js.JsAny
  * 1:1 lazy wrapper over Node.js `node:stream/web`.
  */
 class NodeJsWebStreamsModule : KNodeWebstreamsModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:stream/web")
-    }
+    private var cached: NodeWebStreamsExternal? = null
+
+    private inline fun raw(): NodeWebStreamsExternal =
+        cached ?: loadNodeBuiltin<NodeWebStreamsExternal>("node:stream/web").also { cached = it }
 
     override fun createReadableStream(underlyingSource: KNodeWebReadableSource?): KNodeWebReadableStream {
         if (underlyingSource == null) {
-            return NativeReadableStream(NodeJsModuleBridge.construct0(rawModule, "ReadableStream"))
+            return NativeReadableStream(castJsAny(jsConstruct0(raw().ReadableStream)))
         }
-        val src = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(
-            src,
-            "start",
-            NodeJsModuleBridge.fn1Ret { ctrl ->
-                val c = ctrl!!
-                val p = underlyingSource.start(
-                    enqueue = { buf -> NodeJsModuleBridge.call1(c, "enqueue", NodeJsModuleBridge.toUint8Array(buf)) },
-                    close = { NodeJsModuleBridge.call0(c, "close") },
-                    error = { err -> NodeJsModuleBridge.call1(c, "error", NodeJsModuleBridge.toJsError(err)) }
+        val src = newJsObjectAs<NodeWebReadableSourceExternal>().apply {
+            start = jsFn1Ret { ctrl ->
+                val c = castJsAny<NodeWebStreamControllerExternal>(ctrl!!)
+                toJsPromiseOrNull(
+                    underlyingSource.start(
+                        enqueue = { buf -> c.enqueue(kBufferToJsView(buf)) },
+                        close = { c.close() },
+                        error = { err -> c.error(toJsError(err)) }
+                    )
                 )
-                toJsPromiseOrNull(p)
             }
-        )
-        NodeJsModuleBridge.setProp(
-            src,
-            "pull",
-            NodeJsModuleBridge.fn1Ret { ctrl ->
-                val c = ctrl!!
-                val p = underlyingSource.pull(
-                    enqueue = { buf -> NodeJsModuleBridge.call1(c, "enqueue", NodeJsModuleBridge.toUint8Array(buf)) },
-                    close = { NodeJsModuleBridge.call0(c, "close") },
-                    error = { err -> NodeJsModuleBridge.call1(c, "error", NodeJsModuleBridge.toJsError(err)) }
+            pull = jsFn1Ret { ctrl ->
+                val c = castJsAny<NodeWebStreamControllerExternal>(ctrl!!)
+                toJsPromiseOrNull(
+                    underlyingSource.pull(
+                        enqueue = { buf -> c.enqueue(kBufferToJsView(buf)) },
+                        close = { c.close() },
+                        error = { err -> c.error(toJsError(err)) }
+                    )
                 )
-                toJsPromiseOrNull(p)
             }
-        )
-        NodeJsModuleBridge.setProp(
-            src,
-            "cancel",
-            NodeJsModuleBridge.fn1Ret { reason ->
-                val mapped = if (reason == null || NodeJsModuleBridge.isNullOrUndefined(reason)) null else NodeJsModuleBridge.mapJsFailure(reason)
+            cancel = jsFn1Ret { reason ->
+                val mapped = if (reason == null || jsIsNullOrUndefined(reason)) null else mapJsFailure(reason)
                 toJsPromiseOrNull(underlyingSource.cancel(mapped))
             }
-        )
-        return NativeReadableStream(NodeJsModuleBridge.construct1(rawModule, "ReadableStream", src))
+        }
+        return NativeReadableStream(castJsAny(jsConstruct1(raw().ReadableStream, src)))
     }
 
     override fun createWritableStream(underlyingSink: KNodeWebWritableSink?): KNodeWebWritableStream {
         if (underlyingSink == null) {
-            return NativeWritableStream(NodeJsModuleBridge.construct0(rawModule, "WritableStream"))
+            return NativeWritableStream(castJsAny(jsConstruct0(raw().WritableStream)))
         }
-        val sink = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(sink, "start", NodeJsModuleBridge.fn1Ret { toJsPromiseOrNull(underlyingSink.start()) })
-        NodeJsModuleBridge.setProp(
-            sink,
-            "write",
-            NodeJsModuleBridge.fn1Ret { chunk ->
-                toJsPromiseOrNull(underlyingSink.write(NodeJsHelpers.toKNodeBufferAny(chunk)))
-            }
-        )
-        NodeJsModuleBridge.setProp(sink, "close", NodeJsModuleBridge.fn1Ret { toJsPromiseOrNull(underlyingSink.close()) })
-        NodeJsModuleBridge.setProp(
-            sink,
-            "abort",
-            NodeJsModuleBridge.fn1Ret { reason ->
-                val mapped = if (reason == null || NodeJsModuleBridge.isNullOrUndefined(reason)) null else NodeJsModuleBridge.mapJsFailure(reason)
+        val sink = newJsObjectAs<NodeWebWritableSinkExternal>().apply {
+            start = jsFn1Ret { toJsPromiseOrNull(underlyingSink.start()) }
+            write = jsFn1Ret { chunk -> toJsPromiseOrNull(underlyingSink.write(NodeJsHelpers.toKNodeBufferAny(chunk))) }
+            close = jsFn1Ret { toJsPromiseOrNull(underlyingSink.close()) }
+            abort = jsFn1Ret { reason ->
+                val mapped = if (reason == null || jsIsNullOrUndefined(reason)) null else mapJsFailure(reason)
                 toJsPromiseOrNull(underlyingSink.abort(mapped))
             }
-        )
-        return NativeWritableStream(NodeJsModuleBridge.construct1(rawModule, "WritableStream", sink))
+        }
+        return NativeWritableStream(castJsAny(jsConstruct1(raw().WritableStream, sink)))
     }
 
     override fun createTransformStream(transformer: KNodeWebTransformer?): KNodeWebTransformStream {
         if (transformer == null) {
-            return NativeTransformStream(NodeJsModuleBridge.construct0(rawModule, "TransformStream"))
+            return NativeTransformStream(castJsAny(jsConstruct0(raw().TransformStream)))
         }
-        val tx = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(
-            tx,
-            "start",
-            NodeJsModuleBridge.fn1Ret { ctrl ->
-                val c = ctrl!!
-                toJsPromiseOrNull(
-                    transformer.start { buf ->
-                        NodeJsModuleBridge.call1(c, "enqueue", NodeJsModuleBridge.toUint8Array(buf))
-                    }
-                )
+        val tx = newJsObjectAs<NodeWebTransformerExternal>().apply {
+            start = jsFn1Ret { ctrl ->
+                val c = castJsAny<NodeWebStreamControllerExternal>(ctrl!!)
+                toJsPromiseOrNull(transformer.start { buf -> c.enqueue(kBufferToJsView(buf)) })
             }
-        )
-        NodeJsModuleBridge.setProp(
-            tx,
-            "transform",
-            NodeJsModuleBridge.fn2Ret { chunk, ctrl ->
-                val c = ctrl!!
+            transform = jsFn2Ret { chunk, ctrl ->
+                val c = castJsAny<NodeWebStreamControllerExternal>(ctrl!!)
                 toJsPromiseOrNull(
                     transformer.transform(NodeJsHelpers.toKNodeBufferAny(chunk)) { buf ->
-                        NodeJsModuleBridge.call1(c, "enqueue", NodeJsModuleBridge.toUint8Array(buf))
+                        c.enqueue(kBufferToJsView(buf))
                     }
                 )
             }
-        )
-        NodeJsModuleBridge.setProp(
-            tx,
-            "flush",
-            NodeJsModuleBridge.fn1Ret { ctrl ->
-                val c = ctrl!!
-                toJsPromiseOrNull(
-                    transformer.flush { buf ->
-                        NodeJsModuleBridge.call1(c, "enqueue", NodeJsModuleBridge.toUint8Array(buf))
-                    }
-                )
+            flush = jsFn1Ret { ctrl ->
+                val c = castJsAny<NodeWebStreamControllerExternal>(ctrl!!)
+                toJsPromiseOrNull(transformer.flush { buf -> c.enqueue(kBufferToJsView(buf)) })
             }
-        )
-        return NativeTransformStream(NodeJsModuleBridge.construct1(rawModule, "TransformStream", tx))
+        }
+        return NativeTransformStream(castJsAny(jsConstruct1(raw().TransformStream, tx)))
     }
 
     override fun createByteLengthQueuingStrategy(highWaterMark: Int): KNodeWebQueuingStrategy {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "highWaterMark", NodeJsModuleBridge.fromInt(highWaterMark))
-        val raw = NodeJsModuleBridge.construct1(rawModule, "ByteLengthQueuingStrategy", opts)
-        return NativeQueuingStrategy(raw)
+        val opts = newJsObjectAs<NodeWebQueuingStrategyOptionsExternal>().apply {
+            this.highWaterMark = highWaterMark
+        }
+        return NativeQueuingStrategy(castJsAny(jsConstruct1(raw().ByteLengthQueuingStrategy, opts)))
     }
 
     override fun createCountQueuingStrategy(highWaterMark: Int): KNodeWebQueuingStrategy {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "highWaterMark", NodeJsModuleBridge.fromInt(highWaterMark))
-        val raw = NodeJsModuleBridge.construct1(rawModule, "CountQueuingStrategy", opts)
-        return NativeQueuingStrategy(raw)
+        val opts = newJsObjectAs<NodeWebQueuingStrategyOptionsExternal>().apply {
+            this.highWaterMark = highWaterMark
+        }
+        return NativeQueuingStrategy(castJsAny(jsConstruct1(raw().CountQueuingStrategy, opts)))
     }
 
     private fun toJsPromiseOrNull(promise: KNodePromise<Unit>?): JsAny? {
         if (promise == null) return null
-        val g = NodeJsModuleBridge.globalThisObject()
-        return NodeJsModuleBridge.construct1(
-            g,
-            "Promise",
-            NodeJsModuleBridge.fn2 { resolve, reject ->
+        return jsNewPromise(
+            jsFn2 { resolve, reject ->
                 promise.then(
-                    onFulfilled = { invokeCallback1(resolve, null) },
-                    onRejected = { err -> invokeCallback1(reject, NodeJsModuleBridge.toJsError(err)) }
+                    onFulfilled = { resolve?.let { jsCallFn0(it) } },
+                    onRejected = { err -> reject?.let { jsCallFn1(it, toJsError(err)) } }
                 )
             }
         )
     }
 
-    private fun invokeCallback1(fn: JsAny?, arg: JsAny?) {
-        if (fn == null) return
-        val w = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(w, "fn", fn)
-        if (arg == null) NodeJsModuleBridge.call0(w, "fn") else NodeJsModuleBridge.call1(w, "fn", arg)
-    }
-
-    private class NativeReadableStream(val raw: JsAny) : KNodeWebReadableStream {
+    private class NativeReadableStream(val raw: NodeWebReadableStreamExternal) : KNodeWebReadableStream {
         override val locked: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "locked")) ?: false
+            get() = raw.locked
 
         override fun getReader(): KNodeWebReadableStreamReader =
-            NativeReader(NodeJsModuleBridge.call0(raw, "getReader")!!)
+            NativeReader(mapNodeError { raw.getReader() })
 
         override fun cancel(reason: Throwable?): KNodePromise<Unit> {
-            val p = if (reason != null) {
-                NodeJsModuleBridge.call1(raw, "cancel", NodeJsModuleBridge.toJsError(reason))!!
-            } else {
-                NodeJsModuleBridge.call0(raw, "cancel")!!
-            }
-            return NodeJsModuleBridge.promiseToKNode(p) { Unit }
+            val p = if (reason != null) raw.cancel(toJsError(reason)) else raw.cancel()
+            return jsPromiseToKNode(p) { Unit }
         }
 
         override fun pipeTo(destination: KNodeWebWritableStream, signal: KNodeAbortSignal?): KNodePromise<Unit> {
             val destRaw = (destination as NativeWritableStream).raw
-            val opts = NodeJsModuleBridge.newObject()
+            val opts = newJsObjectAs<NodeSignalOptionExternal>()
             val (jsSig, disp) = NodeJsHelpers.attachAbortSignal(signal) {}
-            if (jsSig != null) NodeJsModuleBridge.setProp(opts, "signal", jsSig)
-            val p = NodeJsModuleBridge.call2(raw, "pipeTo", destRaw, opts)!!
-            return NodeJsModuleBridge.promiseToKNodeFinally(
-                rawPromise = p,
+            if (jsSig != null) opts.signal = jsSig
+            return jsPromiseToKNodeFinally(
+                rawPromise = raw.pipeTo(destRaw, opts),
                 onFinally = { disp?.dispose() }
-            ) {
-                Unit
-            }
+            ) { Unit }
         }
 
         override fun pipeThrough(transform: KNodeWebTransformStream, signal: KNodeAbortSignal?): KNodeWebReadableStream {
             val txRaw = (transform as NativeTransformStream).raw
-            val opts = NodeJsModuleBridge.newObject()
+            val opts = newJsObjectAs<NodeSignalOptionExternal>()
             val (jsSig, _) = NodeJsHelpers.attachAbortSignal(signal) {}
-            if (jsSig != null) NodeJsModuleBridge.setProp(opts, "signal", jsSig)
-            val res = NodeJsModuleBridge.call2(raw, "pipeThrough", txRaw, opts)!!
-            return NativeReadableStream(res)
+            if (jsSig != null) opts.signal = jsSig
+            return NativeReadableStream(mapNodeError { raw.pipeThrough(txRaw, opts) })
         }
 
         override fun tee(): Pair<KNodeWebReadableStream, KNodeWebReadableStream> {
-            val arr = NodeJsModuleBridge.call0(raw, "tee")!!
-            val r0 = NativeReadableStream(NodeJsModuleBridge.arrayGet(arr, 0)!!)
-            val r1 = NativeReadableStream(NodeJsModuleBridge.arrayGet(arr, 1)!!)
-            return r0 to r1
+            val arr = raw.tee()
+            return NativeReadableStream(castJsAny(jsArrayGet(arr, 0)!!)) to
+                NativeReadableStream(castJsAny(jsArrayGet(arr, 1)!!))
         }
     }
 
-    private class NativeReader(private val raw: JsAny) : KNodeWebReadableStreamReader {
+    private class NativeReader(private val raw: NodeWebReadableStreamReaderExternal) : KNodeWebReadableStreamReader {
         override val closed: KNodePromise<Unit>
-            get() = NodeJsModuleBridge.promiseToKNode(NodeJsModuleBridge.getProp(raw, "closed")!!) { Unit }
+            get() = jsPromiseToKNode(raw.closed) { Unit }
 
-        override fun read(): KNodePromise<KNodeWebStreamReadResult> {
-            val p = NodeJsModuleBridge.call0(raw, "read")!!
-            return NodeJsModuleBridge.promiseToKNode(p) { res ->
-                val done = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(res!!, "done")) ?: false
-                val v = NodeJsModuleBridge.getProp(res, "value")
-                val buf = if (v != null && !NodeJsModuleBridge.isNullOrUndefined(v)) {
-                    NodeJsHelpers.toKNodeBufferAny(v)
-                } else {
-                    null
-                }
-                KNodeWebStreamReadResult(value = buf, done = done)
+        override fun read(): KNodePromise<KNodeWebStreamReadResult> =
+            jsPromiseToKNode(raw.read()) { res ->
+                val obj = castJsAny<NodeWebStreamReadResultExternal>(res!!)
+                val v = obj.value
+                val buf = if (v != null && !jsIsNullOrUndefined(v)) NodeJsHelpers.toKNodeBufferAny(v) else null
+                KNodeWebStreamReadResult(value = buf, done = obj.done)
             }
-        }
 
         override fun cancel(reason: Throwable?): KNodePromise<Unit> {
-            val p = if (reason != null) {
-                NodeJsModuleBridge.call1(raw, "cancel", NodeJsModuleBridge.toJsError(reason))!!
-            } else {
-                NodeJsModuleBridge.call0(raw, "cancel")!!
-            }
-            return NodeJsModuleBridge.promiseToKNode(p) { Unit }
+            val p = if (reason != null) raw.cancel(toJsError(reason)) else raw.cancel()
+            return jsPromiseToKNode(p) { Unit }
         }
 
         override fun releaseLock() {
-            NodeJsModuleBridge.call0(raw, "releaseLock")
+            raw.releaseLock()
         }
     }
 
-    private class NativeWritableStream(val raw: JsAny) : KNodeWebWritableStream {
+    private class NativeWritableStream(val raw: NodeWebWritableStreamExternal) : KNodeWebWritableStream {
         override val locked: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "locked")) ?: false
+            get() = raw.locked
 
         override fun getWriter(): KNodeWebWritableStreamWriter =
-            NativeWriter(NodeJsModuleBridge.call0(raw, "getWriter")!!)
+            NativeWriter(mapNodeError { raw.getWriter() })
 
         override fun close(): KNodePromise<Unit> =
-            NodeJsModuleBridge.promiseToKNode(NodeJsModuleBridge.call0(raw, "close")!!) { Unit }
+            jsPromiseToKNode(raw.close()) { Unit }
 
         override fun abort(reason: Throwable?): KNodePromise<Unit> {
-            val p = if (reason != null) {
-                NodeJsModuleBridge.call1(raw, "abort", NodeJsModuleBridge.toJsError(reason))!!
-            } else {
-                NodeJsModuleBridge.call0(raw, "abort")!!
-            }
-            return NodeJsModuleBridge.promiseToKNode(p) { Unit }
+            val p = if (reason != null) raw.abort(toJsError(reason)) else raw.abort()
+            return jsPromiseToKNode(p) { Unit }
         }
     }
 
-    private class NativeWriter(private val raw: JsAny) : KNodeWebWritableStreamWriter {
+    private class NativeWriter(private val raw: NodeWebWritableStreamWriterExternal) : KNodeWebWritableStreamWriter {
         override val closed: KNodePromise<Unit>
-            get() = NodeJsModuleBridge.promiseToKNode(NodeJsModuleBridge.getProp(raw, "closed")!!) { Unit }
+            get() = jsPromiseToKNode(raw.closed) { Unit }
 
         override val ready: KNodePromise<Unit>
-            get() = NodeJsModuleBridge.promiseToKNode(NodeJsModuleBridge.getProp(raw, "ready")!!) { Unit }
+            get() = jsPromiseToKNode(raw.ready) { Unit }
 
         override val desiredSize: Int?
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "desiredSize"))
+            get() = jsAsInt(raw.desiredSize)
 
-        override fun write(chunk: KNodeBuffer): KNodePromise<Unit> {
-            val p = NodeJsModuleBridge.call1(raw, "write", NodeJsModuleBridge.toUint8Array(chunk))!!
-            return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-        }
+        override fun write(chunk: KNodeBuffer): KNodePromise<Unit> =
+            jsPromiseToKNode(raw.write(kBufferToJsView(chunk))) { Unit }
 
         override fun close(): KNodePromise<Unit> =
-            NodeJsModuleBridge.promiseToKNode(NodeJsModuleBridge.call0(raw, "close")!!) { Unit }
+            jsPromiseToKNode(raw.close()) { Unit }
 
         override fun abort(reason: Throwable?): KNodePromise<Unit> {
-            val p = if (reason != null) {
-                NodeJsModuleBridge.call1(raw, "abort", NodeJsModuleBridge.toJsError(reason))!!
-            } else {
-                NodeJsModuleBridge.call0(raw, "abort")!!
-            }
-            return NodeJsModuleBridge.promiseToKNode(p) { Unit }
+            val p = if (reason != null) raw.abort(toJsError(reason)) else raw.abort()
+            return jsPromiseToKNode(p) { Unit }
         }
 
         override fun releaseLock() {
-            NodeJsModuleBridge.call0(raw, "releaseLock")
+            raw.releaseLock()
         }
     }
 
-    private class NativeTransformStream(val raw: JsAny) : KNodeWebTransformStream {
-        override val readable: KNodeWebReadableStream by lazy {
-            NativeReadableStream(NodeJsModuleBridge.getProp(raw, "readable")!!)
-        }
-        override val writable: KNodeWebWritableStream by lazy {
-            NativeWritableStream(NodeJsModuleBridge.getProp(raw, "writable")!!)
-        }
+    private class NativeTransformStream(val raw: NodeWebTransformStreamExternal) : KNodeWebTransformStream {
+        private var cachedReadable: KNodeWebReadableStream? = null
+        private var cachedWritable: KNodeWebWritableStream? = null
+
+        override val readable: KNodeWebReadableStream
+            get() = cachedReadable ?: NativeReadableStream(raw.readable).also { cachedReadable = it }
+
+        override val writable: KNodeWebWritableStream
+            get() = cachedWritable ?: NativeWritableStream(raw.writable).also { cachedWritable = it }
     }
 
-    private class NativeQueuingStrategy(private val raw: JsAny) : KNodeWebQueuingStrategy {
+    private class NativeQueuingStrategy(private val raw: NodeWebQueuingStrategyExternal) : KNodeWebQueuingStrategy {
         override val highWaterMark: Int
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "highWaterMark")) ?: 0
+            get() = jsAsInt(raw.highWaterMark) ?: 0
 
         override fun size(chunk: KNodeBuffer): Int =
-            NodeJsModuleBridge.asInt(
-                NodeJsModuleBridge.call1(raw, "size", NodeJsModuleBridge.toUint8Array(chunk))
-            ) ?: 0
+            jsAsInt(raw.size(kBufferToJsView(chunk))) ?: 0
     }
 }

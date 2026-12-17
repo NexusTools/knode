@@ -1,17 +1,23 @@
 package com.nexustools.knode.jvm
 
 import com.nexustools.knode.exception.KNodeSystemException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
+import com.nexustools.knode.runtime.KNodeSignalSupport
 import java.io.File
 import java.util.Locale
 
 internal actual object KNodeJvmPlatformRuntime {
+    private fun isAndroidRuntime(): Boolean {
+        val vmName = System.getProperty("java.vm.name").orEmpty()
+        val runtimeName = System.getProperty("java.runtime.name").orEmpty()
+        return vmName.contains("Dalvik", ignoreCase = true) ||
+            runtimeName.contains("Android", ignoreCase = true)
+    }
+
     actual fun currentPid(): Int {
-        return try {
+        return if (isAndroidRuntime()) {
             android.os.Process.myPid()
-        } catch (err: RuntimeException) {
-            if (err.message?.contains("not mocked") != true) {
-                throw err
-            }
+        } else {
             hostFallbackPid()
         }
     }
@@ -41,12 +47,17 @@ internal actual object KNodeJvmPlatformRuntime {
         if (exeLink.exists()) {
             return exeLink.canonicalPath
         }
-        return "/system/bin/app_process"
+        if (isAndroidRuntime()) {
+            return "/system/bin/app_process"
+        }
+        val home = System.getProperty("java.home").orEmpty()
+        return if (home.isEmpty()) "" else "$home/bin/java"
     }
 
     actual fun currentExecArgv(): List<String> = emptyList()
 
     actual fun killProcess(pid: Int, signal: String): Boolean {
+        val sigNum = KNodeSignalSupport.parsePosixSignalNumber(signal)
         if (pid <= 0) {
             throw KNodeSystemException(
                 code = "ESRCH",
@@ -54,6 +65,9 @@ internal actual object KNodeJvmPlatformRuntime {
                 syscall = "kill",
                 message = "ESRCH: kill($pid, $signal) invalid process id"
             )
+        }
+        if (!isAndroidRuntime()) {
+            return hostKillProcess(pid, signal, sigNum)
         }
         val procDir = File("/proc/$pid")
         if (!procDir.exists() && pid != currentPid()) {
@@ -64,19 +78,8 @@ internal actual object KNodeJvmPlatformRuntime {
                 message = "ESRCH: No such process $pid"
             )
         }
-        val normalizedSignal = signal.trim().uppercase(Locale.ROOT)
-        if (normalizedSignal == "" || normalizedSignal == "0") {
+        if (sigNum == 0) {
             return pid == currentPid() || procDir.exists()
-        }
-        val sigNum = when (normalizedSignal) {
-            "SIGHUP", "1" -> 1
-            "SIGINT", "2" -> 2
-            "SIGQUIT", "3" -> 3
-            "SIGKILL", "9" -> 9
-            "SIGTERM", "15" -> 15
-            "SIGUSR1", "10" -> 10
-            "SIGUSR2", "12" -> 12
-            else -> normalizedSignal.toIntOrNull() ?: 15
         }
         if (pid == currentPid() && sigNum == 9) {
             android.os.Process.killProcess(pid)
@@ -84,6 +87,30 @@ internal actual object KNodeJvmPlatformRuntime {
         }
         android.os.Process.sendSignal(pid, sigNum)
         return true
+    }
+
+    private fun hostKillProcess(pid: Int, signal: String, sigNum: Int): Boolean {
+        val processHandleClass = Class.forName("java.lang.ProcessHandle")
+        val opt = processHandleClass.getMethod("of", Long::class.javaPrimitiveType).invoke(null, pid.toLong())
+        val isPresent = opt.javaClass.getMethod("isPresent").invoke(opt) as Boolean
+        if (!isPresent) {
+            throw KNodeSystemException(
+                code = "ESRCH",
+                errno = -3,
+                syscall = "kill",
+                message = "ESRCH: No such process $pid"
+            )
+        }
+        val handle = opt.javaClass.getMethod("get").invoke(opt)
+        return when (sigNum) {
+            0 -> processHandleClass.getMethod("isAlive").invoke(handle) as Boolean
+            9 -> processHandleClass.getMethod("destroyForcibly").invoke(handle) as Boolean
+            1, 2, 15 -> processHandleClass.getMethod("destroy").invoke(handle) as Boolean
+            else -> throw KNodeUnsupportedCapabilityException(
+                capability = "process.kill($pid, $signal)",
+                message = "Signal '$signal' (POSIX $sigNum) is not supported by JVM ProcessHandle"
+            )
+        }
     }
 
     actual fun normalizedOsPlatform(): String = "android"

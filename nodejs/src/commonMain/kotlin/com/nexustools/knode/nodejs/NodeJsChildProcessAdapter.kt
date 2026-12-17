@@ -3,115 +3,175 @@
 package com.nexustools.knode.nodejs
 
 import com.nexustools.knode.api.KNodeChildProcess
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeWritable
+import com.nexustools.knode.loop.KNodeEventLoop
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 internal class NodeJsChildProcessAdapter(
-    private val raw: JsAny
+    private val raw: NodeChildProcessExternal,
+    private val loop: KNodeEventLoop? = KNodeEventLoop.currentOrNull()
 ) : KNodeChildProcess {
     private var disposedFlag = false
+    private var reffedFlag = true
+    private var activeRefHeld = false
+    private var closedFlag = false
+    private var closeRefListener: KNodeDisposable? = null
+    private var cachedStdin: KNodeWritable? = null
+    private var stdinResolved = false
+    private var cachedStdout: KNodeReadable? = null
+    private var stdoutResolved = false
+    private var cachedStderr: KNodeReadable? = null
+    private var stderrResolved = false
+
+    init {
+        if (loop != null) {
+            activeRefHeld = true
+            loop.addRef()
+            closeRefListener = NodeJsHelpers.emitterListenerDisposable(
+                raw,
+                "close",
+                jsFn2 { _, _ ->
+                    closedFlag = true
+                    releaseLoopRef()
+                }
+            )
+        }
+    }
+
+    private fun releaseLoopRef() {
+        closeRefListener?.dispose()
+        closeRefListener = null
+        if (activeRefHeld) {
+            activeRefHeld = false
+            loop?.removeRef()
+        }
+    }
 
     override val pid: Int?
-        get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "pid"))
+        get() = jsAsInt(raw.pid)
 
-    override val stdin: KNodeWritable? by lazy {
-        NodeJsModuleBridge.getProp(raw, "stdin")?.let { NodeJsWritableAdapter(it) }
-    }
+    override val stdin: KNodeWritable?
+        get() {
+            if (!stdinResolved) {
+                stdinResolved = true
+                cachedStdin = raw.stdin?.let { NodeJsWritableAdapter(it) }
+            }
+            return cachedStdin
+        }
 
-    override val stdout: KNodeReadable? by lazy {
-        NodeJsModuleBridge.getProp(raw, "stdout")?.let { NodeJsReadableAdapter(it) }
-    }
+    override val stdout: KNodeReadable?
+        get() {
+            if (!stdoutResolved) {
+                stdoutResolved = true
+                cachedStdout = raw.stdout?.let { NodeJsReadableAdapter(it) }
+            }
+            return cachedStdout
+        }
 
-    override val stderr: KNodeReadable? by lazy {
-        NodeJsModuleBridge.getProp(raw, "stderr")?.let { NodeJsReadableAdapter(it) }
-    }
+    override val stderr: KNodeReadable?
+        get() {
+            if (!stderrResolved) {
+                stderrResolved = true
+                cachedStderr = raw.stderr?.let { NodeJsReadableAdapter(it) }
+            }
+            return cachedStderr
+        }
 
     override val killed: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "killed")) ?: false
+        get() = raw.killed
 
     override val exitCode: Int?
-        get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "exitCode"))
+        get() = jsAsInt(raw.exitCode)
 
     override val signalCode: String?
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "signalCode"))
+        get() = raw.signalCode
 
     override val connected: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "connected")) ?: false
+        get() = raw.connected
 
     override val isDisposed: Boolean
         get() = disposedFlag
 
     override fun kill(signal: String): Boolean =
-        NodeJsModuleBridge.asBoolean(
-            NodeJsModuleBridge.call1(raw, "kill", NodeJsModuleBridge.fromString(signal))
-        ) ?: false
+        mapNodeError { raw.kill(signal) }
 
-    override fun send(message: Any?): Boolean =
-        NodeJsModuleBridge.asBoolean(
-            NodeJsModuleBridge.call1(raw, "send", NodeJsHelpers.toJsValue(message))
-        ) ?: false
+    override fun send(message: Any?): Boolean {
+        if (!raw.connected || !jsHasFunction(raw, "send")) {
+            throw KNodeException("IPC channel is closed", code = "ERR_IPC_CHANNEL_CLOSED")
+        }
+        return mapNodeError { raw.send(NodeJsHelpers.toJsValue(message)) }
+    }
 
     override fun disconnect() {
-        NodeJsModuleBridge.call0(raw, "disconnect")
+        if (raw.connected && jsHasFunction(raw, "disconnect")) {
+            raw.disconnect()
+        }
     }
 
     override fun ref(): KNodeChildProcess {
-        NodeJsModuleBridge.call0(raw, "ref")
+        raw.ref()
+        reffedFlag = true
+        if (loop != null && !closedFlag && !disposedFlag && !activeRefHeld) {
+            activeRefHeld = true
+            loop.addRef()
+        }
         return this
     }
 
     override fun unref(): KNodeChildProcess {
-        NodeJsModuleBridge.call0(raw, "unref")
+        raw.unref()
+        reffedFlag = false
+        if (activeRefHeld) {
+            activeRefHeld = false
+            loop?.removeRef()
+        }
         return this
     }
 
     override fun onSpawn(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(raw, "spawn", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(raw, "spawn", jsFn0(listener))
 
     override fun onExit(listener: (code: Int?, signal: String?) -> Unit): KNodeDisposable =
         NodeJsHelpers.emitterListenerDisposable(
             raw,
             "exit",
-            NodeJsModuleBridge.fn2 { code, sig ->
-                listener(NodeJsModuleBridge.asInt(code), NodeJsModuleBridge.asString(sig))
-            }
+            jsFn2 { code, sig -> listener(jsAsInt(code), jsAsString(sig)) }
         )
 
     override fun onClose(listener: (code: Int?, signal: String?) -> Unit): KNodeDisposable =
         NodeJsHelpers.emitterListenerDisposable(
             raw,
             "close",
-            NodeJsModuleBridge.fn2 { code, sig ->
-                listener(NodeJsModuleBridge.asInt(code), NodeJsModuleBridge.asString(sig))
-            }
+            jsFn2 { code, sig -> listener(jsAsInt(code), jsAsString(sig)) }
         )
 
     override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
         NodeJsHelpers.emitterListenerDisposable(
             raw,
             "error",
-            NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
+            jsFn1 { err -> listener(mapJsFailure(err)) }
         )
 
     override fun onMessage(listener: (Any?) -> Unit): KNodeDisposable =
         NodeJsHelpers.emitterListenerDisposable(
             raw,
             "message",
-            NodeJsModuleBridge.fn1 { msg -> listener(unwrapMessage(msg)) }
+            jsFn1 { msg -> listener(NodeJsHelpers.fromJsValue(msg)) }
         )
 
     override fun onDisconnect(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(raw, "disconnect", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(raw, "disconnect", jsFn0(listener))
 
     override fun dispose() {
         if (!disposedFlag) {
             disposedFlag = true
-            kill("SIGTERM")
+            releaseLoopRef()
+            if (!closedFlag) {
+                kill("SIGTERM")
+            }
         }
     }
-
-    private fun unwrapMessage(raw: JsAny?): Any? = NodeJsHelpers.fromJsValue(raw)
 }

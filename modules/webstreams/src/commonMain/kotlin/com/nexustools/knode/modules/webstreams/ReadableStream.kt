@@ -24,7 +24,7 @@ import com.nexustools.knode.runtime.KNodePlatformLock
 class ReadableStream(
     private val underlyingSource: KNodeWebReadableSource? = null,
     private val queuingStrategy: KNodeWebQueuingStrategy = CountQueuingStrategy(1),
-    private val eventLoop: KNodeEventLoop = KNodeEventLoop.current()
+    internal val eventLoop: KNodeEventLoop = KNodeEventLoop.current()
 ) : KNodeWebReadableStream {
     private enum class StreamState {
         READABLE,
@@ -51,29 +51,31 @@ class ReadableStream(
 
     init {
         if (underlyingSource != null) {
-            val startResult = try {
-                underlyingSource.start(
-                    enqueue = { chunk -> enqueue(chunk) },
-                    close = { close() },
-                    error = { err -> error(err) }
-                )
-            } catch (t: Throwable) {
-                error(t)
-                null
-            }
-            if (startResult != null) {
-                startResult.then(
-                    onFulfilled = {
-                        lock.withLock { started = true }
-                        callPullIfNeeded()
-                    },
-                    onRejected = { err ->
-                        error(err)
-                    }
-                )
-            } else {
-                lock.withLock { started = true }
-                callPullIfNeeded()
+            eventLoop.withCurrent {
+                val startResult = try {
+                    underlyingSource.start(
+                        enqueue = { chunk -> enqueue(chunk) },
+                        close = { close() },
+                        error = { err -> error(err) }
+                    )
+                } catch (t: Throwable) {
+                    error(t)
+                    null
+                }
+                if (startResult != null) {
+                    startResult.then(
+                        onFulfilled = {
+                            lock.withLock { started = true }
+                            callPullIfNeeded()
+                        },
+                        onRejected = { err ->
+                            error(err)
+                        }
+                    )
+                } else {
+                    lock.withLock { started = true }
+                    callPullIfNeeded()
+                }
             }
         } else {
             started = true

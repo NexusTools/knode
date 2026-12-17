@@ -2,8 +2,6 @@
 
 package com.nexustools.knode.nodejs
 
-import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeByteOrder
 import com.nexustools.knode.io.KNodeDisposable
@@ -11,40 +9,38 @@ import com.nexustools.knode.io.KNodeDuplex
 import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeTransform
 import com.nexustools.knode.io.KNodeWritable
-import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.promise.KNodePromise
+import kotlin.js.ExperimentalWasmJsInterop
 
 internal interface NodeJsNativeStreamOwner {
-    val rawStream: JsAny
+    val rawStream: NodeStreamExternal
 }
 
-internal open class NodeJsReadableAdapter(
-    override val rawStream: JsAny
-) : KNodeReadable, NodeJsNativeStreamOwner {
-    private var trackedBytesRead: Long = 0L
+internal interface NodeJsReadableOps : KNodeReadable, NodeJsNativeStreamOwner {
+    var trackedBytesRead: Long
 
     override val isReadable: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "readable"))
-            ?: (!isEnded && !isDisposed)
+        get() = jsAsBoolean(rawStream.readable) ?: (!isEnded && !isDisposed)
 
     override val isPaused: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(rawStream, "isPaused")) ?: false
+        get() = rawStream.isPaused()
 
     override val isEnded: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "readableEnded")) ?: false
+        get() = rawStream.readableEnded
 
     override val bytesRead: Long
-        get() = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(rawStream, "bytesRead"))?.toLong()
-            ?: trackedBytesRead
-
-    override var byteOrder: KNodeByteOrder = KNodeByteOrder.LITTLE_ENDIAN
+        get() = jsAsDouble(rawStream.bytesRead)?.toLong() ?: trackedBytesRead
 
     override val isDisposed: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "destroyed")) ?: false
+        get() = rawStream.destroyed
 
     override fun read(maxBytes: Int): KNodePromise<KNodeBuffer?> {
-        val immediate = NodeJsModuleBridge.call1(rawStream, "read", NodeJsModuleBridge.fromInt(maxBytes))
-        if (immediate != null && !NodeJsModuleBridge.isNullOrUndefined(immediate)) {
+        if (maxBytes <= 0) return KNodePromise.resolve(KNodeBuffer.EMPTY)
+        val immediate = mapNodeError {
+            val avail = rawStream.readableLength
+            if (avail > 0) rawStream.read(minOf(maxBytes, avail)) else rawStream.read(maxBytes)
+        }
+        if (immediate != null && !jsIsNullOrUndefined(immediate)) {
             val buf = NodeJsHelpers.toKNodeBufferAny(immediate)
             trackedBytesRead += buf.length
             return KNodePromise.resolve(buf)
@@ -66,36 +62,41 @@ internal open class NodeJsReadableAdapter(
             dError?.dispose()
         }
 
-        dReadable = NodeJsHelpers.emitterListenerDisposable(rawStream, "readable", NodeJsModuleBridge.fn0 {
-            if (settled) return@fn0
-            val chunk = NodeJsModuleBridge.call1(rawStream, "read", NodeJsModuleBridge.fromInt(maxBytes))
-            if (chunk != null && !NodeJsModuleBridge.isNullOrUndefined(chunk)) {
+        dReadable = NodeJsHelpers.emitterListenerDisposable(rawStream, "readable", jsFn0 {
+            if (settled) return@jsFn0
+            val avail = rawStream.readableLength
+            val chunk = if (avail > 0) rawStream.read(minOf(maxBytes, avail)) else rawStream.read(maxBytes)
+            if (chunk != null && !jsIsNullOrUndefined(chunk)) {
                 settled = true
                 cleanup()
                 val buf = NodeJsHelpers.toKNodeBufferAny(chunk)
                 trackedBytesRead += buf.length
                 resolvers.resolve(buf)
+            } else if (isEnded || isDisposed) {
+                settled = true
+                cleanup()
+                resolvers.resolve(null)
             }
         })
-        dEnd = NodeJsHelpers.emitterListenerDisposable(rawStream, "end", NodeJsModuleBridge.fn0 {
+        dEnd = NodeJsHelpers.emitterListenerDisposable(rawStream, "end", jsFn0 {
             if (!settled) {
                 settled = true
                 cleanup()
                 resolvers.resolve(null)
             }
         })
-        dClose = NodeJsHelpers.emitterListenerDisposable(rawStream, "close", NodeJsModuleBridge.fn0 {
+        dClose = NodeJsHelpers.emitterListenerDisposable(rawStream, "close", jsFn0 {
             if (!settled) {
                 settled = true
                 cleanup()
                 resolvers.resolve(null)
             }
         })
-        dError = NodeJsHelpers.emitterListenerDisposable(rawStream, "error", NodeJsModuleBridge.fn1 { err ->
+        dError = NodeJsHelpers.emitterListenerDisposable(rawStream, "error", jsFn1 { err ->
             if (!settled) {
                 settled = true
                 cleanup()
-                resolvers.reject(NodeJsModuleBridge.mapJsFailure(err))
+                resolvers.reject(mapJsFailure(err))
             }
         })
         return resolvers.promise
@@ -118,9 +119,7 @@ internal open class NodeJsReadableAdapter(
             dError?.dispose()
         }
 
-        dData = onData { chunk ->
-            chunks.add(chunk)
-        }
+        dData = onData { chunk -> chunks.add(chunk) }
         dEnd = onEnd {
             if (!settled) {
                 settled = true
@@ -146,39 +145,38 @@ internal open class NodeJsReadableAdapter(
     }
 
     override fun pause(): KNodeReadable {
-        NodeJsModuleBridge.call0(rawStream, "pause")
+        rawStream.pause()
         return this
     }
 
     override fun resume(): KNodeReadable {
-        NodeJsModuleBridge.call0(rawStream, "resume")
+        rawStream.resume()
         return this
     }
 
     override fun unshift(buffer: KNodeBuffer) {
-        NodeJsModuleBridge.call1(rawStream, "unshift", NodeJsModuleBridge.toUint8Array(buffer))
+        mapNodeError { rawStream.unshift(kBufferToJsView(buffer)) }
     }
 
     override fun pipe(destination: KNodeWritable, endDestination: Boolean): KNodePromise<Long> {
         val resolvers = KNodePromise.withResolvers<Long>(NodeJsHelpers.activeEventLoop())
         var transferred = 0L
         var settled = false
+        var dData: KNodeDisposable? = null
+        var dEnd: KNodeDisposable? = null
+        var dErrSrc: KNodeDisposable? = null
+        var dErrDst: KNodeDisposable? = null
+
+        fun cleanup() {
+            dData?.dispose()
+            dEnd?.dispose()
+            dErrSrc?.dispose()
+            dErrDst?.dispose()
+        }
 
         if (destination is NodeJsNativeStreamOwner) {
-            val opts = NodeJsModuleBridge.newObject()
-            NodeJsModuleBridge.setProp(opts, "end", NodeJsModuleBridge.fromBoolean(endDestination))
-            var dData: KNodeDisposable? = null
-            var dEnd: KNodeDisposable? = null
-            var dErrSrc: KNodeDisposable? = null
-            var dErrDst: KNodeDisposable? = null
-
-            fun cleanup() {
-                dData?.dispose()
-                dEnd?.dispose()
-                dErrSrc?.dispose()
-                dErrDst?.dispose()
-            }
-
+            val opts = newJsObjectAs<NodePipeOptionsExternal>()
+            opts.end = endDestination
             dData = onData { chunk -> transferred += chunk.length }
             dEnd = if (endDestination) {
                 destination.onFinish {
@@ -211,20 +209,8 @@ internal open class NodeJsReadableAdapter(
                     resolvers.reject(err)
                 }
             }
-            NodeJsModuleBridge.call2(rawStream, "pipe", destination.rawStream, opts)
+            rawStream.pipe(destination.rawStream, opts)
             return resolvers.promise
-        }
-
-        var dData: KNodeDisposable? = null
-        var dEnd: KNodeDisposable? = null
-        var dErrSrc: KNodeDisposable? = null
-        var dErrDst: KNodeDisposable? = null
-
-        fun cleanup() {
-            dData?.dispose()
-            dEnd?.dispose()
-            dErrSrc?.dispose()
-            dErrDst?.dispose()
         }
 
         dData = onData { chunk ->
@@ -277,7 +263,7 @@ internal open class NodeJsReadableAdapter(
     }
 
     override fun onData(listener: (KNodeBuffer) -> Unit): KNodeDisposable {
-        val jsFn = NodeJsModuleBridge.fn1 { chunk ->
+        val jsFn = jsFn1 { chunk ->
             val buf = NodeJsHelpers.toKNodeBufferAny(chunk)
             trackedBytesRead += buf.length
             listener(buf)
@@ -286,17 +272,13 @@ internal open class NodeJsReadableAdapter(
     }
 
     override fun onEnd(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(rawStream, "end", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(rawStream, "end", jsFn0(listener))
 
     override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(
-            rawStream,
-            "error",
-            NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
-        )
+        NodeJsHelpers.emitterListenerDisposable(rawStream, "error", jsFn1 { err -> listener(mapJsFailure(err)) })
 
     override fun onClose(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(rawStream, "close", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(rawStream, "close", jsFn0(listener))
 
     override fun close(): KNodePromise<Unit> {
         if (isDisposed) return KNodePromise.resolve(Unit)
@@ -306,53 +288,46 @@ internal open class NodeJsReadableAdapter(
             dClose?.dispose()
             resolvers.resolve(Unit)
         }
-        NodeJsModuleBridge.call0(rawStream, "destroy")
+        rawStream.destroy()
         return resolvers.promise
     }
 
     override fun dispose() {
         if (!isDisposed) {
-            NodeJsModuleBridge.call0(rawStream, "destroy")
+            rawStream.destroy()
         }
     }
 }
 
-internal open class NodeJsWritableAdapter(
-    override val rawStream: JsAny
-) : KNodeWritable, NodeJsNativeStreamOwner {
-    private var trackedBytesWritten: Long = 0L
+internal interface NodeJsWritableOps : KNodeWritable, NodeJsNativeStreamOwner {
+    var trackedBytesWritten: Long
+    var trackedHighWaterMark: Int?
 
     override val isWritable: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "writable"))
-            ?: (!isFinished && !isDisposed)
+        get() = jsAsBoolean(rawStream.writable) ?: (!isFinished && !isDisposed)
 
     override val isFinished: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "writableFinished")) ?: false
+        get() = rawStream.writableFinished
 
     override val bytesWritten: Long
-        get() = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(rawStream, "bytesWritten"))?.toLong()
-            ?: trackedBytesWritten
+        get() = jsAsDouble(rawStream.bytesWritten)?.toLong() ?: trackedBytesWritten
 
     override var highWaterMark: Int
-        get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(rawStream, "writableHighWaterMark")) ?: 16384
+        get() = trackedHighWaterMark ?: jsAsInt(rawStream.writableHighWaterMark) ?: 16384
         set(value) {
-            NodeJsModuleBridge.setProp(rawStream, "writableHighWaterMark", NodeJsModuleBridge.fromInt(value))
+            trackedHighWaterMark = value
         }
 
-    override var byteOrder: KNodeByteOrder = KNodeByteOrder.LITTLE_ENDIAN
-
     override val isDisposed: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "destroyed")) ?: false
+        get() = rawStream.destroyed
 
     override fun write(buffer: KNodeBuffer): Boolean {
         trackedBytesWritten += buffer.length
-        val res = NodeJsModuleBridge.call1(rawStream, "write", NodeJsModuleBridge.toUint8Array(buffer))
-        return NodeJsModuleBridge.asBoolean(res) ?: true
+        return mapNodeError { rawStream.write(kBufferToJsView(buffer)) }
     }
 
     override fun flush(): KNodePromise<Unit> {
-        val needDrain = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "writableNeedDrain")) ?: false
-        if (!needDrain) return KNodePromise.resolve(Unit)
+        if (!rawStream.writableNeedDrain) return KNodePromise.resolve(Unit)
         val resolvers = KNodePromise.withResolvers<Unit>(NodeJsHelpers.activeEventLoop())
         var settled = false
         var dDrain: KNodeDisposable? = null
@@ -392,7 +367,7 @@ internal open class NodeJsWritableAdapter(
     override fun end(finalBuffer: KNodeBuffer?): KNodePromise<Unit> {
         val resolvers = KNodePromise.withResolvers<Unit>(NodeJsHelpers.activeEventLoop())
         var dErr: KNodeDisposable? = null
-        val cb = NodeJsModuleBridge.fn0 {
+        val cb = jsFn0 {
             dErr?.dispose()
             resolvers.resolve(Unit)
         }
@@ -400,30 +375,28 @@ internal open class NodeJsWritableAdapter(
             dErr?.dispose()
             resolvers.reject(err)
         }
-        if (finalBuffer != null) {
-            trackedBytesWritten += finalBuffer.length
-            NodeJsModuleBridge.call2(rawStream, "end", NodeJsModuleBridge.toUint8Array(finalBuffer), cb)
-        } else {
-            NodeJsModuleBridge.call1(rawStream, "end", cb)
+        mapNodeError {
+            if (finalBuffer != null) {
+                trackedBytesWritten += finalBuffer.length
+                rawStream.end(kBufferToJsView(finalBuffer), cb)
+            } else {
+                rawStream.end(cb)
+            }
         }
         return resolvers.promise
     }
 
     override fun onDrain(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(rawStream, "drain", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(rawStream, "drain", jsFn0(listener))
 
     override fun onFinish(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(rawStream, "finish", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(rawStream, "finish", jsFn0(listener))
 
     override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(
-            rawStream,
-            "error",
-            NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
-        )
+        NodeJsHelpers.emitterListenerDisposable(rawStream, "error", jsFn1 { err -> listener(mapJsFailure(err)) })
 
     override fun onClose(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(rawStream, "close", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(rawStream, "close", jsFn0(listener))
 
     override fun close(): KNodePromise<Unit> {
         if (isDisposed) return KNodePromise.resolve(Unit)
@@ -433,65 +406,61 @@ internal open class NodeJsWritableAdapter(
             dClose?.dispose()
             resolvers.resolve(Unit)
         }
-        NodeJsModuleBridge.call0(rawStream, "destroy")
+        rawStream.destroy()
         return resolvers.promise
     }
 
     override fun dispose() {
         if (!isDisposed) {
-            NodeJsModuleBridge.call0(rawStream, "destroy")
+            rawStream.destroy()
         }
     }
 }
 
-internal open class NodeJsDuplexAdapter(
-    override val rawStream: JsAny
-) : KNodeDuplex, NodeJsNativeStreamOwner {
-    private val readableSide = NodeJsReadableAdapter(rawStream)
-    private val writableSide = NodeJsWritableAdapter(rawStream)
-
+internal open class NodeJsReadableAdapter(
+    override val rawStream: NodeStreamExternal
+) : NodeJsReadableOps {
+    override var trackedBytesRead: Long = 0L
     override var byteOrder: KNodeByteOrder = KNodeByteOrder.LITTLE_ENDIAN
+}
+
+internal open class NodeJsWritableAdapter(
+    override val rawStream: NodeStreamExternal
+) : NodeJsWritableOps {
+    override var trackedBytesWritten: Long = 0L
+    override var trackedHighWaterMark: Int? = null
+    override var byteOrder: KNodeByteOrder = KNodeByteOrder.LITTLE_ENDIAN
+}
+
+internal open class NodeJsDuplexAdapter(
+    override val rawStream: NodeStreamExternal
+) : NodeJsReadableOps, NodeJsWritableOps, KNodeDuplex {
+    override var trackedBytesRead: Long = 0L
+    override var trackedBytesWritten: Long = 0L
+    override var trackedHighWaterMark: Int? = null
+    override var byteOrder: KNodeByteOrder = KNodeByteOrder.LITTLE_ENDIAN
+
     override val allowHalfOpen: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "allowHalfOpen")) ?: true
+        get() = jsAsBoolean(rawStream.allowHalfOpen) ?: true
 
-    override val isReadable: Boolean get() = readableSide.isReadable
-    override val isPaused: Boolean get() = readableSide.isPaused
-    override val isEnded: Boolean get() = readableSide.isEnded
-    override val bytesRead: Long get() = readableSide.bytesRead
+    override val isDisposed: Boolean
+        get() = super<NodeJsReadableOps>.isDisposed
 
-    override val isWritable: Boolean get() = writableSide.isWritable
-    override val isFinished: Boolean get() = writableSide.isFinished
-    override val bytesWritten: Long get() = writableSide.bytesWritten
-    override var highWaterMark: Int
-        get() = writableSide.highWaterMark
-        set(value) { writableSide.highWaterMark = value }
+    override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
+        super<NodeJsReadableOps>.onError(listener)
 
-    override val isDisposed: Boolean get() = readableSide.isDisposed
+    override fun onClose(listener: () -> Unit): KNodeDisposable =
+        super<NodeJsReadableOps>.onClose(listener)
 
-    override fun read(maxBytes: Int): KNodePromise<KNodeBuffer?> = readableSide.read(maxBytes)
-    override fun readAll(): KNodePromise<KNodeBuffer> = readableSide.readAll()
-    override fun pause(): KNodeReadable = readableSide.pause()
-    override fun resume(): KNodeReadable = readableSide.resume()
-    override fun unshift(buffer: KNodeBuffer) = readableSide.unshift(buffer)
-    override fun pipe(destination: KNodeWritable, endDestination: Boolean): KNodePromise<Long> =
-        readableSide.pipe(destination, endDestination)
-    override fun onData(listener: (KNodeBuffer) -> Unit): KNodeDisposable = readableSide.onData(listener)
-    override fun onEnd(listener: () -> Unit): KNodeDisposable = readableSide.onEnd(listener)
+    override fun close(): KNodePromise<Unit> =
+        super<NodeJsReadableOps>.close()
 
-    override fun write(buffer: KNodeBuffer): Boolean = writableSide.write(buffer)
-    override fun flush(): KNodePromise<Unit> = writableSide.flush()
-    override fun end(finalBuffer: KNodeBuffer?): KNodePromise<Unit> = writableSide.end(finalBuffer)
-    override fun onDrain(listener: () -> Unit): KNodeDisposable = writableSide.onDrain(listener)
-    override fun onFinish(listener: () -> Unit): KNodeDisposable = writableSide.onFinish(listener)
-
-    override fun onError(listener: (Throwable) -> Unit): KNodeDisposable = readableSide.onError(listener)
-    override fun onClose(listener: () -> Unit): KNodeDisposable = readableSide.onClose(listener)
-    override fun close(): KNodePromise<Unit> = readableSide.close()
-    override fun dispose() = readableSide.dispose()
+    override fun dispose() =
+        super<NodeJsReadableOps>.dispose()
 }
 
 internal open class NodeJsTransformAdapter(
-    rawStream: JsAny
+    rawStream: NodeStreamExternal
 ) : NodeJsDuplexAdapter(rawStream), KNodeTransform {
     private val collected = mutableListOf<KNodeBuffer>()
     private var endReached = false
@@ -507,15 +476,14 @@ internal open class NodeJsTransformAdapter(
 
     override fun transform(chunk: KNodeBuffer): KNodePromise<KNodeBuffer?> {
         val resolvers = KNodePromise.withResolvers<KNodeBuffer?>(NodeJsHelpers.activeEventLoop())
-        val cb = NodeJsModuleBridge.fn1 { err ->
-            if (!NodeJsModuleBridge.isNullOrUndefined(err)) {
-                resolvers.reject(NodeJsModuleBridge.mapJsFailure(err))
+        val cb = jsFn1 { err ->
+            if (!jsIsNullOrUndefined(err)) {
+                resolvers.reject(mapJsFailure(err))
             } else {
-                val out = drainCollected()
-                resolvers.resolve(out)
+                resolvers.resolve(drainCollected())
             }
         }
-        NodeJsModuleBridge.call2(rawStream, "write", NodeJsModuleBridge.toUint8Array(chunk), cb)
+        mapNodeError { rawStream.write(kBufferToJsView(chunk), cb) }
         return resolvers.promise
     }
 
@@ -544,7 +512,7 @@ internal open class NodeJsTransformAdapter(
                 resolvers.reject(err)
             }
         }
-        NodeJsModuleBridge.call0(rawStream, "end")
+        rawStream.end()
         return resolvers.promise
     }
 

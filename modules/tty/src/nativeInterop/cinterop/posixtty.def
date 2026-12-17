@@ -1,0 +1,45 @@
+package = com.nexustools.knode.modules.tty.posixtty
+headers = signal.h unistd.h fcntl.h errno.h
+---
+#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+
+static volatile sig_atomic_t knode_tty_sigwinch_fd = -1;
+static struct sigaction knode_tty_prev_sigwinch;
+static int knode_tty_sigwinch_installed = 0;
+
+static void knode_tty_sigwinch_handler(int sig) {
+    (void)sig;
+    int saved_errno = errno;
+    int fd = (int)knode_tty_sigwinch_fd;
+    if (fd >= 0) {
+        char b = 1;
+        ssize_t r = write(fd, &b, 1);
+        (void)r;
+    }
+    errno = saved_errno;
+}
+
+static inline int knode_tty_sigwinch_install(int write_fd) {
+    knode_tty_sigwinch_fd = (sig_atomic_t)write_fd;
+    struct sigaction sa;
+    sa.sa_handler = knode_tty_sigwinch_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGWINCH, &sa, &knode_tty_prev_sigwinch) != 0) {
+        knode_tty_sigwinch_fd = -1;
+        return -1;
+    }
+    knode_tty_sigwinch_installed = 1;
+    return 0;
+}
+
+static inline void knode_tty_sigwinch_uninstall(void) {
+    knode_tty_sigwinch_fd = -1;
+    if (knode_tty_sigwinch_installed) {
+        sigaction(SIGWINCH, &knode_tty_prev_sigwinch, NULL);
+        knode_tty_sigwinch_installed = 0;
+    }
+}

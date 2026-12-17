@@ -253,6 +253,9 @@ val jvmIpcEdgeAndLoopbackSuite = jestSuite("JvmIpcEdgeAndLoopback") {
             } else {
                 expect { JvmWindowsNamedPipeBridge.openSharedArena() }
                     .toThrow(KNodeUnsupportedCapabilityException::class)
+                expect {
+                    JvmFallbackNamedPipeClientConnection.connect("\\\\.\\pipe\\knode-unsupported", 50, IpcConfig())
+                }.toThrow(KNodeUnsupportedCapabilityException::class)
             }
         }
     }

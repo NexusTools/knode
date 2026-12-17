@@ -59,15 +59,17 @@ kotlin {
     @OptIn(ExperimentalKotlinGradlePluginApi::class)
     applyDefaultHierarchyTemplate {
         common {
-            group("jvmAndAndroid") {
-                withJvm()
-                withCompilations { it.target.name == "android" }
-            }
-            group("native") {
-                group("nativeDesktop") {
-                    withMingw()
-                    withLinux()
-                    withMacos()
+            group("systemBacked") {
+                group("jvmAndAndroid") {
+                    withJvm()
+                    withCompilations { it.target.name == "android" }
+                }
+                group("native") {
+                    group("nativeDesktop") {
+                        withMingw()
+                        withLinux()
+                        withMacos()
+                    }
                 }
             }
             group("jsAndWasm") {
@@ -86,6 +88,11 @@ kotlin {
             dependencies {
                 implementation(project(":jest:core"))
                 implementation(project(":modules:os"))
+            }
+        }
+        maybeCreate("jvmJest").apply {
+            dependencies {
+                implementation(project(":jvm"))
             }
         }
     }

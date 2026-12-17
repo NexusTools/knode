@@ -4,6 +4,14 @@ import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.CoroutineContext
 import kotlin.coroutines.EmptyCoroutineContext
@@ -337,7 +345,7 @@ val knodePromiseSuite = jestSuite("KNodePromise") {
                         loop
                     ).catchError { allMultiRejectErr = it; emptyList() }
 
-                    // Late .then() after unhandled rejection fires rejectionHandled
+                // Late .then() after unhandled rejection fires rejectionHandled
                     lateRej = KNodePromise.reject(KNodeException("late-handled"), loop)
                     loop.setTimeout(0L) {
                         lateRej.then(onFulfilled = { it }, onRejected = { -1 })
@@ -362,6 +370,171 @@ val knodePromiseSuite = jestSuite("KNodePromise") {
                 hDisp.dispose()
                 hDisp.dispose()
             }
+        }
+
+        it("lockFreeStateTransitionsPendingReactionOrderAndCombinatorRacesWork") {
+            val loop = KNodeEventLoop()
+            val reactionOrder = mutableListOf<String>()
+            var allAfterRejectErr: Throwable? = null
+            var anyAfterSuccessVal: String? = null
+            lateinit var preHandledRej: KNodePromise<Int>
+
+            loop.withCurrent {
+                val pending = KNodePromise.withResolvers<Int>(loop)
+                expect(pending.promise.state).toBe(com.nexustools.knode.promise.KNodePromiseState.PENDING)
+                expect(pending.promise.isRejectionHandled).toBe(false)
+
+                pending.promise.then { reactionOrder.add("r1:$it") }
+                expect(pending.promise.isRejectionHandled).toBe(true)
+                pending.promise.then { reactionOrder.add("r2:$it") }
+                pending.promise.then { reactionOrder.add("r3:$it") }
+                pending.resolve(5)
+                expect(pending.promise.state).toBe(com.nexustools.knode.promise.KNodePromiseState.FULFILLED)
+                expect(pending.promise.isRejectionHandled).toBe(true)
+
+                val fulfilledUnobserved = KNodePromise.resolve(10, loop)
+                expect(fulfilledUnobserved.isRejectionHandled).toBe(false)
+                fulfilledUnobserved.then { it + 1 }
+                expect(fulfilledUnobserved.isRejectionHandled).toBe(true)
+                // Attaching a second reaction to already-observed fulfilled promise
+                fulfilledUnobserved.then { it + 2 }
+
+                // all() where second fulfillment happens after earlier rejection settled the combinator
+                val allRes = KNodePromise.withResolvers<Int>(loop)
+                KNodePromise.all(
+                    listOf(KNodePromise.reject(KNodeException("early-fail"), loop), allRes.promise),
+                    loop
+                ).catchError { err ->
+                    allAfterRejectErr = err
+                    emptyList()
+                }
+                allRes.resolve(99)
+
+                // any() where second rejection happens after earlier fulfillment settled the combinator
+                val anyLaterRej = KNodePromise.withResolvers<String>(loop)
+                KNodePromise.any(
+                    listOf(KNodePromise.resolve("early-win", loop), anyLaterRej.promise),
+                    loop
+                ).then { anyAfterSuccessVal = it }
+                anyLaterRej.reject(KNodeException("ignored-late-rej"))
+
+                // Repeated await on already-handled rejected promise
+                preHandledRej = KNodePromise.reject(KNodeException("already-handled"), loop)
+                preHandledRej.catchError { 0 }
+                expect(preHandledRej.isRejectionHandled).toBe(true)
+            }
+
+            loop.run()
+
+            expect(reactionOrder).toEqual(listOf("r1:5", "r2:5", "r3:5"))
+            expect(allAfterRejectErr?.message).toBe("early-fail")
+            expect(anyAfterSuccessVal).toBe("early-win")
+
+            val awaitLoop = KNodeEventLoop()
+            val repeatedFulfilled = KNodePromise.resolve("ok", awaitLoop)
+            expect(runSuspendWithLoop(awaitLoop) { repeatedFulfilled.await() }).toBe("ok")
+            expect(runSuspendWithLoop(awaitLoop) { repeatedFulfilled.await() }).toBe("ok")
+
+            var caughtPreHandled: Throwable? = null
+            try {
+                runSuspendWithLoop(awaitLoop) { preHandledRej.await() }
+            } catch (err: Throwable) {
+                caughtPreHandled = err
+            }
+            expect(caughtPreHandled?.message).toBe("already-handled")
+        }
+
+        it("coversDefaultEventLoopFactoriesAsyncAwaitCancelPassThroughAndOutsideLoopDispatch") {
+            val prevLoop = KNodeEventLoop.currentOrNull()
+            KNodeEventLoop.setCurrent(null)
+            try {
+                // Default eventLoop = null outside an active loop triggers KNodeEventLoop.default.dispatchCallback
+                val standaloneUnhandled = CompletableDeferred<Throwable>()
+                val uDisp = KNodePromise.addUnhandledRejectionListener { err, _ ->
+                    standaloneUnhandled.complete(err)
+                }
+                val standaloneRej = KNodePromise.reject<Int>(KNodeException("standalone-unhandled"))
+                val standaloneVal = KNodePromise.resolve(123).then { it + 1 }.await()
+                expect(standaloneVal).toBe(124)
+
+                // Wait for double dispatchCallback hop to deliver unhandled rejection, then handle it cleanly
+                val observedErr = withTimeout(2_000L) { standaloneUnhandled.await() }
+                expect(observedErr.message).toBe("standalone-unhandled")
+                uDisp.dispose()
+                expect(uDisp.isDisposed).toBe(true)
+
+                val handledFlag = CompletableDeferred<Boolean>()
+                val hDisp = KNodePromise.addRejectionHandledListener { p ->
+                    if (p === standaloneRej) handledFlag.complete(true)
+                }
+                expect(standaloneRej.catchError { -9 }.await()).toBe(-9)
+                expect(withTimeout(2_000L) { handledFlag.await() }).toBe(true)
+                hDisp.dispose()
+                expect(hDisp.isDisposed).toBe(true)
+
+                // KNodePromise { ... } default ctor & all/allSettled/race/any without explicit eventLoop
+                val direct = KNodePromise<Int> { resolve, _ -> resolve(7) }
+                expect(direct.await()).toBe(7)
+                val res = KNodePromise.withResolvers<Int>()
+                res.resolve(8)
+                expect(KNodePromise.all(listOf(direct, res.promise)).await()).toEqual(listOf(7, 8))
+                val settled = KNodePromise.allSettled(
+                    listOf(KNodePromise.resolve("ok"), KNodePromise.reject<String>(KNodeException("bad")))
+                ).await()
+                expect(settled[0].status).toBe("fulfilled")
+                expect(settled[1].status).toBe("rejected")
+                expect(KNodePromise.race(listOf(direct, res.promise)).await()).toBe(7)
+                expect(KNodePromise.any(listOf(direct, res.promise)).await()).toBe(7)
+
+                // KNodePromise.async success and failure with default eventLoop
+                val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                val asyncOk = KNodePromise.async(scope) {
+                    delay(2L)
+                    "async-done"
+                }
+                expect(asyncOk.await()).toBe("async-done")
+                val asyncFail = KNodePromise.async<String>(scope) {
+                    throw KNodeException("async-boom")
+                }
+                expect(asyncFail.catchError { it.message ?: "" }.await()).toBe("async-boom")
+            } finally {
+                KNodeEventLoop.setCurrent(prevLoop)
+            }
+
+            // Cancelled awaiter + then/thenCompose pass-through rejection/cast failure
+            val loop = KNodeEventLoop()
+            val pending = KNodePromise.withResolvers<Int>(loop)
+            coroutineScope {
+                val job = launch(Dispatchers.Default) {
+                    pending.promise.await()
+                }
+                delay(10L)
+                job.cancel()
+                job.join()
+            }
+            pending.resolve(55)
+            loop.run()
+
+            var rethrowCompose: Throwable? = null
+            var passThenVal: Int? = null
+            var passComposeVal: Int? = null
+            loop.withCurrent {
+                KNodePromise.reject<Int>(KNodeException("pass-rej"), loop)
+                    .thenCompose<Int>(onFulfilled = null, onRejected = null)
+                    .catchError { rethrowCompose = it; 0 }
+
+                KNodePromise.resolve(10, loop)
+                    .then<Int>(onFulfilled = null, onRejected = null)
+                    .then { passThenVal = it }
+
+                KNodePromise.resolve(20, loop)
+                    .thenCompose<Int>(onFulfilled = null, onRejected = null)
+                    .then { passComposeVal = it }
+            }
+            loop.run()
+            expect(rethrowCompose?.message).toBe("pass-rej")
+            expect(passThenVal).toBe(10)
+            expect(passComposeVal).toBe(20)
         }
     }
 }

@@ -8,6 +8,7 @@ import com.nexustools.knode.codecs.BinaryObjectCodec
 import com.nexustools.knode.codecs.BinaryValue
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.model.KNodeFetchRequestInit
+import kotlinx.coroutines.CancellationException
 
 /**
  * Direct completion provider for local LM Studio OpenAI-compatible servers.
@@ -92,6 +93,7 @@ class LMStudioProvider(
             val parsed = try {
                 OpenAiWire.parseSseJson(dataStr)
             } catch (err: Throwable) {
+                if (err is CancellationException) throw err
                 throw KNodeException("Malformed LM Studio SSE JSON line: ${err.message}", err, "ERR_SSE_PARSE")
             }
             if (parsed.errorMessage != null) {

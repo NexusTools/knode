@@ -16,6 +16,7 @@ import com.nexustools.knode.model.KNodeTlsOptions
 import com.nexustools.knode.modules.crypto.KNodeCrypto
 import com.nexustools.knode.modules.http.KNodeHttp
 import com.nexustools.knode.modules.https.KNodeHttps
+import com.nexustools.knode.modules.net.KNodeNet
 import com.nexustools.knode.modules.stream.KNodeStream
 import com.nexustools.knode.modules.tls.KNodeTls
 import com.nexustools.knode.modules.tls.PemCertParser
@@ -467,7 +468,7 @@ val knodeFetchSuite = jestSuite("KNodeFetch") {
                 .toThrow(KNodeModuleNotEnabledException::class)
             return@it
         }
-        if (KNodeTls.resolveBackend() == null) {
+        if (!isTlsSupported()) {
             expect { KNodeTls.createServer(KNodeTlsOptions()) }
                 .toThrow(KNodeUnsupportedCapabilityException::class)
             return@it
@@ -499,7 +500,7 @@ val knodeFetchSuite = jestSuite("KNodeFetch") {
                 var rejectedUntrusted = false
                 try {
                     KNodeFetch.fetch("https://127.0.0.1:$port/secret").await()
-                } catch (_: Throwable) {
+                } catch (_: KNodeException) {
                     rejectedUntrusted = true
                 }
 
@@ -610,6 +611,303 @@ val knodeFetchSuite = jestSuite("KNodeFetch") {
             )
         )
     }
+
+    it("KNodeFetch rejects immediately on pre-head 0-byte EOF, post-head abort, and corrupt/truncated gzip bodies") {
+        if (!KNodeFetch.isNativeBackend()) return@it
+
+        // 1. Pre-head 0-byte EOF rejects fetch() immediately instead of hanging
+        val preHeadErr = runOnDefaultLoopNoManualRun(timeoutMs = 5_000L) {
+            val rawServer = KNodeNet.createServer { raw ->
+                raw.onError { }
+                raw.destroy()
+            }
+            try {
+                val portDef = CompletableDeferred<Int>()
+                rawServer.listen(0, "127.0.0.1") { portDef.complete(rawServer.address()!!.port) }
+                val port = portDef.await()
+                var caught: KNodeException? = null
+                try {
+                    KNodeFetch.fetch("http://127.0.0.1:$port/eof").await()
+                } catch (err: KNodeException) {
+                    caught = err
+                }
+                caught
+            } finally {
+                rawServer.close().await()
+            }
+        }
+        expect(preHeadErr is KNodeException).toBe(true)
+        expect((preHeadErr as KNodeException).code).toBe("ECONNRESET")
+
+        // 2. Corrupt/truncated gzip body rejects response.text() immediately
+        val gzipErr = runOnDefaultLoopNoManualRun(timeoutMs = 5_000L) {
+            val rawServer = KNodeNet.createServer { raw ->
+                raw.onError { }
+                raw.onData {
+                    val header = ("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\nConnection: close\r\n\r\n").encodeToByteArray()
+                    val badGzip = byteArrayOf(0x1f, 0x8b.toByte(), 0x08, 0x00)
+                    raw.end(KNodeBuffer.wrap(header + badGzip))
+                }
+            }
+            try {
+                val portDef = CompletableDeferred<Int>()
+                rawServer.listen(0, "127.0.0.1") { portDef.complete(rawServer.address()!!.port) }
+                val port = portDef.await()
+                val resp = KNodeFetch.fetch("http://127.0.0.1:$port/bad-gzip").await()
+                var caught: KNodeException? = null
+                try {
+                    resp.text().await()
+                } catch (err: KNodeException) {
+                    caught = err
+                }
+                caught
+            } finally {
+                rawServer.close().await()
+            }
+        }
+        expect(gzipErr).toBeNotNull()
+
+        // 3. Aborting via KNodeAbortController after headers rejects response.text() immediately
+        val abortErr = runOnDefaultLoopNoManualRun(timeoutMs = 5_000L) {
+            var heldRaw: com.nexustools.knode.api.KNodeNetSocket? = null
+            val server = KNodeNet.createServer { raw ->
+                heldRaw = raw
+                raw.onError { }
+                raw.onData {
+                    val hdr = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    raw.write(KNodeBuffer.from(hdr))
+                }
+            }
+            try {
+                val portDef = CompletableDeferred<Int>()
+                server.listen(0, "127.0.0.1") { portDef.complete(server.address()!!.port) }
+                val port = portDef.await()
+                val controller = KNodeAbortController()
+                val resp = KNodeFetch.fetch(
+                    "http://127.0.0.1:$port/abort-mid-body",
+                    KNodeFetchRequestInit(signal = controller.signal)
+                ).await()
+                val bodyPromise = resp.text()
+                controller.abort(KNodeException("Aborted mid-body", code = "ABORT_ERR"))
+                var caught: KNodeException? = null
+                try {
+                    bodyPromise.await()
+                } catch (err: KNodeException) {
+                    caught = err
+                }
+                caught
+            } finally {
+                heldRaw?.destroy()
+                server.close().await()
+            }
+        }
+        expect(abortErr is KNodeException).toBe(true)
+        expect((abortErr as KNodeException).code).toBe("ABORT_ERR")
+    }
+
+    it("KNodeFetch handles split TLS chunked gzip responses and reports truncated chunk EOF cleanly") {
+        if (!KNodeFetch.isNativeBackend() || !isTlsSupported()) return@it
+
+        val (certPem, keyPem) = generateSelfSignedRsaCertSuspend("localhost")
+        val (splitBody, truncErr) = runOnDefaultLoopNoManualRun(timeoutMs = 15_000L) {
+            val gzipPayload = KNodeZlib.gzipSync(
+                KNodeBuffer.from("""{"status":"success","items":[1,2,3]}""")
+            ).toByteArray()
+            val half = gzipPayload.size / 2
+            val chunk1Data = gzipPayload.copyOfRange(0, half)
+            val chunk2Data = gzipPayload.copyOfRange(half, gzipPayload.size)
+
+            val tlsServer = KNodeTls.createServer(
+                KNodeTlsOptions(
+                    cert = KNodeBuffer.from(certPem),
+                    key = KNodeBuffer.from(keyPem),
+                    alpnProtocols = listOf("http/1.1")
+                )
+            ) { socket ->
+                val reqBuf = StringBuilder()
+                socket.onError { }
+                socket.onData { buf ->
+                    reqBuf.append(buf.toString())
+                    val text = reqBuf.toString()
+                    if (!text.contains("\r\n\r\n")) return@onData
+                    val firstLine = text.substringBefore("\r\n")
+                    val path = firstLine.split(' ').getOrNull(1) ?: "/"
+                    if (path == "/split-gzip") {
+                        val hdr = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                            "Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                            .encodeToByteArray()
+                        val c1 = "${chunk1Data.size.toString(16)}\r\n".encodeToByteArray() + chunk1Data + "\r\n".encodeToByteArray()
+                        val c2 = "${chunk2Data.size.toString(16)}\r\n".encodeToByteArray() + chunk2Data + "\r\n".encodeToByteArray()
+                        val fin = "0\r\n\r\n".encodeToByteArray()
+                        socket.write(KNodeBuffer.wrap(hdr + c1))
+                        KNodeEventLoop.current().setTimeout(25L) {
+                            if (!socket.destroyed) {
+                                socket.write(KNodeBuffer.wrap(c2))
+                            }
+                            KNodeEventLoop.current().setTimeout(25L) {
+                                if (!socket.destroyed) {
+                                    socket.end(KNodeBuffer.wrap(fin))
+                                }
+                            }
+                        }
+                    } else if (path == "/trunc-chunk") {
+                        val partialJson = """{"status":"partial"}""".encodeToByteArray()
+                        val hdr = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" +
+                            "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+                            .encodeToByteArray()
+                        val c1 = "${partialJson.size.toString(16)}\r\n".encodeToByteArray() + partialJson + "\r\n".encodeToByteArray()
+                        socket.end(KNodeBuffer.wrap(hdr + c1))
+                    }
+                }
+            }
+            val extraCa = KNodeTls.registerExtraCa(KNodeBuffer.from(certPem))
+            try {
+                val portDef = CompletableDeferred<Int>()
+                tlsServer.listen(0, "127.0.0.1") { portDef.complete(tlsServer.address()!!.port) }
+                val port = portDef.await()
+
+                val okText = KNodeFetch.fetch("https://127.0.0.1:$port/split-gzip").await().text().await()
+
+                val truncResp = KNodeFetch.fetch("https://127.0.0.1:$port/trunc-chunk").await()
+                var caughtTrunc: KNodeException? = null
+                try {
+                    truncResp.text().await()
+                } catch (err: KNodeException) {
+                    caughtTrunc = err
+                }
+                okText to caughtTrunc
+            } finally {
+                extraCa.dispose()
+                tlsServer.close().await()
+            }
+        }
+
+        expect(splitBody).toBe("""{"status":"success","items":[1,2,3]}""")
+        expect(truncErr).toBeNotNull()
+        expect(truncErr!!.code).toBe("HPE_INVALID_EOF_STATE")
+        expect(truncErr.message?.contains("BODY_CHUNK_SIZE") == true).toBe(true)
+    }
+
+    it("fetch strips auth cookies cross-origin, rewrites 303 non-GET/HEAD to GET, and decodes brotli") {
+        KNodeModuleRegistry.registerProvider(KNodeFetchModuleProvider)
+        if (!KNodeFetch.isNativeBackend()) return@it
+
+        val brotliPayload: KNodeBuffer? = try {
+            KNodeZlib.brotliCompressSync(KNodeBuffer.from("brotli-decoded-ok"))
+        } catch (_: KNodeUnsupportedCapabilityException) {
+            null
+        }
+        val (put303Result, crossOriginResult, brResult) = runOnDefaultLoopNoManualRun(20_000L) {
+            val targetAuth = CompletableDeferred<Map<String, String>>()
+            val targetServer = KNodeHttp.createServer { req, res ->
+                val seen = LinkedHashMap<String, String>()
+                req.headers["authorization"]?.let { seen["authorization"] = it }
+                req.headers["cookie"]?.let { seen["cookie"] = it }
+                req.headers["proxy-authorization"]?.let { seen["proxy-authorization"] = it }
+                seen["x-keep"] = req.headers["x-keep"].orEmpty()
+                if (!targetAuth.isCompleted) targetAuth.complete(seen)
+                res.writeHead(200, headers = mapOf("Content-Type" to "text/plain"))
+                res.end(KNodeBuffer.from("cross-ok"))
+            }
+            val tPortDef = CompletableDeferred<Int>()
+            targetServer.listen(0, "127.0.0.1") { tPortDef.complete(targetServer.address()!!.port) }
+            val targetPort = tPortDef.await()
+
+            val primaryServer = KNodeHttp.createServer { req, res ->
+                when (req.url) {
+                    "/put-303" -> {
+                        res.writeHead(303, headers = mapOf("Location" to "/landed"))
+                        res.end()
+                    }
+                    "/landed" -> {
+                        val bodyBuf = StringBuilder()
+                        req.onData { bodyBuf.append(it.toString()) }
+                        req.onEnd {
+                            val cl = req.headers["content-length"].orEmpty()
+                            val ct = req.headers["content-type"].orEmpty()
+                            res.writeHead(200)
+                            res.end(KNodeBuffer.from("${req.method}|$cl|$ct|$bodyBuf"))
+                        }
+                    }
+                    "/cross-redir" -> {
+                        res.writeHead(302, headers = mapOf("Location" to "http://127.0.0.1:$targetPort/final"))
+                        res.end()
+                    }
+                    "/brotli" -> {
+                        val compressed = brotliPayload ?: KNodeBuffer.from(byteArrayOf(0x1b, 0x00, 0x00))
+                        res.writeHead(
+                            200,
+                            headers = mapOf(
+                                "Content-Encoding" to "br",
+                                "Content-Length" to compressed.length.toString()
+                            )
+                        )
+                        res.end(compressed)
+                    }
+                    else -> {
+                        res.writeHead(404)
+                        res.end()
+                    }
+                }
+            }
+            try {
+                val pPortDef = CompletableDeferred<Int>()
+                primaryServer.listen(0, "127.0.0.1") { pPortDef.complete(primaryServer.address()!!.port) }
+                val pPort = pPortDef.await()
+                val base = "http://127.0.0.1:$pPort"
+
+                val putResp = KNodeFetch.fetch(
+                    "$base/put-303",
+                    KNodeFetchRequestInit(
+                        method = "PUT",
+                        headers = mapOf("Content-Type" to "application/json"),
+                        body = KNodeBuffer.from("""{"x":1}""")
+                    )
+                ).await().text().await()
+
+                val crossText = KNodeFetch.fetch(
+                    "$base/cross-redir",
+                    KNodeFetchRequestInit(
+                        headers = mapOf(
+                            "Authorization" to "Bearer secret-token",
+                            "Cookie" to "sid=xyz",
+                            "Proxy-Authorization" to "Basic abc",
+                            "X-Keep" to "preserved"
+                        )
+                    )
+                ).await().text().await()
+                val seenCross = targetAuth.await()
+
+                val brText = if (brotliPayload != null) {
+                    KNodeFetch.fetch("$base/brotli").await().text().await()
+                } else {
+                    var unsupportedErr: KNodeUnsupportedCapabilityException? = null
+                    try {
+                        KNodeFetch.fetch("$base/brotli").await()
+                    } catch (err: KNodeUnsupportedCapabilityException) {
+                        unsupportedErr = err
+                    }
+                    if (unsupportedErr != null) "UNSUPPORTED_BR" else "UNEXPECTED_BR_PASS"
+                }
+                Triple(putResp, seenCross to crossText, brText)
+            } finally {
+                primaryServer.close().await()
+                targetServer.close().await()
+            }
+        }
+
+        expect(put303Result).toBe("GET|||")
+        expect(crossOriginResult.second).toBe("cross-ok")
+        expect(crossOriginResult.first["authorization"]).toBeNull()
+        expect(crossOriginResult.first["cookie"]).toBeNull()
+        expect(crossOriginResult.first["proxy-authorization"]).toBeNull()
+        expect(crossOriginResult.first["x-keep"]).toBe("preserved")
+        if (brotliPayload != null) {
+            expect(brResult).toBe("brotli-decoded-ok")
+        } else {
+            expect(brResult).toBe("UNSUPPORTED_BR")
+        }
+    }
 }
 
 private suspend fun <T> runOnDefaultLoopNoManualRun(
@@ -626,6 +924,34 @@ private suspend fun <T> runOnDefaultLoopNoManualRun(
     }.await()
 }
 
+private fun formatUtcTimeFromEpochMillis(epochMillis: Long): String {
+    val totalSeconds = epochMillis / 1000L
+    val daysSinceEpoch = totalSeconds.floorDiv(86_400L)
+    val secOfDay = totalSeconds.mod(86_400L).toInt()
+    val z = daysSinceEpoch + 719_468L
+    val era = (if (z >= 0L) z else z - 146_096L) / 146_097L
+    val doe = (z - era * 146_097L).toInt()
+    val yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    val y = yoe + era.toInt() * 400
+    val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    val mp = (5 * doy + 2) / 153
+    val day = doy - (153 * mp + 2) / 5 + 1
+    val month = mp + (if (mp < 10) 3 else -9)
+    val year = y + (if (month <= 2) 1 else 0)
+    val hour = secOfDay / 3600
+    val minute = (secOfDay % 3600) / 60
+    val second = secOfDay % 60
+    fun two(v: Int): String = v.toString().padStart(2, '0')
+    return "${two(year % 100)}${two(month)}${two(day)}${two(hour)}${two(minute)}${two(second)}Z"
+}
+
+private fun defaultTestCertValidityWindow(): Pair<String, String> {
+    val nowMs = KNodeEventLoop.current().hook.currentTimeMillis()
+    val dayMs = 86_400_000L
+    return formatUtcTimeFromEpochMillis(nowMs - 7L * dayMs) to
+        formatUtcTimeFromEpochMillis(nowMs + 365L * dayMs)
+}
+
 private suspend fun generateSelfSignedRsaCertSuspend(commonName: String): Pair<String, String> {
     val keyPair = KNodeCrypto.generateKeyPair("rsa", KNodeKeyPairOptions(modulusLength = 2048)).await()
     val spkiDer = PemCertParser.extractPemBlocks(keyPair.publicKeyPem.encodeToByteArray()).first()
@@ -638,10 +964,11 @@ private suspend fun generateSelfSignedRsaCertSuspend(commonName: String): Pair<S
     val serial = derTlv(0x02, byteArrayOf(0x02, 0x34, 0x56, 0x78))
     val rdnCn = derTlv(0x31, derTlv(0x30, derTlv(0x06, byteArrayOf(0x55, 0x04, 0x03)) + derTlv(0x0C, commonName.encodeToByteArray())))
     val name = derTlv(0x30, rdnCn)
+    val (defaultFrom, defaultTo) = defaultTestCertValidityWindow()
     val validity = derTlv(
         0x30,
-        derTlv(0x17, "250101000000Z".encodeToByteArray()) +
-            derTlv(0x17, "350101000000Z".encodeToByteArray())
+        derTlv(0x17, defaultFrom.encodeToByteArray()) +
+            derTlv(0x17, defaultTo.encodeToByteArray())
     )
     val sanVal = derTlv(
         0x30,
@@ -650,7 +977,9 @@ private suspend fun generateSelfSignedRsaCertSuspend(commonName: String): Pair<S
     )
     val sanExt = derTlv(0x30, derTlv(0x06, byteArrayOf(0x55, 0x1D, 0x11)) + derTlv(0x04, sanVal))
     val basicExt = derTlv(0x30, derTlv(0x06, byteArrayOf(0x55, 0x1D, 0x13)) + derTlv(0x01, byteArrayOf(0xFF.toByte())) + derTlv(0x04, derTlv(0x30, byteArrayOf(0x01, 0x01, 0xFF.toByte()))))
-    val extensions = derTlv(0xA3, derTlv(0x30, basicExt + sanExt))
+    val ekuVal = derTlv(0x30, derTlv(0x06, byteArrayOf(0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01)))
+    val ekuExt = derTlv(0x30, derTlv(0x06, byteArrayOf(0x55, 0x1D, 0x25)) + derTlv(0x04, ekuVal))
+    val extensions = derTlv(0xA3, derTlv(0x30, basicExt + ekuExt + sanExt))
     val tbs = derTlv(0x30, version + serial + algSha256Rsa + name + validity + name + spkiDer + extensions)
     val sig = KNodeCrypto.sign("sha256", KNodeBuffer.wrap(tbs), keyPair.privateKeyPem).toByteArray()
     val certDer = derTlv(0x30, tbs + algSha256Rsa + derTlv(0x03, byteArrayOf(0x00) + sig))
@@ -696,4 +1025,13 @@ private fun wrapPemBlock(label: String, der: ByteArray): String {
     if (col > 0) sb.append('\n')
     sb.append("-----END $label-----\n")
     return sb.toString()
+}
+
+private fun isTlsSupported(): Boolean = try {
+    KNodeTls.getCiphers()
+    true
+} catch (_: KNodeUnsupportedCapabilityException) {
+    false
+} catch (_: KNodeModuleNotEnabledException) {
+    false
 }

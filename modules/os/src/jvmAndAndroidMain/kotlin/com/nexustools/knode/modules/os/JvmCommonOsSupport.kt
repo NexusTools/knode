@@ -10,6 +10,8 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.SocketException
+import java.net.UnknownHostException
 import java.nio.ByteOrder
 
 /**
@@ -28,7 +30,7 @@ internal object JvmCommonOsSupport {
             ?: KNodeProcess.env["HOSTNAME"]
         val resolved = try {
             InetAddress.getLocalHost().hostName
-        } catch (_: Throwable) {
+        } catch (_: UnknownHostException) {
             null
         }
         return resolved?.takeIf { it.isNotBlank() && it != "localhost" }
@@ -82,18 +84,18 @@ internal object JvmCommonOsSupport {
         val result = linkedMapOf<String, List<KNodeNetworkInterfaceInfo>>()
         val interfaces = try {
             NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-        } catch (_: Throwable) {
+        } catch (_: SocketException) {
             emptyList()
         }
         for (iface in interfaces) {
             val isLoopback = try {
                 iface.isLoopback
-            } catch (_: Throwable) {
+            } catch (_: SocketException) {
                 false
             }
             val macBytes = try {
                 iface.hardwareAddress
-            } catch (_: Throwable) {
+            } catch (_: SocketException) {
                 null
             }
             val mac = OsNetworkAddressFormatting.formatMac(macBytes)
@@ -236,18 +238,18 @@ internal object JvmCommonOsSupport {
     private fun readProcStatPerCpu(): List<KNodeCpuTimes> {
         val statFile = File("/proc/stat")
         if (!statFile.canRead()) return emptyList()
+        val clkTck = OsClkTckSupport.clkTckHz().coerceAtLeast(1L)
         val result = mutableListOf<KNodeCpuTimes>()
         for (line in statFile.readLines()) {
             if (!line.startsWith("cpu")) continue
             val rest = line.substring(3)
             if (rest.isEmpty() || !rest[0].isDigit()) continue
             val parts = line.trim().split(Regex("\\s+"))
-            // Linux /proc/stat ticks are typically 10ms (USER_HZ=100)
-            val user = (parts.getOrNull(1)?.toLongOrNull() ?: 0L) * 10L
-            val nice = (parts.getOrNull(2)?.toLongOrNull() ?: 0L) * 10L
-            val sys = (parts.getOrNull(3)?.toLongOrNull() ?: 0L) * 10L
-            val idle = (parts.getOrNull(4)?.toLongOrNull() ?: 0L) * 10L
-            val irq = (parts.getOrNull(6)?.toLongOrNull() ?: 0L) * 10L
+            val user = ((parts.getOrNull(1)?.toLongOrNull() ?: 0L) * 1000L) / clkTck
+            val nice = ((parts.getOrNull(2)?.toLongOrNull() ?: 0L) * 1000L) / clkTck
+            val sys = ((parts.getOrNull(3)?.toLongOrNull() ?: 0L) * 1000L) / clkTck
+            val idle = ((parts.getOrNull(4)?.toLongOrNull() ?: 0L) * 1000L) / clkTck
+            val irq = ((parts.getOrNull(6)?.toLongOrNull() ?: 0L) * 1000L) / clkTck
             result.add(KNodeCpuTimes(user = user, nice = nice, sys = sys, idle = idle, irq = irq))
         }
         return result
@@ -266,5 +268,16 @@ internal object JvmCommonOsSupport {
             }
         }
         return if (uid >= 0 || gid >= 0) uid to gid else null
+    }
+
+    fun readSelfPid(): Int? {
+        val status = File("/proc/self/status")
+        if (!status.canRead()) return null
+        for (line in status.readLines()) {
+            if (line.startsWith("Pid:")) {
+                return line.substring(4).trim().split(Regex("\\s+")).firstOrNull()?.toIntOrNull()
+            }
+        }
+        return null
     }
 }

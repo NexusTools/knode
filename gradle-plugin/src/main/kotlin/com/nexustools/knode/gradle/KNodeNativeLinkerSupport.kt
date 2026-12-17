@@ -2,6 +2,7 @@ package com.nexustools.knode.gradle
 
 import org.gradle.api.GradleException
 import java.io.File
+import java.io.IOException
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
@@ -16,18 +17,11 @@ internal object KNodeNativeLinkerSupport {
     private const val STUB_SYMBOL = "__knode_win_dead_stub"
 
     val WINDOWS_SYSTEM_LIBS: List<String> = listOf(
-        "gdi32",
-        "user32",
-        "comdlg32",
-        "comctl32",
         "shell32",
         "ole32",
         "oleaut32",
         "uuid",
-        "dwmapi",
-        "uxtheme",
         "shlwapi",
-        "imm32",
         "winmm",
         "ws2_32",
         "advapi32",
@@ -35,19 +29,56 @@ internal object KNodeNativeLinkerSupport {
         "version",
         "ntdll",
         "rpcrt4",
-        "winspool",
-        "msimg32",
-        "opengl32",
         "secur32",
-        "usp10",
         "wininet",
         "winhttp",
-        "windowscodecs",
         "iphlpapi",
         "dnsapi",
         "userenv",
         "psapi"
     )
+
+    private val STANDARD_MINGW_RUNTIME_LIBS: List<String> = listOf(
+        "kernel32",
+        "bcrypt",
+        "mingw32",
+        "mingwex",
+        "moldname",
+        "msvcrt",
+        "msvcrt-os",
+        "ucrt",
+        "ucrtbase",
+        "gcc",
+        "gcc_eh",
+        "gcc_s",
+        "winpthread",
+        "pthread",
+        "stdc++",
+        "c++"
+    )
+
+    private val WINDOWS_LINKER_BUILTIN_SYMBOLS: Set<String> = setOf(
+        "__image_base__",
+        "_image_base__",
+        "__ImageBase",
+        "__CTOR_LIST__",
+        "__DTOR_LIST__",
+        "__RUNTIME_PSEUDO_RELOC_LIST__",
+        "__RUNTIME_PSEUDO_RELOC_LIST_END__",
+        "__bss_start__",
+        "__bss_end__",
+        "__data_start__",
+        "__data_end__",
+        "_end",
+        "_fltused",
+        "@feat.00"
+    )
+
+    fun mergedWindowsSystemLibs(extraWindowsSystemLibs: List<String> = emptyList()): List<String> =
+        (WINDOWS_SYSTEM_LIBS + extraWindowsSystemLibs)
+            .map { it.trim().removePrefix("-l") }
+            .filter { it.isNotEmpty() }
+            .distinct()
 
     private data class CoffWeakSymbol(val name: String, val isData: Boolean)
 
@@ -386,7 +417,8 @@ internal object KNodeNativeLinkerSupport {
         implibDir: File,
         strip: Boolean,
         workDir: File,
-        partitioner: KNodeWindowsCoffObjectPartitioner = KNodeWindowsCoffObjectPartitioner()
+        partitioner: KNodeWindowsCoffObjectPartitioner = KNodeWindowsCoffObjectPartitioner(),
+        extraWindowsSystemLibs: List<String> = emptyList()
     ) {
         val primaryDll = File(libDir, "$groupId.dll")
         val primaryImplib = File(implibDir, "$groupId.dll.a")
@@ -414,7 +446,8 @@ internal object KNodeNativeLinkerSupport {
                 weakExportsDefFile = weakExportsDefFile,
                 outDll = primaryDll,
                 outImplib = primaryImplib,
-                strip = strip
+                strip = strip,
+                extraWindowsSystemLibs = extraWindowsSystemLibs
             )
             return
         }
@@ -465,6 +498,10 @@ internal object KNodeNativeLinkerSupport {
             defFile
         }
 
+        val winMachineFlag = windowsLldMachineFlag(konanTarget)
+        val winTriple = llvmTripleForKonanTarget(konanTarget)
+        val winSystemLibs = mergedWindowsSystemLibs(extraWindowsSystemLibs)
+
         val preImplibs = shards.mapIndexed { idx, _ ->
             val stem = stems[idx]
             val preImplib = File(winShardsDir, "$stem.pre.dll.a")
@@ -477,7 +514,7 @@ internal object KNodeNativeLinkerSupport {
                     "-flavor",
                     "link",
                     "/lib",
-                    "/machine:x64",
+                    winMachineFlag,
                     "/def:${defFiles[idx].absolutePath}",
                     "/out:${preImplib.absolutePath}"
                 )
@@ -498,7 +535,7 @@ internal object KNodeNativeLinkerSupport {
                 add("--sysroot")
                 add(sysRoot.absolutePath)
                 add("-target")
-                add("x86_64-pc-windows-gnu")
+                add(winTriple)
                 add("-shared")
                 add("-fuse-ld=${ldLld.absolutePath}")
                 add("-Wl,--allow-multiple-definition")
@@ -540,7 +577,7 @@ internal object KNodeNativeLinkerSupport {
                 add("-Wl,-Bstatic,--whole-archive")
                 add("-lwinpthread")
                 add("-Wl,--no-whole-archive,-Bdynamic")
-                WINDOWS_SYSTEM_LIBS.forEach { add("-l$it") }
+                winSystemLibs.forEach { add("-l$it") }
             }
             runProcess(cmd)
         }
@@ -560,20 +597,23 @@ internal object KNodeNativeLinkerSupport {
         weakExportsDefFile: File?,
         outDll: File,
         outImplib: File,
-        strip: Boolean
+        strip: Boolean,
+        extraWindowsSystemLibs: List<String> = emptyList()
     ) {
         val clangPlusPlus = resolveLlvmTool(llvmHomeDir, "clang++")
         val ldLld = resolveLlvmTool(llvmHomeDir, "ld.lld")
         val sysRootRel = resolveTargetKonanProperty(konanProps, "targetSysRoot", host = null, target = konanTarget)
             ?: throw GradleException("targetSysRoot.$konanTarget missing in konan.properties")
         val sysRoot = File(dependenciesDir, sysRootRel)
+        val winTriple = llvmTripleForKonanTarget(konanTarget)
+        val winSystemLibs = mergedWindowsSystemLibs(extraWindowsSystemLibs)
 
         val cmd = buildList {
             add(clangPlusPlus.absolutePath)
             add("--sysroot")
             add(sysRoot.absolutePath)
             add("-target")
-            add("x86_64-pc-windows-gnu")
+            add(winTriple)
             add("-shared")
             add("-fuse-ld=${ldLld.absolutePath}")
             add("-Wl,--export-all-symbols")
@@ -611,7 +651,7 @@ internal object KNodeNativeLinkerSupport {
             add("-Wl,-Bstatic,--whole-archive")
             add("-lwinpthread")
             add("-Wl,--no-whole-archive,-Bdynamic")
-            WINDOWS_SYSTEM_LIBS.forEach { add("-l$it") }
+            winSystemLibs.forEach { add("-l$it") }
         }
         if (outDll.exists()) {
             outDll.delete()
@@ -631,83 +671,63 @@ internal object KNodeNativeLinkerSupport {
         alreadyBuiltPlatformArchives: List<File>,
         upstreamLibs: List<File>,
         klibOpts: List<String>,
-        workDir: File
+        workDir: File,
+        extraWindowsSystemLibs: List<String> = emptyList(),
+        partitioner: KNodeWindowsCoffObjectPartitioner = KNodeWindowsCoffObjectPartitioner()
     ): File? {
-        val clangPlusPlus = resolveLlvmTool(llvmHomeDir, "clang++")
-        val clangExe = resolveLlvmTool(llvmHomeDir, "clang")
-        val ldLld = resolveLlvmTool(llvmHomeDir, "ld.lld")
-        val sysRootRel = resolveTargetKonanProperty(konanProps, "targetSysRoot", host = null, target = konanTarget)
+        if (objectFiles.isEmpty()) return null
+        val normTarget = KNodeNativeSharedLibraryCatalog.toKonanTargetName(konanTarget)
+        val winTriple = llvmTripleForKonanTarget(normTarget)
+        val sysRootRel = resolveTargetKonanProperty(konanProps, "targetSysRoot", host = null, target = normTarget)
             ?: throw GradleException("targetSysRoot.$konanTarget missing in konan.properties")
         val sysRoot = File(dependenciesDir, sysRootRel)
-        val probeDll = File(workDir, "probe_platform.dll")
 
-        val probeCmd = buildList {
-            add(clangPlusPlus.absolutePath)
-            add("--sysroot")
-            add(sysRoot.absolutePath)
-            add("-target")
-            add("x86_64-pc-windows-gnu")
-            add("-shared")
-            add("-fuse-ld=${ldLld.absolutePath}")
-            add("-Wl,--allow-multiple-definition")
-            add("-Wl,--error-limit=0")
-            add("-Wl,--gc-sections")
-            add("-o")
-            add(probeDll.absolutePath)
-            objectFiles.forEach { add(it.absolutePath) }
-            if (alreadyBuiltPlatformArchives.isNotEmpty()) {
-                add("-Wl,--start-group")
-                alreadyBuiltPlatformArchives.forEach { add(it.absolutePath) }
-                add("-Wl,--end-group")
-            }
-            upstreamLibs.forEach { add(it.absolutePath) }
-            addAll(klibOpts)
-            add("-static-libgcc")
-            add("-static-libstdc++")
-            add("-lbcrypt")
-            add("-Wl,-Bstatic,--whole-archive")
-            add("-lwinpthread")
-            add("-Wl,--no-whole-archive,-Bdynamic")
-            WINDOWS_SYSTEM_LIBS.forEach { add("-l$it") }
+        val undefinedSymbols = linkedSetOf<String>()
+        val definedSymbols = hashSetOf<String>()
+        for (obj in objectFiles) {
+            val (undefs, defs) = partitioner.collectUndefinedAndDefinedSymbolsFromObject(obj)
+            undefinedSymbols.addAll(undefs)
+            definedSymbols.addAll(defs)
+        }
+        if (undefinedSymbols.isEmpty()) {
+            return null
         }
 
-        val pb = ProcessBuilder(probeCmd)
-        pb.redirectErrorStream(true)
-        val proc = pb.start()
-        val output = proc.inputStream.bufferedReader(Charsets.UTF_8).readText()
-        proc.waitFor()
-        if (probeDll.exists()) {
-            probeDll.delete()
+        for (archive in alreadyBuiltPlatformArchives) {
+            definedSymbols.addAll(partitioner.collectAllDefinedSymbolsFromArchive(archive))
+        }
+        for (upLib in upstreamLibs) {
+            definedSymbols.addAll(partitioner.collectAllDefinedSymbolsFromArchive(upLib))
+        }
+        for (sysArchive in collectWindowsSysrootArchives(llvmHomeDir, sysRoot, normTarget, klibOpts, extraWindowsSystemLibs)) {
+            definedSymbols.addAll(partitioner.collectAllDefinedSymbolsFromArchive(sysArchive))
         }
 
         val rawSyms = linkedSetOf<String>()
         val impSyms = linkedSetOf<String>()
-        val marker = "undefined symbol: "
-        val dllImportPrefix = "__declspec(dllimport) "
-        for (line in output.lines()) {
-            val idx = line.indexOf(marker)
-            if (idx < 0) continue
-            val rawName = line.substring(idx + marker.length).trim()
-            if (rawName.isEmpty()) continue
-            val unprefixed = if (rawName.startsWith(dllImportPrefix)) {
-                rawName.substring(dllImportPrefix.length).trim()
-            } else {
-                rawName
-            }
-            if (unprefixed.isEmpty() ||
-                unprefixed.startsWith("kfun:") ||
-                unprefixed.startsWith("kclass:") ||
-                unprefixed.startsWith("ktype:") ||
-                unprefixed.startsWith("kintf:") ||
-                unprefixed.startsWith("_Konan") ||
-                unprefixed == STUB_SYMBOL
+        for (sym in undefinedSymbols) {
+            if (sym in definedSymbols ||
+                sym in WINDOWS_LINKER_BUILTIN_SYMBOLS ||
+                sym == STUB_SYMBOL ||
+                sym.startsWith("kfun:") ||
+                sym.startsWith("kclass:") ||
+                sym.startsWith("ktype:") ||
+                sym.startsWith("kintf:") ||
+                sym.startsWith("_Konan") ||
+                sym.startsWith(".refptr.") ||
+                sym.startsWith("__real@") ||
+                sym.startsWith("__xmm@") ||
+                sym.startsWith("llvm.")
             ) {
                 continue
             }
-            if (rawName.startsWith(dllImportPrefix)) {
-                impSyms.add(unprefixed)
+            if (sym.startsWith("__imp_")) {
+                val baseName = sym.removePrefix("__imp_")
+                if (baseName.isNotEmpty()) {
+                    impSyms.add(baseName)
+                }
             } else {
-                rawSyms.add(unprefixed)
+                rawSyms.add(sym)
             }
         }
 
@@ -715,25 +735,30 @@ internal object KNodeNativeLinkerSupport {
             return null
         }
 
+        val isWinX86 = normTarget == "mingw_x86"
+        val stubIrSym = if (isWinX86) "\\01$STUB_SYMBOL" else STUB_SYMBOL
         val llFile = File(workDir, "dead_platform_stubs.ll")
+        llFile.parentFile?.mkdirs()
         llFile.writeText(
             buildString {
-                appendLine("target triple = \"x86_64-pc-windows-gnu\"")
+                appendLine("target triple = \"$winTriple\"")
                 appendLine("declare void @abort()")
-                appendLine("define hidden void @$STUB_SYMBOL() {")
+                appendLine("define hidden void @\"$stubIrSym\"() {")
                 appendLine("  call void @abort()")
                 appendLine("  unreachable")
                 appendLine("}")
                 for (sym in rawSyms.sorted()) {
                     val escaped = escapeLlvmIrSymbol(sym)
-                    appendLine("define hidden void @\"$escaped\"() {")
+                    val irSym = if (isWinX86) "\\01$escaped" else escaped
+                    appendLine("define hidden void @\"$irSym\"() {")
                     appendLine("  call void @abort()")
                     appendLine("  unreachable")
                     appendLine("}")
                 }
                 for (sym in impSyms.sorted()) {
                     val escaped = escapeLlvmIrSymbol(sym)
-                    appendLine("@\"__imp_$escaped\" = hidden global ptr @$STUB_SYMBOL")
+                    val irSym = if (isWinX86) "\\01__imp_$escaped" else "__imp_$escaped"
+                    appendLine("@\"$irSym\" = hidden global ptr @\"$stubIrSym\"")
                 }
             },
             Charsets.UTF_8
@@ -741,11 +766,9 @@ internal object KNodeNativeLinkerSupport {
 
         val stubObj = File(workDir, "dead_platform_stubs.o")
         runProcess(
-            listOf(
-                clangExe.absolutePath,
-                "-cc1",
+            resolveClangCc1Command(llvmHomeDir, isMacOs = false) + listOf(
                 "-triple",
-                "x86_64-pc-windows-gnu",
+                winTriple,
                 "-emit-obj",
                 "-ffunction-sections",
                 "-fdata-sections",
@@ -757,6 +780,68 @@ internal object KNodeNativeLinkerSupport {
             )
         )
         return stubObj
+    }
+
+    private fun collectWindowsSysrootArchives(
+        llvmHomeDir: File,
+        sysRoot: File,
+        normTarget: String,
+        klibOpts: List<String>,
+        extraWindowsSystemLibs: List<String>
+    ): List<File> {
+        val searchDirs = linkedSetOf<File>()
+        if (sysRoot.isDirectory) {
+            val archSubdir = when (normTarget) {
+                "mingw_x64" -> "x86_64-w64-mingw32/lib"
+                "mingw_arm64" -> "aarch64-w64-mingw32/lib"
+                "mingw_x86" -> "i686-w64-mingw32/lib"
+                else -> null
+            }
+            archSubdir?.let { File(sysRoot, it).takeIf { d -> d.isDirectory }?.let(searchDirs::add) }
+            File(sysRoot, "lib").takeIf { it.isDirectory }?.let(searchDirs::add)
+        }
+        File(llvmHomeDir, "lib/clang").takeIf { it.isDirectory }?.listFiles()?.forEach { verDir ->
+            File(verDir, "lib/windows").takeIf { it.isDirectory }?.let(searchDirs::add)
+            File(verDir, "lib/mingw").takeIf { it.isDirectory }?.let(searchDirs::add)
+        }
+        val explicitFiles = linkedSetOf<File>()
+        val requestedLibs = linkedSetOf<String>()
+        requestedLibs.addAll(mergedWindowsSystemLibs(extraWindowsSystemLibs))
+        requestedLibs.addAll(STANDARD_MINGW_RUNTIME_LIBS)
+        for (opt in normalizeDirectLdOptions(klibOpts, isMac = false)) {
+            when {
+                opt.startsWith("-L") && opt.length > 2 -> {
+                    File(opt.substring(2)).takeIf { it.isDirectory }?.let(searchDirs::add)
+                }
+                opt.startsWith("-l") && opt.length > 2 -> {
+                    requestedLibs.add(opt.substring(2))
+                }
+                opt.endsWith(".a", ignoreCase = true) || opt.endsWith(".lib", ignoreCase = true) -> {
+                    File(opt).takeIf { it.isFile }?.let(explicitFiles::add)
+                }
+            }
+        }
+        val result = linkedSetOf<File>()
+        result.addAll(explicitFiles)
+        for (dir in searchDirs) {
+            for (libName in requestedLibs) {
+                listOf("lib$libName.a", "lib$libName.dll.a", "$libName.lib", "$libName.a").forEach { fileName ->
+                    val candidate = File(dir, fileName)
+                    if (candidate.isFile) {
+                        result.add(candidate)
+                    }
+                }
+            }
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile &&
+                    file.name.startsWith("libclang_rt.builtins", ignoreCase = true) &&
+                    file.extension.equals("a", ignoreCase = true)
+                ) {
+                    result.add(file)
+                }
+            }
+        }
+        return result.toList()
     }
 
     fun extractBundledKlibNativeBinaries(
@@ -1040,14 +1125,24 @@ internal object KNodeNativeLinkerSupport {
         return bridges
     }
 
-    private fun llvmTripleForKonanTarget(konanTarget: String): String =
+    internal fun windowsLldMachineFlag(konanTarget: String): String =
+        when (KNodeNativeSharedLibraryCatalog.toKonanTargetName(konanTarget)) {
+            "mingw_x64" -> "/machine:x64"
+            "mingw_arm64" -> "/machine:arm64"
+            "mingw_x86" -> "/machine:x86"
+            else -> throw GradleException("Unsupported Windows Konan target '$konanTarget'")
+        }
+
+    internal fun llvmTripleForKonanTarget(konanTarget: String): String =
         when (KNodeNativeSharedLibraryCatalog.toKonanTargetName(konanTarget)) {
             "mingw_x64" -> "x86_64-pc-windows-gnu"
+            "mingw_arm64" -> "aarch64-pc-windows-gnu"
+            "mingw_x86" -> "i686-pc-windows-gnu"
             "linux_x64" -> "x86_64-unknown-linux-gnu"
             "linux_arm64" -> "aarch64-unknown-linux-gnu"
             "macos_arm64" -> "arm64-apple-macos11.0"
             "macos_x64" -> "x86_64-apple-macos11.0"
-            else -> throw GradleException("Unsupported Konan target '$konanTarget' for forced export bridges")
+            else -> throw GradleException("Unsupported Konan target '$konanTarget'")
         }
 
     internal fun renderForcedExportBridgeIr(
@@ -1295,7 +1390,11 @@ internal object KNodeNativeLinkerSupport {
                 Files.createSymbolicLink(linkFile.toPath(), relTarget)
             }
             true
-        } catch (_: Throwable) {
+        } catch (_: IOException) {
+            false
+        } catch (_: UnsupportedOperationException) {
+            false
+        } catch (_: SecurityException) {
             false
         }
         if (!linked) {
@@ -1305,9 +1404,7 @@ internal object KNodeNativeLinkerSupport {
     }
 
     fun cleanDirectory(dir: File) {
-        if (dir.exists()) {
-            dir.deleteRecursively()
-        }
+        KNodeSymlinkPreservingCopy.deletePathNoFollow(dir.toPath())
         dir.mkdirs()
     }
 

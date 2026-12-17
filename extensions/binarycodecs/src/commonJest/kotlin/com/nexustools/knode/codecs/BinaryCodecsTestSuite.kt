@@ -150,16 +150,36 @@ val binaryCodecsSuite = jestSuite("BinaryCodecs") {
         }
 
         it("supports BinaryCodecRegistry reflection-free serialization and JSON interop") {
-            BinaryCodecRegistry.register(SampleSerializableRecord::class, SampleSerializableCodec)
+            BinaryCodecRegistry.ensureInitialized()
+            expect(BinaryCodecRegistry.hasCodec<SampleSerializableRecord>()).toBe(false)
+            expect(BinaryCodecRegistry.codecFor(SampleSerializableRecord::class)).toBeNull()
+            expect(BinaryCodecRegistry.encode("unregistered")).toBeNull()
+            expect(BinaryCodecRegistry.encode("unregistered", String::class)).toBeNull()
+            expect(BinaryCodecRegistry.decode(SampleSerializableRecord::class, BinaryValue.Null)).toBeNull()
+            expect(BinaryCodecRegistry.decode(SampleSerializableRecord::class, BinaryValue.ofInt32(1))).toBeNull()
+            BinaryCodecRegistry.unregister<SampleSerializableRecord>()
+
+            BinaryCodecRegistry.register(SampleSerializableCodec)
+            expect(BinaryCodecRegistry.hasCodec<SampleSerializableRecord>()).toBe(true)
+            expect(BinaryCodecRegistry.codecFor(SampleSerializableRecord::class)).toBeNotNull()
+
             val input = SampleSerializableRecord(id = 42, label = "ipc-node")
             val encoded = BinaryJson.encodeDataClass(input)
             val decoded = BinaryJson.decodeDataClass(encoded, SampleSerializableRecord::class)
             expect(decoded).toEqual(input)
 
+            val encodedExplicit = BinaryCodecRegistry.encode(input, SampleSerializableRecord::class)!!
+            expect(BinaryCodecRegistry.decode(SampleSerializableRecord::class, encodedExplicit)).toEqual(input)
+            val encodedFallback = BinaryCodecRegistry.encode<Any>(input, Any::class)!!
+            expect(BinaryCodecRegistry.decode(SampleSerializableRecord::class, encodedFallback)).toEqual(input)
+
             val json = BinaryObjectCodec.valueToJson(BinaryCodecRegistry.encode(input)!!)
             val parsed = BinaryObjectCodec.jsonToValue(json)
             expect(parsed["id"]?.asInt()).toBe(42)
             expect(parsed["label"]?.asString()).toBe("ipc-node")
+
+            BinaryCodecRegistry.unregister<SampleSerializableRecord>()
+            expect(BinaryCodecRegistry.hasCodec<SampleSerializableRecord>()).toBe(false)
         }
     }
 

@@ -515,11 +515,15 @@ open class KNodeNativeSharedLibraryCatalog {
             val colonUnique = "knode:modules:${descriptor.mavenArtifactId}"
             val flatUnique = "knode-${descriptor.mavenArtifactId}"
             if (lowerUnique == mavenUnique ||
+                lowerUnique.startsWith("$mavenUnique-cinterop-") ||
                 lowerUnique == colonUnique ||
+                lowerUnique.startsWith("$colonUnique-cinterop-") ||
                 lowerUnique == flatUnique ||
+                lowerUnique.startsWith("$flatUnique-cinterop-") ||
                 lowerUnique == descriptor.sharedLibStem ||
                 lowerShort == descriptor.sharedLibStem ||
-                lowerUnique == descriptor.mavenArtifactId
+                lowerUnique == descriptor.mavenArtifactId ||
+                lowerUnique.startsWith("${descriptor.mavenArtifactId}-cinterop-")
             ) {
                 return descriptor
             }
@@ -551,7 +555,9 @@ open class KNodeNativeSharedLibraryCatalog {
 
     protected open fun isJestKlib(lowerUnique: String, lowerShort: String): Boolean =
         lowerUnique == "com.nexustools.knode.jest:core" ||
+            lowerUnique.startsWith("com.nexustools.knode.jest:core-cinterop-") ||
             lowerUnique == "com.nexustools.knode.jest:cli" ||
+            lowerUnique.startsWith("com.nexustools.knode.jest:cli-cinterop-") ||
             lowerUnique == "com.nexustools.knode:jest-core" ||
             lowerUnique == "com.nexustools.knode:jest-cli" ||
             lowerUnique == "knode:jest:core" ||
@@ -573,67 +579,11 @@ open class KNodeNativeSharedLibraryCatalog {
         const val TIER_EXTENSIONS = 40
         const val TIER_TESTING = 50
 
-        private val EXTENSION_PATH_TO_UNIQUE: Map<String, String> = linkedMapOf(
-            KNodeExtensionsConfig.MODULE_BINARY_CODECS to "com.nexustools.knode.extensions:binarycodecs",
-            KNodeExtensionsConfig.MODULE_IPC to "com.nexustools.knode.extensions:ipc",
-            KNodeExtensionsConfig.MODULE_HTMLPARSER to "com.nexustools.knode.extensions:htmlparser",
-            KNodeExtensionsConfig.MODULE_WEBSOCKETS_COMMON to "com.nexustools.knode.extensions.websockets:common",
-            KNodeExtensionsConfig.MODULE_WEBSOCKETS_CLIENT to "com.nexustools.knode.extensions.websockets:client",
-            KNodeExtensionsConfig.MODULE_WEBSOCKETS_SERVER to "com.nexustools.knode.extensions.websockets:server",
-            KNodeExtensionsConfig.MODULE_SOCKETIO_COMMON to "com.nexustools.knode.extensions.socket.io:common",
-            KNodeExtensionsConfig.MODULE_SOCKETIO_CLIENT to "com.nexustools.knode.extensions.socket.io:client",
-            KNodeExtensionsConfig.MODULE_SOCKETIO_SERVER to "com.nexustools.knode.extensions.socket.io:server",
-            KNodeExtensionsConfig.MODULE_FTP_COMMON to "com.nexustools.knode.extensions.ftp:common",
-            KNodeExtensionsConfig.MODULE_FTP_CLIENT to "com.nexustools.knode.extensions.ftp:client",
-            KNodeExtensionsConfig.MODULE_FTP_SERVER to "com.nexustools.knode.extensions.ftp:server",
-            KNodeExtensionsConfig.MODULE_MAIL_COMMON to "com.nexustools.knode.extensions.mail:common",
-            KNodeExtensionsConfig.MODULE_MAIL_SMTP to "com.nexustools.knode.extensions.mail:smtp",
-            KNodeExtensionsConfig.MODULE_MAIL_IMAP to "com.nexustools.knode.extensions.mail:imap",
-            KNodeExtensionsConfig.MODULE_MAIL_POP3 to "com.nexustools.knode.extensions.mail:pop3",
-            KNodeExtensionsConfig.MODULE_MYSQL to "com.nexustools.knode.extensions:mysql",
-            KNodeExtensionsConfig.MODULE_WEBRTC to "com.nexustools.knode.extensions:webrtc",
-            KNodeExtensionsConfig.MODULE_GAMEPAD to "com.nexustools.knode.extensions:gamepad",
-            KNodeExtensionsConfig.MODULE_NULLLOGGER to "com.nexustools.knode.extensions:nulllogger",
-            KNodeExtensionsConfig.MODULE_FETCHCACHE to "com.nexustools.knode.extensions:fetchcache",
-            KNodeExtensionsConfig.MODULE_AITOOLING to "com.nexustools.knode.extensions:aitooling",
-            KNodeExtensionsConfig.MODULE_DAEMON to "com.nexustools.knode.extensions:daemon",
-            KNodeExtensionsConfig.MODULE_LOCATION to "com.nexustools.knode.extensions:location",
-            KNodeExtensionsConfig.MODULE_USB to "com.nexustools.knode.extensions:usb",
-            KNodeExtensionsConfig.MODULE_BLUETOOTH to "com.nexustools.knode.extensions:bluetooth",
-            KNodeExtensionsConfig.MODULE_WEBAUTHN to "com.nexustools.knode.extensions:webauthn",
-            KNodeExtensionsConfig.MODULE_SCHEMA to "com.nexustools.knode.extensions:schema"
-        )
+        private val EXTENSION_PATH_TO_UNIQUE: Map<String, String> =
+            KNodeBuiltinExtensionCatalog.PATH_TO_UNIQUE_NAME
 
-        private val EXTENSION_UNIQUE_TO_STEM: Map<String, String> = linkedMapOf(
-            "com.nexustools.knode.extensions:binarycodecs" to "knode-ext-binarycodecs",
-            "com.nexustools.knode.extensions:ipc" to "knode-ext-ipc",
-            "com.nexustools.knode.extensions:htmlparser" to "knode-ext-htmlparser",
-            "com.nexustools.knode.extensions.websockets:common" to "knode-ext-websockets-common",
-            "com.nexustools.knode.extensions.websockets:client" to "knode-ext-websockets-client",
-            "com.nexustools.knode.extensions.websockets:server" to "knode-ext-websockets-server",
-            "com.nexustools.knode.extensions.socket.io:common" to "knode-ext-socket-io-common",
-            "com.nexustools.knode.extensions.socket.io:client" to "knode-ext-socket-io-client",
-            "com.nexustools.knode.extensions.socket.io:server" to "knode-ext-socket-io-server",
-            "com.nexustools.knode.extensions.ftp:common" to "knode-ext-ftp-common",
-            "com.nexustools.knode.extensions.ftp:client" to "knode-ext-ftp-client",
-            "com.nexustools.knode.extensions.ftp:server" to "knode-ext-ftp-server",
-            "com.nexustools.knode.extensions.mail:common" to "knode-ext-mail-common",
-            "com.nexustools.knode.extensions.mail:smtp" to "knode-ext-mail-smtp",
-            "com.nexustools.knode.extensions.mail:imap" to "knode-ext-mail-imap",
-            "com.nexustools.knode.extensions.mail:pop3" to "knode-ext-mail-pop3",
-            "com.nexustools.knode.extensions:mysql" to "knode-ext-mysql",
-            "com.nexustools.knode.extensions:webrtc" to "knode-ext-webrtc",
-            "com.nexustools.knode.extensions:gamepad" to "knode-ext-gamepad",
-            "com.nexustools.knode.extensions:nulllogger" to "knode-ext-nulllogger",
-            "com.nexustools.knode.extensions:fetchcache" to "knode-ext-fetchcache",
-            "com.nexustools.knode.extensions:aitooling" to "knode-ext-aitooling",
-            "com.nexustools.knode.extensions:daemon" to "knode-ext-daemon",
-            "com.nexustools.knode.extensions:location" to "knode-ext-location",
-            "com.nexustools.knode.extensions:usb" to "knode-ext-usb",
-            "com.nexustools.knode.extensions:bluetooth" to "knode-ext-bluetooth",
-            "com.nexustools.knode.extensions:webauthn" to "knode-ext-webauthn",
-            "com.nexustools.knode.extensions:schema" to "knode-ext-schema"
-        )
+        private val EXTENSION_UNIQUE_TO_STEM: Map<String, String> =
+            KNodeBuiltinExtensionCatalog.UNIQUE_NAME_TO_STEM
 
         fun toKonanTargetName(rawTarget: String): String {
             return when (val trimmed = rawTarget.trim()) {

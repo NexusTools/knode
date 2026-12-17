@@ -49,4 +49,59 @@ val jvmIpcNetSuite = jestSuite("JvmIpcNet") {
             Files.deleteIfExists(dir)
         }
     }
+
+    it("covers JvmCommonNetSupport ip formatting, mapIoException, localAddress bind, and socket options") {
+        expect(JvmCommonNetSupport.formatIpFromBytes(byteArrayOf(127, 0, 0, 1))).toBe("127.0.0.1")
+        val v6Bytes = ByteArray(16).apply { this[15] = 1 }
+        expect(JvmCommonNetSupport.formatIpFromBytes(v6Bytes)).toBe("0:0:0:0:0:0:0:1")
+
+        expect(JvmCommonNetSupport.mapIoException("bind", java.net.BindException("in use")).code).toBe("EADDRINUSE")
+        expect(JvmCommonNetSupport.mapIoException("connect", java.net.ConnectException("refused")).code).toBe("ECONNREFUSED")
+        expect(JvmCommonNetSupport.mapIoException("connect", java.net.SocketTimeoutException("slow")).code).toBe("ETIMEDOUT")
+        expect(JvmCommonNetSupport.mapIoException("lookup", java.net.UnknownHostException("nx")).code).toBe("ENOTFOUND")
+        expect(JvmCommonNetSupport.mapIoException("open", java.io.FileNotFoundException("nope")).code).toBe("ENOENT")
+        expect(JvmCommonNetSupport.mapIoException("read", java.io.EOFException("eof")).code).toBe("EOF")
+        expect(JvmCommonNetSupport.mapIoException("read", java.io.IOException("Connection reset by peer")).code).toBe("ECONNRESET")
+        expect(JvmCommonNetSupport.mapIoException("write", java.io.IOException("Broken pipe")).code).toBe("EPIPE")
+        expect(JvmCommonNetSupport.mapIoException("bind", java.io.IOException("Address already in use")).code).toBe("EADDRINUSE")
+        expect(JvmCommonNetSupport.mapIoException("connect", java.io.IOException("Connection refused")).code).toBe("ECONNREFUSED")
+        expect(JvmCommonNetSupport.mapIoException("open", java.io.IOException("No such file")).code).toBe("ENOENT")
+        expect(JvmCommonNetSupport.mapIoException("open", java.io.IOException("Permission denied")).code).toBe("EACCES")
+        expect(JvmCommonNetSupport.mapIoException("io", java.io.IOException("other error")).code).toBe("EIO")
+
+        val listener = PlatformNet.listenTcp(KNodeNetListenOptions(host = "127.0.0.1", port = 0))
+        try {
+            val port = listener.boundAddress.port
+            val client = PlatformNet.connectTcp(
+                "127.0.0.1",
+                port,
+                KNodeNetConnectOptions(
+                    host = "127.0.0.1",
+                    port = port,
+                    localAddress = "127.0.0.1",
+                    localPort = 0,
+                    timeoutMs = 2000L
+                )
+            )
+            val peer = listener.acceptNext()!!
+            try {
+                expect(client.localAddress).toBe("127.0.0.1")
+                expect((client.localPort ?: 0) > 0).toBe(true)
+                expect(client.remoteAddress).toBe("127.0.0.1")
+                expect(client.remotePort).toBe(port)
+                expect(client.remoteFamily).toBe("IPv4")
+                client.setNoDelay(true)
+                client.setKeepAlive(true, 1000L)
+                client.writeBytes("jvm-net".encodeToByteArray())
+                client.shutdownWrite()
+                val read = peer.readChunk(64)?.decodeToString()
+                expect(read).toBe("jvm-net")
+            } finally {
+                client.close()
+                peer.close()
+            }
+        } finally {
+            listener.close()
+        }
+    }
 }

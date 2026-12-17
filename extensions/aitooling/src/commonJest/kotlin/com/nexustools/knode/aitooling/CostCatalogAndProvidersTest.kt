@@ -16,8 +16,13 @@ import com.nexustools.knode.aitooling.config.OpenAIConfig
 import com.nexustools.knode.aitooling.cost.CostCalculator
 import com.nexustools.knode.aitooling.cost.defaultPricingTable
 import com.nexustools.knode.aitooling.engine.EngineQueue
+import com.nexustools.knode.aitooling.providers.AiChatMessage
 import com.nexustools.knode.aitooling.providers.AiProviderRegistry
 import com.nexustools.knode.aitooling.providers.AiReasoningMode
+import com.nexustools.knode.aitooling.providers.AiStreamRequestPayload
+import com.nexustools.knode.aitooling.providers.AiToolCallEntry
+import com.nexustools.knode.aitooling.providers.AiToolCallFunction
+import com.nexustools.knode.aitooling.providers.AnthropicWire
 import com.nexustools.knode.aitooling.providers.BaseAIProvider
 import com.nexustools.knode.aitooling.providers.ChatHistoryItem
 import com.nexustools.knode.aitooling.providers.ClaudeProvider
@@ -25,6 +30,7 @@ import com.nexustools.knode.aitooling.providers.CustomAiServiceAdapter
 import com.nexustools.knode.aitooling.providers.CustomClaudeProvider
 import com.nexustools.knode.aitooling.providers.CustomOpenAIProvider
 import com.nexustools.knode.aitooling.providers.GeminiProvider
+import com.nexustools.knode.aitooling.providers.GeminiWire
 import com.nexustools.knode.aitooling.providers.GrokProvider
 import com.nexustools.knode.aitooling.providers.LMStudioProvider
 import com.nexustools.knode.aitooling.providers.OpenAIProvider
@@ -36,6 +42,7 @@ import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -266,5 +273,84 @@ val costCatalogAndProvidersSuite: JestSuiteNode = jestSuite("CostCatalogAndProvi
         val res2 = provider.prompt(emptyList(), "Hello again")
         expect(res2.text).toBe("fallback ok")
         expect(fetch.requests.size).toBe(3)
+    }
+
+    it("fails fast on blank API key for default cloud endpoints, omits auth headers on unauthenticated local endpoints, and rejects malformed tool-call JSON") {
+        fun assertMissingApiKey(block: () -> Unit) {
+            var caught: KNodeException? = null
+            try {
+                block()
+            } catch (err: KNodeException) {
+                caught = err
+            }
+            expect(caught?.code).toBe("ERR_MISSING_API_KEY")
+        }
+
+        assertMissingApiKey { ClaudeProvider("") }
+        assertMissingApiKey { OpenAIProvider("   ") }
+        assertMissingApiKey { GrokProvider("") }
+
+        val localHeadersFetch = ScriptedFetchModule { url, _ ->
+            if (url.endsWith("/v1/messages")) {
+                ScriptedFetchResponse(200, textPayload = """{"content":[{"type":"text","text":"local-claude"}],"usage":{"input_tokens":1,"output_tokens":1}}""")
+            } else {
+                ScriptedFetchResponse(200, textPayload = """{"choices":[{"message":{"content":"local-openai"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}""")
+            }
+        }
+        val localOpenAi = OpenAIProvider("", baseUrl = "http://localhost:8000/v1", fetchModule = localHeadersFetch)
+        val localClaude = ClaudeProvider("", baseUrl = "http://localhost:8080", fetchModule = localHeadersFetch)
+        val customOpenAi = CustomOpenAIProvider("http://localhost:8000/v1", "", "local-m", fetchModule = localHeadersFetch)
+        val customClaude = CustomClaudeProvider("http://localhost:8080", "", "local-c", fetchModule = localHeadersFetch)
+
+        expect(localOpenAi.prompt(emptyList(), "hi").text).toBe("local-openai")
+        expect(localClaude.prompt(emptyList(), "hi").text).toBe("local-claude")
+        expect(customOpenAi.prompt(emptyList(), "hi").text).toBe("local-openai")
+        expect(customClaude.prompt(emptyList(), "hi").text).toBe("local-claude")
+        for (req in localHeadersFetch.requests) {
+            expect(req.second.headers.containsKey("Authorization")).toBe(false)
+            expect(req.second.headers.containsKey("x-api-key")).toBe(false)
+        }
+
+        val badToolPayload = AiStreamRequestPayload(
+            model = "claude-sonnet-5",
+            messages = listOf(
+                AiChatMessage(
+                    role = "assistant",
+                    content = null,
+                    toolCalls = listOf(
+                        AiToolCallEntry(
+                            id = "tc1",
+                            function = AiToolCallFunction(name = "lookup", arguments = "{bad-json")
+                        )
+                    )
+                )
+            )
+        )
+        var anthropicToolErr: KNodeException? = null
+        try {
+            AnthropicWire.buildStreamRequestJson(badToolPayload)
+        } catch (err: KNodeException) {
+            anthropicToolErr = err
+        }
+        expect(anthropicToolErr?.code).toBe("ERR_INVALID_TOOL_ARGS")
+
+        var geminiToolErr: KNodeException? = null
+        try {
+            GeminiWire.buildStreamRequestJson(badToolPayload)
+        } catch (err: KNodeException) {
+            geminiToolErr = err
+        }
+        expect(geminiToolErr?.code).toBe("ERR_INVALID_TOOL_ARGS")
+
+        val cancellingFetch = ScriptedFetchModule { _, _ ->
+            throw CancellationException("aborted")
+        }
+        var cancelledPropagated = false
+        try {
+            ModelCatalog.fetchAvailableModels("openai", apiKey = "sk-1", fetchModule = cancellingFetch)
+        } catch (_: CancellationException) {
+            cancelledPropagated = true
+        }
+        expect(cancelledPropagated).toBe(true)
     }
 }

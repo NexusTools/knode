@@ -17,6 +17,7 @@ object KNodeV8 : KNodeV8Module {
     private val lock = KNodePlatformLock()
     private val configuredFlags = mutableListOf<String>()
     private var coverageHook: KNodeV8CoverageHook? = null
+    private var flagsHook: KNodeV8FlagsHook? = null
 
     fun registerCoverageHook(hook: KNodeV8CoverageHook) {
         lock.withLock {
@@ -27,6 +28,18 @@ object KNodeV8 : KNodeV8Module {
     fun clearCoverageHook() {
         lock.withLock {
             coverageHook = null
+        }
+    }
+
+    fun registerFlagsHook(hook: KNodeV8FlagsHook) {
+        lock.withLock {
+            flagsHook = hook
+        }
+    }
+
+    fun clearFlagsHook() {
+        lock.withLock {
+            flagsHook = null
         }
     }
 
@@ -61,10 +74,22 @@ object KNodeV8 : KNodeV8Module {
                     code = "ERR_INVALID_ARG_VALUE"
                 )
             }
+            if (token.startsWith("--max-old-space-size=")) {
+                val rawVal = token.substringAfter('=')
+                val mb = rawVal.toLongOrNull()
+                if (mb == null || mb <= 0L) {
+                    throw KNodeException(
+                        message = "Invalid --max-old-space-size value: '$rawVal'",
+                        code = "ERR_INVALID_ARG_VALUE"
+                    )
+                }
+            }
         }
-        lock.withLock {
+        val hook = lock.withLock {
             configuredFlags.addAll(tokens)
+            flagsHook
         }
+        hook?.setFlagsFromString(flags)
     }
 
     fun getFlags(): List<String> = lock.withLock { configuredFlags.toList() }

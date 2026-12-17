@@ -207,11 +207,11 @@ object UtilDeepStrictEqual {
         if (a == b) return true
         if (a is Number && b is Number) return compareLooseNumbers(a, b)
         if (a is Number && b is String) {
-            val parsed = b.trim().toDoubleOrNull() ?: return false
+            val parsed = parseLooseNumericString(b) ?: return false
             return a.toDouble() == parsed
         }
         if (a is String && b is Number) {
-            val parsed = a.trim().toDoubleOrNull() ?: return false
+            val parsed = parseLooseNumericString(a) ?: return false
             return parsed == b.toDouble()
         }
         if (a is Boolean && b is Number) {
@@ -220,6 +220,18 @@ object UtilDeepStrictEqual {
         if (a is Number && b is Boolean) {
             return a.toDouble() == (if (b) 1.0 else 0.0)
         }
+        if (a is Boolean && b is String) {
+            return (if (a) 1.0 else 0.0) == parseLooseNumericString(b)
+        }
+        if (a is String && b is Boolean) {
+            return parseLooseNumericString(a) == (if (b) 1.0 else 0.0)
+        }
         return false
+    }
+
+    private fun parseLooseNumericString(value: String): Double? {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return 0.0
+        return trimmed.toDoubleOrNull()
     }
 }

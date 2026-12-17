@@ -37,6 +37,7 @@ val knodeAssertSuite = jestSuite("KNodeAssert") {
             KNodeAssert.equal(1, true)
             KNodeAssert.notEqual(1, 2)
             KNodeAssert.notEqual(Double.NaN, Double.NaN)
+            KNodeAssert.notEqual(Float.NaN, Float.NaN)
             expect { KNodeAssert.equal(1, 2, "custom eq") }.toThrow(KNodeAssertionError::class)
             expect { KNodeAssert.notEqual(1, "1") }.toThrow(KNodeAssertionError::class)
 

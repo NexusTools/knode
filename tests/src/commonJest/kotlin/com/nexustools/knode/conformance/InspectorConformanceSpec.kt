@@ -10,7 +10,6 @@ import com.nexustools.knode.modules.inspector.Session
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
-import com.nexustools.knode.runtime.KNodeProcess
 
 @JestSuite("InspectorConformance")
 val inspectorConformanceSpec = jestSuite("InspectorConformance") {
@@ -46,13 +45,13 @@ val inspectorConformanceSpec = jestSuite("InspectorConformance") {
                 expect(session.isDisposed).toBe(true)
             }
 
-            if (KNodeProcess.platform != "js") {
+            if (!ConformancePlatformSupport.isNodeJs) {
                 expect { inspector.open() }.toThrow(KNodeUnsupportedCapabilityException::class)
                 expect { inspector.waitForDebugger() }.toThrow(KNodeUnsupportedCapabilityException::class)
                 expect(inspector.url()).toBeNull()
             }
 
-            if (!ConformancePlatformSupport.isBrowserSandbox && KNodeProcess.platform != "js") {
+            if (!ConformancePlatformSupport.isBrowserSandbox && !ConformancePlatformSupport.isNodeJs) {
                 val localSession = Session()
                 val notifications = mutableListOf<Pair<String, String?>>()
                 localSession.registerMethodHandler("Custom.ping") { params ->

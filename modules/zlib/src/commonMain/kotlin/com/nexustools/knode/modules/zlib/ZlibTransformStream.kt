@@ -19,14 +19,26 @@ import com.nexustools.knode.runtime.KNodePlatformLock
  * `createBrotliCompress`, and `createBrotliDecompress`.
  */
 internal class ZlibTransformStream(
-    private val asyncProcessor: (KNodeBuffer) -> KNodePromise<KNodeBuffer>,
-    initialHighWaterMark: Int = 16384
+    private val chunkProcessor: (ByteArray, Boolean) -> KNodePromise<KNodeBuffer>,
+    private val onDispose: () -> Unit = {},
+    initialHighWaterMark: Int = 16384,
+    private val stateful: Boolean = true
 ) : KNodeEventEmitter(), KNodeTransform {
+    constructor(
+        asyncProcessor: (KNodeBuffer) -> KNodePromise<KNodeBuffer>,
+        initialHighWaterMark: Int = 16384
+    ) : this(
+        chunkProcessor = { bytes, _ -> asyncProcessor(KNodeBuffer.wrap(bytes)) },
+        onDispose = {},
+        initialHighWaterMark = initialHighWaterMark,
+        stateful = false
+    )
     private val lock = KNodePlatformLock()
     private val inputChunks = mutableListOf<ByteArray>()
     private val outputQueue = ArrayDeque<KNodeBuffer>()
     private var pausedFlag = false
     private var endedFlag = false
+    private var completedCleanly = false
     private var finishedFlag = false
     private var disposedFlag = false
     private var drainScheduled = false
@@ -68,13 +80,26 @@ internal class ZlibTransformStream(
         if (chunk.length == 0) {
             return KNodePromise.resolve(null)
         }
+        val raw = chunk.toByteArray()
         lock.withLock {
             ensureNotDisposed()
-            inputChunks.add(chunk.toByteArray())
-            bufferedInputBytes += chunk.length
             bytesWrittenCount += chunk.length.toLong()
+            if (!stateful) {
+                inputChunks.add(raw)
+                bufferedInputBytes += chunk.length
+                return KNodePromise.resolve(null)
+            }
         }
-        return KNodePromise.resolve(null)
+        return chunkProcessor(raw, false).then { result ->
+            if (result.length > 0) {
+                lock.withLock {
+                    bytesReadCount += result.length.toLong()
+                }
+                result
+            } else {
+                null
+            }
+        }
     }
 
     override fun flushTransform(): KNodePromise<KNodeBuffer?> {
@@ -83,7 +108,7 @@ internal class ZlibTransformStream(
             bufferedInputBytes = 0
             if (inputChunks.isEmpty()) ByteArray(0) else mergeChunks(inputChunks).also { inputChunks.clear() }
         }
-        return asyncProcessor(KNodeBuffer.from(combined)).then { result ->
+        return chunkProcessor(combined, true).then { result ->
             if (result.length > 0) {
                 lock.withLock {
                     bytesReadCount += result.length.toLong()
@@ -165,7 +190,7 @@ internal class ZlibTransformStream(
         }
 
         fun runFlush(): KNodePromise<Unit> {
-            return asyncProcessor(KNodeBuffer.from(combined)).then { out ->
+            return chunkProcessor(combined, false).then { out ->
                 val emitChunk = if (out.length > 0) out else null
                 val (directEmit, emitDrain) = lock.withLock {
                     if (disposedFlag) {
@@ -189,10 +214,17 @@ internal class ZlibTransformStream(
                 }
                 Unit
             }.catchError { err ->
-                lock.withLock {
-                    failureError = err
+                val emitErr = lock.withLock {
+                    if (disposedFlag && failureError != null) {
+                        false
+                    } else {
+                        failureError = err
+                        listenerCount("error") > 0
+                    }
                 }
-                emit("error", err)
+                if (emitErr) {
+                    emit("error", err)
+                }
                 throw err
             }
         }
@@ -238,11 +270,12 @@ internal class ZlibTransformStream(
         }
 
         fun processEnd(): KNodePromise<Unit> {
-            if (combined.isEmpty() && alreadyFlushed) {
+            if (!stateful && combined.isEmpty() && alreadyFlushed) {
                 val shouldEmit = lock.withLock {
                     if (disposedFlag) {
                         false
                     } else {
+                        completedCleanly = true
                         endedFlag = true
                         true
                     }
@@ -253,7 +286,7 @@ internal class ZlibTransformStream(
                 }
                 return KNodePromise.resolve(Unit)
             }
-            return asyncProcessor(KNodeBuffer.from(combined)).then { out ->
+            return chunkProcessor(combined, true).then { out ->
                 val emitChunk = if (out.length > 0) out else null
                 val (directEmit, emitLifecycle) = lock.withLock {
                     if (disposedFlag) {
@@ -266,6 +299,7 @@ internal class ZlibTransformStream(
                         if (emitChunk != null && !direct) {
                             outputQueue.addLast(emitChunk)
                         }
+                        completedCleanly = true
                         endedFlag = true
                         direct to true
                     }
@@ -279,11 +313,18 @@ internal class ZlibTransformStream(
                 }
                 Unit
             }.catchError { err ->
-                lock.withLock {
-                    failureError = err
-                    endedFlag = true
+                val emitErr = lock.withLock {
+                    if (disposedFlag && failureError != null) {
+                        false
+                    } else {
+                        failureError = err
+                        endedFlag = true
+                        listenerCount("error") > 0
+                    }
                 }
-                emit("error", err)
+                if (emitErr) {
+                    emit("error", err)
+                }
                 throw err
             }
         }
@@ -306,14 +347,27 @@ internal class ZlibTransformStream(
     }
 
     override fun readAll(): KNodePromise<KNodeBuffer> {
-        val (buffered, alreadyEnded, err) = lock.withLock {
+        val snapshot = lock.withLock {
             val all = outputQueue.toList()
             outputQueue.clear()
-            Triple(all, endedFlag, failureError)
+            listOf(all, endedFlag, failureError, disposedFlag, completedCleanly)
         }
+        @Suppress("UNCHECKED_CAST")
+        val buffered = snapshot[0] as List<KNodeBuffer>
+        val alreadyEnded = snapshot[1] as Boolean
+        val err = snapshot[2] as Throwable?
+        val alreadyDisposed = snapshot[3] as Boolean
+        val wasClean = snapshot[4] as Boolean
+
         val loop = KNodeEventLoop.current()
         if (err != null) {
             return KNodePromise.reject(err, loop)
+        }
+        if (alreadyDisposed && !wasClean) {
+            return KNodePromise.reject(
+                KNodeException("Zlib transform stream closed before completion", code = "ERR_STREAM_PREMATURE_CLOSE"),
+                loop
+            )
         }
         if (alreadyEnded) {
             return KNodePromise.resolve(
@@ -327,17 +381,12 @@ internal class ZlibTransformStream(
         var dataDisp: KNodeDisposable? = null
         var endDisp: KNodeDisposable? = null
         var errDisp: KNodeDisposable? = null
+        var closeDisp: KNodeDisposable? = null
         fun cleanup() {
             dataDisp?.dispose()
             endDisp?.dispose()
             errDisp?.dispose()
-        }
-        dataDisp = onData { chunk ->
-            lock.withLock {
-                if (!settled) {
-                    collected.add(chunk)
-                }
-            }
+            closeDisp?.dispose()
         }
         endDisp = onEnd {
             val result = lock.withLock {
@@ -366,12 +415,52 @@ internal class ZlibTransformStream(
                 resolvers.reject(asyncErr)
             }
         }
-        val (lateErr, lateResult) = lock.withLock {
+        closeDisp = onClose {
+            val outcome = lock.withLock {
+                if (settled) null else {
+                    settled = true
+                    val closedErr = failureError ?: if (disposedFlag && !completedCleanly) {
+                        KNodeException("Zlib transform stream closed before completion", code = "ERR_STREAM_PREMATURE_CLOSE")
+                    } else {
+                        null
+                    }
+                    if (closedErr != null) {
+                        closedErr to null
+                    } else {
+                        while (outputQueue.isNotEmpty()) {
+                            collected.add(outputQueue.removeFirst())
+                        }
+                        val buf = if (collected.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(collected)
+                        null to buf
+                    }
+                }
+            }
+            if (outcome != null) {
+                cleanup()
+                val (closeErr, closeBuf) = outcome
+                if (closeErr != null) {
+                    resolvers.reject(closeErr)
+                } else {
+                    resolvers.resolve(closeBuf!!)
+                }
+            }
+        }
+        dataDisp = onData { chunk ->
+            lock.withLock {
+                if (!settled) {
+                    collected.add(chunk)
+                }
+            }
+        }
+        val lateOutcome = lock.withLock {
             if (settled) {
-                null to null
+                null
             } else if (failureError != null) {
                 settled = true
                 failureError to null
+            } else if (disposedFlag && !completedCleanly) {
+                settled = true
+                KNodeException("Zlib transform stream closed before completion", code = "ERR_STREAM_PREMATURE_CLOSE") to null
             } else if (endedFlag) {
                 settled = true
                 while (outputQueue.isNotEmpty()) {
@@ -380,17 +469,17 @@ internal class ZlibTransformStream(
                 val buf = if (collected.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(collected)
                 null to buf
             } else {
-                null to null
+                null
             }
         }
-        if (lateErr != null) {
+        if (lateOutcome != null) {
             cleanup()
-            resolvers.reject(lateErr)
-            return resolvers.promise
-        }
-        if (lateResult != null) {
-            cleanup()
-            resolvers.resolve(lateResult)
+            val (lateErr, lateResult) = lateOutcome
+            if (lateErr != null) {
+                resolvers.reject(lateErr)
+            } else {
+                resolvers.resolve(lateResult!!)
+            }
             return resolvers.promise
         }
         resume()
@@ -424,37 +513,125 @@ internal class ZlibTransformStream(
 
     override fun pipe(destination: KNodeWritable, endDestination: Boolean): KNodePromise<Long> {
         val loop = KNodeEventLoop.current()
+        val initialErr = lock.withLock {
+            failureError ?: if (disposedFlag && !completedCleanly) {
+                KNodeException("Zlib transform stream closed before completion", code = "ERR_STREAM_PREMATURE_CLOSE")
+            } else {
+                null
+            }
+        }
+        if (initialErr != null) {
+            return KNodePromise.reject(initialErr, loop)
+        }
         val resolvers = KNodePromise.withResolvers<Long>(loop)
+        var settled = false
         var total = 0L
         var dataDisp: KNodeDisposable? = null
         var endDisp: KNodeDisposable? = null
         var errDisp: KNodeDisposable? = null
+        var closeDisp: KNodeDisposable? = null
+        var dstErrDisp: KNodeDisposable? = null
         fun cleanup() {
             dataDisp?.dispose()
             endDisp?.dispose()
             errDisp?.dispose()
+            closeDisp?.dispose()
+            dstErrDisp?.dispose()
         }
-        dataDisp = onData { chunk ->
-            total += chunk.length.toLong()
-            destination.write(chunk)
+        fun failPipe(err: Throwable) {
+            val shouldReject = lock.withLock {
+                if (settled) false else {
+                    settled = true
+                    true
+                }
+            }
+            if (shouldReject) {
+                cleanup()
+                resolvers.reject(err)
+            }
         }
-        endDisp = onEnd {
+        fun finishPipe() {
+            val pendingOut = lock.withLock {
+                if (settled) null else {
+                    settled = true
+                    val queued = outputQueue.toList()
+                    outputQueue.clear()
+                    queued
+                }
+            } ?: return
             cleanup()
+            for (chunk in pendingOut) {
+                total += chunk.length.toLong()
+                destination.write(chunk)
+            }
+            val finalTotal = total
             if (endDestination) {
                 destination.end().then {
-                    resolvers.resolve(total)
+                    resolvers.resolve(finalTotal)
                 }.catchError { err ->
                     resolvers.reject(err)
                 }
             } else {
-                resolvers.resolve(total)
+                resolvers.resolve(finalTotal)
             }
         }
-        errDisp = onError { err ->
-            cleanup()
-            resolvers.reject(err)
+        endDisp = onEnd {
+            finishPipe()
         }
-        resume()
+        errDisp = onError { err ->
+            failPipe(err)
+        }
+        closeDisp = onClose {
+            val closeOutcome = lock.withLock {
+                if (settled) null else {
+                    failureError ?: if (disposedFlag && !completedCleanly) {
+                        KNodeException("Zlib transform stream closed before completion", code = "ERR_STREAM_PREMATURE_CLOSE")
+                    } else {
+                        null
+                    }
+                }
+            }
+            if (closeOutcome != null) {
+                failPipe(closeOutcome)
+            } else if (!lock.withLock { settled }) {
+                finishPipe()
+            }
+        }
+        dstErrDisp = destination.onError { err ->
+            failPipe(err)
+        }
+        dataDisp = onData { chunk ->
+            if (lock.withLock { settled }) return@onData
+            try {
+                total += chunk.length.toLong()
+                destination.write(chunk)
+            } catch (err: Throwable) {
+                failPipe(err)
+            }
+        }
+        val lateCheck = lock.withLock {
+            if (settled) {
+                null
+            } else if (failureError != null) {
+                failureError to false
+            } else if (disposedFlag && !completedCleanly) {
+                KNodeException("Zlib transform stream closed before completion", code = "ERR_STREAM_PREMATURE_CLOSE") to false
+            } else if (endedFlag) {
+                null to true
+            } else {
+                null
+            }
+        }
+        if (lateCheck != null) {
+            val (lateErr, shouldFinish) = lateCheck
+            if (lateErr != null) {
+                failPipe(lateErr)
+            } else if (shouldFinish) {
+                finishPipe()
+            }
+        } else {
+            resume()
+        }
         return resolvers.promise
     }
 
@@ -494,6 +671,36 @@ internal class ZlibTransformStream(
     override fun onClose(listener: () -> Unit): KNodeDisposable =
         subscribe("close", KNodeEventListener { listener() })
 
+    override fun fail(error: Throwable): KNodeTransform {
+        var shouldEmitError = false
+        val shouldClose = lock.withLock {
+            if (disposedFlag && failureError != null) {
+                false
+            } else {
+                failureError = error
+                completedCleanly = false
+                finishedFlag = true
+                endedFlag = true
+                drainScheduled = false
+                bufferedInputBytes = 0
+                inputChunks.clear()
+                outputQueue.clear()
+                shouldEmitError = listenerCount("error") > 0
+                val wasDisposed = disposedFlag
+                disposedFlag = true
+                !wasDisposed
+            }
+        }
+        if (shouldEmitError) {
+            emit("error", error)
+        }
+        if (shouldClose) {
+            onDispose()
+            emit("close")
+        }
+        return this
+    }
+
     override fun close(): KNodePromise<Unit> {
         dispose()
         return KNodePromise.resolve(Unit)
@@ -512,6 +719,7 @@ internal class ZlibTransformStream(
             true
         }
         if (shouldEmit) {
+            onDispose()
             emit("close")
         }
     }

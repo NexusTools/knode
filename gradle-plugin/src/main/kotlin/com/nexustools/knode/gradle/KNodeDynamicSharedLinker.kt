@@ -96,7 +96,8 @@ open class KNodeDynamicSharedLinker {
         konanHomeDir: File,
         manifestFile: File,
         overrideOutputFile: File? = null,
-        extraRpaths: List<String> = defaultRpathsForTarget(targetName)
+        extraRpaths: List<String> = defaultRpathsForTarget(targetName),
+        extraWindowsSystemLibs: List<String> = emptyList()
     ): List<String> {
         val normTarget = KNodeNativeSharedLibraryCatalog.toKonanTargetName(targetName)
         val filteredArgs = mutableListOf<String>()
@@ -168,7 +169,7 @@ open class KNodeDynamicSharedLinker {
             filteredArgs.add("-Wl,--gc-sections")
             filteredArgs.add("-linker-option")
             filteredArgs.add("-lbcrypt")
-            for (winLib in KNodeNativeLinkerSupport.WINDOWS_SYSTEM_LIBS) {
+            for (winLib in KNodeNativeLinkerSupport.mergedWindowsSystemLibs(extraWindowsSystemLibs)) {
                 filteredArgs.add("-linker-option")
                 filteredArgs.add("-l$winLib")
             }
@@ -178,10 +179,8 @@ open class KNodeDynamicSharedLinker {
             for (rpath in extraRpaths.distinct()) {
                 val clean = rpath.trim()
                 if (clean.isNotEmpty()) {
-                    filteredArgs.add("-linker-option")
-                    filteredArgs.add("-rpath")
-                    filteredArgs.add("-linker-option")
-                    filteredArgs.add(clean)
+                    filteredArgs.add("-linker-options")
+                    filteredArgs.add("-rpath $clean")
                 }
             }
         }
@@ -208,7 +207,8 @@ open class KNodeDynamicSharedLinker {
         destDir: File,
         overrideOutputFile: File? = null,
         extraRpaths: List<String> = defaultRpathsForTarget(targetName),
-        stageSharedLibraries: Boolean = true
+        stageSharedLibraries: Boolean = true,
+        extraWindowsSystemLibs: List<String> = emptyList()
     ) {
         val baseArgs = buildBaseCompilerArgs(linkTask)
         val externalArgs = readExternalDependencyBuildArgs(linkTask)
@@ -220,7 +220,8 @@ open class KNodeDynamicSharedLinker {
             konanHomeDir = konanHomeDir,
             manifestFile = manifestFile,
             overrideOutputFile = overrideOutputFile,
-            extraRpaths = extraRpaths
+            extraRpaths = extraRpaths,
+            extraWindowsSystemLibs = extraWindowsSystemLibs
         )
 
         outFile.parentFile?.mkdirs()
@@ -293,85 +294,128 @@ open class KNodeDynamicSharedLinker {
         }
     }
 
-    @Suppress("UNCHECKED_CAST")
-    open fun buildBaseCompilerArgs(linkTask: KotlinNativeLink): List<String> {
-        val ctxClass = Class.forName(
+    open fun buildBaseCompilerArgs(linkTask: KotlinNativeLink): List<String> =
+        KgpReflectionAdapter.buildBaseCompilerArgs(linkTask)
+
+    open fun readExternalDependencyBuildArgs(linkTask: KotlinNativeLink): List<String> =
+        KgpReflectionAdapter.readExternalDependencyBuildArgs(linkTask)
+
+    open fun readKonanHomeProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> =
+        KgpReflectionAdapter.readKonanHomeProvider(linkTask, fallback)
+
+    open fun readKonanDataDirProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> =
+        KgpReflectionAdapter.readKonanDataDirProvider(linkTask, fallback)
+
+    private object KgpReflectionAdapter {
+        private const val CREATE_CTX_CLASS =
             "org.jetbrains.kotlin.gradle.plugin.KotlinCompilerArgumentsProducer\$CreateCompilerArgumentsContext"
-        )
-        val companionObj = ctxClass.getField("Companion").get(null)
-        val defaultCtx = companionObj.javaClass.getMethod("getDefault").invoke(companionObj)
-        val argsObj = linkTask.javaClass
-            .getMethod("createCompilerArguments", ctxClass)
-            .invoke(linkTask, defaultCtx)
-        val commonToolArgsClass = Class.forName("org.jetbrains.kotlin.cli.common.arguments.CommonToolArguments")
-        val argUtilsClass = Class.forName("org.jetbrains.kotlin.compilerRunner.ArgumentUtils")
-        return argUtilsClass
-            .getMethod("convertArgumentsToStringList", commonToolArgsClass)
-            .invoke(null, argsObj) as List<String>
-    }
+        private const val COMMON_TOOL_ARGS_CLASS =
+            "org.jetbrains.kotlin.cli.common.arguments.CommonToolArguments"
+        private const val ARGUMENT_UTILS_CLASS =
+            "org.jetbrains.kotlin.compilerRunner.ArgumentUtils"
 
-    open fun readExternalDependencyBuildArgs(linkTask: KotlinNativeLink): List<String> {
-        val getter = linkTask.javaClass.methods.firstOrNull {
-            it.name.startsWith("getExternalDependenciesBuildCompilerArgs") && it.parameterCount == 0
-        } ?: return emptyList()
-        val prop = try {
-            getter.invoke(linkTask)
-        } catch (t: Throwable) {
-            throw GradleException("Failed to read external dependency build args from ${linkTask.path}", t)
-        } ?: return emptyList()
-        val orNullMethod = prop.javaClass.methods.firstOrNull {
-            it.name == "getOrNull" && it.parameterCount == 0
-        } ?: return emptyList()
-        val raw = orNullMethod.invoke(prop) as? List<*> ?: return emptyList()
-        return raw.mapNotNull { it?.toString() }
-    }
+        private fun kgpError(linkTask: KotlinNativeLink, detail: String, cause: Throwable): GradleException =
+            GradleException(
+                "Incompatible Kotlin Gradle Plugin internal link API on '${linkTask.path}' ($detail): " +
+                    (cause.cause?.message ?: cause.message ?: cause.javaClass.simpleName),
+                cause
+            )
 
-    @Suppress("UNCHECKED_CAST")
-    open fun readKonanHomeProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> {
-        val legacyMethod = linkTask.javaClass.methods.firstOrNull {
-            it.name == "getKonanHome" && it.parameterCount == 0
+        @Suppress("UNCHECKED_CAST")
+        fun buildBaseCompilerArgs(linkTask: KotlinNativeLink): List<String> =
+            try {
+                val ctxClass = Class.forName(CREATE_CTX_CLASS)
+                val companionObj = ctxClass.getField("Companion").get(null)
+                val defaultCtx = companionObj.javaClass.getMethod("getDefault").invoke(companionObj)
+                val argsObj = linkTask.javaClass
+                    .getMethod("createCompilerArguments", ctxClass)
+                    .invoke(linkTask, defaultCtx)
+                val commonToolArgsClass = Class.forName(COMMON_TOOL_ARGS_CLASS)
+                val argUtilsClass = Class.forName(ARGUMENT_UTILS_CLASS)
+                argUtilsClass
+                    .getMethod("convertArgumentsToStringList", commonToolArgsClass)
+                    .invoke(null, argsObj) as List<String>
+            } catch (err: ReflectiveOperationException) {
+                throw kgpError(linkTask, "buildBaseCompilerArgs", err)
+            } catch (err: ClassCastException) {
+                throw kgpError(linkTask, "buildBaseCompilerArgs", err)
+            }
+
+        fun readExternalDependencyBuildArgs(linkTask: KotlinNativeLink): List<String> {
+            val getter = linkTask.javaClass.methods.firstOrNull {
+                it.name.startsWith("getExternalDependenciesBuildCompilerArgs") && it.parameterCount == 0
+            } ?: return emptyList()
+            return try {
+                val prop = getter.invoke(linkTask) ?: return emptyList()
+                val orNullMethod = prop.javaClass.methods.firstOrNull {
+                    it.name == "getOrNull" && it.parameterCount == 0
+                } ?: return emptyList()
+                val raw = orNullMethod.invoke(prop) as? List<*> ?: return emptyList()
+                raw.mapNotNull { it?.toString() }
+            } catch (err: ReflectiveOperationException) {
+                throw kgpError(linkTask, "readExternalDependencyBuildArgs", err)
+            }
         }
-        if (legacyMethod != null) {
-            return (legacyMethod.invoke(linkTask) as Provider<String>).orElse(fallback)
-        }
-        val npMethod = linkTask.javaClass.methods.firstOrNull {
-            it.parameterCount == 0 && (it.name == "getKotlinNativeProvider" || it.name.startsWith("getKotlinNativeProvider\$"))
-        }
-        val npProvider = npMethod?.invoke(linkTask) as? Provider<*>
-        return if (npProvider != null) {
-            npProvider.flatMap { np ->
-                val bundleMethod = np.javaClass.methods.firstOrNull {
-                    it.parameterCount == 0 && (it.name == "getBundleDirectory" || it.name.startsWith("getBundleDirectory\$"))
+
+        @Suppress("UNCHECKED_CAST")
+        fun readKonanHomeProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> =
+            try {
+                val legacyMethod = linkTask.javaClass.methods.firstOrNull {
+                    it.name == "getKonanHome" && it.parameterCount == 0
                 }
-                (bundleMethod?.invoke(np) as? Provider<String>) ?: fallback
-            }.orElse(fallback)
-        } else {
-            fallback
-        }
-    }
+                if (legacyMethod != null) {
+                    (legacyMethod.invoke(linkTask) as Provider<String>).orElse(fallback)
+                } else {
+                    val npMethod = linkTask.javaClass.methods.firstOrNull {
+                        it.parameterCount == 0 && (it.name == "getKotlinNativeProvider" || it.name.startsWith("getKotlinNativeProvider\$"))
+                    }
+                    val npProvider = npMethod?.invoke(linkTask) as? Provider<*>
+                    npProvider?.flatMap { np ->
+                        val bundleMethod = np.javaClass.methods.firstOrNull {
+                            it.parameterCount == 0 && (it.name == "getBundleDirectory" || it.name.startsWith("getBundleDirectory\$"))
+                        }
+                        try {
+                            (bundleMethod?.invoke(np) as? Provider<String>) ?: fallback
+                        } catch (err: ReflectiveOperationException) {
+                            throw kgpError(linkTask, "readKonanHomeProvider.getBundleDirectory", err)
+                        }
+                    }?.orElse(fallback) ?: fallback
+                }
+            } catch (err: ReflectiveOperationException) {
+                throw kgpError(linkTask, "readKonanHomeProvider", err)
+            } catch (err: ClassCastException) {
+                throw kgpError(linkTask, "readKonanHomeProvider", err)
+            }
 
-    @Suppress("UNCHECKED_CAST")
-    open fun readKonanDataDirProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> {
-        val legacyMethod = linkTask.javaClass.methods.firstOrNull {
-            it.name == "getKonanDataDir" && it.parameterCount == 0
-        }
-        if (legacyMethod != null) {
-            val raw = legacyMethod.invoke(linkTask) as Provider<*>
-            return raw.map { it.toString() }.orElse(fallback)
-        }
-        val npMethod = linkTask.javaClass.methods.firstOrNull {
-            it.parameterCount == 0 && (it.name == "getKotlinNativeProvider" || it.name.startsWith("getKotlinNativeProvider\$"))
-        }
-        val npProvider = npMethod?.invoke(linkTask) as? Provider<*>
-        return if (npProvider != null) {
-            npProvider.flatMap { np ->
-                val ddMethod = np.javaClass.methods.firstOrNull {
+        @Suppress("UNCHECKED_CAST")
+        fun readKonanDataDirProvider(linkTask: KotlinNativeLink, fallback: Provider<String>): Provider<String> =
+            try {
+                val legacyMethod = linkTask.javaClass.methods.firstOrNull {
                     it.name == "getKonanDataDir" && it.parameterCount == 0
                 }
-                (ddMethod?.invoke(np) as? Provider<*>)?.map { it.toString() } ?: fallback
-            }.orElse(fallback)
-        } else {
-            fallback
-        }
+                if (legacyMethod != null) {
+                    val raw = legacyMethod.invoke(linkTask) as Provider<*>
+                    raw.map { it.toString() }.orElse(fallback)
+                } else {
+                    val npMethod = linkTask.javaClass.methods.firstOrNull {
+                        it.parameterCount == 0 && (it.name == "getKotlinNativeProvider" || it.name.startsWith("getKotlinNativeProvider\$"))
+                    }
+                    val npProvider = npMethod?.invoke(linkTask) as? Provider<*>
+                    npProvider?.flatMap { np ->
+                        val ddMethod = np.javaClass.methods.firstOrNull {
+                            it.name == "getKonanDataDir" && it.parameterCount == 0
+                        }
+                        try {
+                            (ddMethod?.invoke(np) as? Provider<*>)?.map { it.toString() } ?: fallback
+                        } catch (err: ReflectiveOperationException) {
+                            throw kgpError(linkTask, "readKonanDataDirProvider.getKonanDataDir", err)
+                        }
+                    }?.orElse(fallback) ?: fallback
+                }
+            } catch (err: ReflectiveOperationException) {
+                throw kgpError(linkTask, "readKonanDataDirProvider", err)
+            } catch (err: ClassCastException) {
+                throw kgpError(linkTask, "readKonanDataDirProvider", err)
+            }
     }
 }

@@ -212,6 +212,21 @@ val knodeModuleSystemSuite = jestSuite("KNodeModuleSystem") {
             expect(KNode.module).toBe(KNodeModuleSystem)
             expect(KNode.require(KNodeModuleId.MODULE.specifier)).toBe(KNodeModuleSystem)
             expect(require("node:module")).toBe(KNodeModuleSystem)
+
+            // syncBuiltinESMExports delegates to KNodeModuleLoader or fails fast when unsupported
+            expect { KNodeModuleSystem.syncBuiltinESMExports() }.toThrow(KNodeUnsupportedCapabilityException::class)
+            KNodeModuleSystem.clearLoader()
+            expect { KNodeModuleSystem.syncBuiltinESMExports() }.toThrow(KNodeUnsupportedCapabilityException::class)
+
+            var syncCalls = 0
+            KNodeModuleSystem.registerLoader(object : KNodeModuleLoader {
+                override fun loadModule(resolvedPath: String, sourceOverride: String?, requireFn: (String) -> Any?): Any? = null
+                override fun syncBuiltinESMExports() {
+                    syncCalls++
+                }
+            })
+            KNodeModuleSystem.syncBuiltinESMExports()
+            expect(syncCalls).toBe(1)
         }
     }
 }

@@ -11,6 +11,15 @@ import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import platform.posix.F_OK
 import platform.posix.S_IRWXU
 import platform.posix.access
@@ -21,6 +30,7 @@ import platform.posix.mkdir
 import platform.posix.rmdir
 import platform.posix.stat
 import kotlin.random.Random
+import kotlin.time.TimeSource
 
 @JestSuite
 val macosUnixSocketIpcSuite = jestSuite("MacosUnixSocketIpc") {
@@ -158,6 +168,47 @@ val macosUnixSocketIpcSuite = jestSuite("MacosUnixSocketIpc") {
             } finally {
                 server.closeAsync()
                 producer.close()
+                rmdir(tempDir)
+            }
+        }
+
+        it("unblocks infinite receivePacket on close from another thread and closes idle accept cleanly") {
+            val tempDir = createMacosTempDir("knode-mac-unblock")
+            val server = IpcServer()
+            val serverConnDeferred = CompletableDeferred<IpcConnection>()
+            val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val addr = server.bindAsync("mac-unblock-${getpid()}-${Random.nextInt(1000, 9999)}", tempDir) { conn ->
+                    serverConnDeferred.complete(conn)
+                }
+                val client = IpcClient.connectAsync(addr, timeoutMs = 2_000)
+                expect(client).toBeNotNull()
+                val conn = client!!
+                val serverConn = withTimeout(2_000L) { serverConnDeferred.await() }
+                try {
+                    val readerDone = CompletableDeferred<IpcPacket?>()
+                    val readerJob = ioScope.launch {
+                        readerDone.complete(conn.receivePacket(timeoutMs = -1))
+                    }
+                    delay(40L)
+                    val closeMark = TimeSource.Monotonic.markNow()
+                    conn.close()
+                    val received = withTimeout(2_000L) { readerDone.await() }
+                    expect(received).toBeNull()
+                    expect(closeMark.elapsedNow().inWholeMilliseconds).toBeLessThan(1_000L)
+                    readerJob.join()
+                } finally {
+                    serverConn.close()
+                    conn.close()
+                }
+
+                val serverCloseMark = TimeSource.Monotonic.markNow()
+                server.closeAsync()
+                expect(serverCloseMark.elapsedNow().inWholeMilliseconds).toBeLessThan(1_000L)
+                expect(server.isRunning).toBe(false)
+            } finally {
+                ioScope.cancel()
+                server.closeAsync()
                 rmdir(tempDir)
             }
         }

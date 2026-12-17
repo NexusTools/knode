@@ -144,9 +144,45 @@ val knodeInspectorSuite = jestSuite("KNodeInspector") {
             )
 
             notifDisp.dispose()
+            notifDisp.dispose() // idempotent
             expect(notifDisp.isDisposed).toBe(true)
             session.disconnect()
             session.disconnect() // idempotent
+
+            // Re-connect after disconnect, then dispose cleans up backend subscription and rolls back failed connect
+            session.connect()
+            session.dispose()
+            session.dispose()
+            expect(session.isDisposed).toBe(true)
+            val lateNotifDisp = session.onNotification { _, _ -> }
+            expect(lateNotifDisp.isDisposed).toBe(true)
+
+            val failingBackendSession = Session {
+                object : KNodeInspectorSession {
+                    override var isDisposed: Boolean = false
+                    override fun connect() {
+                        throw IllegalStateException("connect-fail")
+                    }
+                    override fun disconnect() {}
+                    override fun post(method: String, paramsJson: String?): KNodePromise<String?> =
+                        KNodePromise.resolve(null)
+                    override fun onNotification(listener: (String, String?) -> Unit): KNodeDisposable =
+                        object : KNodeDisposable {
+                            override var isDisposed: Boolean = false
+                            override fun dispose() { isDisposed = true }
+                        }
+                    override fun dispose() { isDisposed = true }
+                }
+            }
+            expect { failingBackendSession.connect() }.toThrow(IllegalStateException::class)
+            // Session was rolled back to disconnected rather than stuck connected
+            var rolledBackErr: Throwable? = null
+            loop.withCurrent {
+                failingBackendSession.post("Runtime.evaluate").catchError { rolledBackErr = it; null }
+            }
+            loop.run()
+            expect((rolledBackErr as? KNodeException)?.code).toBe("ERR_INSPECTOR_NOT_CONNECTED")
+
             KNodeInspector.close()
             expect(KNodeInspector.url()).toBeNull()
 

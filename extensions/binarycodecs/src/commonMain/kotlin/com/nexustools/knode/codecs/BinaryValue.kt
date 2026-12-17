@@ -141,6 +141,20 @@ class BinaryValue(
         kind == BinaryValueKind.UINT64 -> unsignedLongValue?.toString() ?: defaultValue
         kind == BinaryValueKind.UID -> uidValue?.toString() ?: defaultValue
         kind == BinaryValueKind.DATE -> dateEpochMillis?.toString() ?: defaultValue
+        kind == BinaryValueKind.FLOAT32 || kind == BinaryValueKind.FLOAT64 -> {
+            val num = numberValue ?: return defaultValue
+            val d = num.toDouble()
+            if (d == 0.0 && (1.0 / d) < 0.0) {
+                "-0.0"
+            } else {
+                val raw = num.toString()
+                if ('.' !in raw && 'e' !in raw && 'E' !in raw && raw != "NaN" && !raw.endsWith("Infinity")) {
+                    "$raw.0"
+                } else {
+                    raw
+                }
+            }
+        }
         kind.isNumeric -> numberValue?.toString() ?: defaultValue
         else -> defaultValue
     }
@@ -308,15 +322,7 @@ class BinaryValue(
 
         fun ofFloat64(value: Double): BinaryValue = ofDouble(value)
 
-        fun ofNumber(value: Number): BinaryValue = when (value) {
-            is Byte -> ofInt8(value)
-            is Short -> ofInt16(value)
-            is Int -> ofInt32(value)
-            is Long -> ofInt64(value)
-            is Float -> ofFloat32(value)
-            is Double -> ofFloat64(value)
-            else -> ofFloat64(value.toDouble())
-        }
+        fun ofNumber(value: Number): BinaryValue = classifyNumberToBinaryValue(value)
 
         fun ofString(value: String): BinaryValue =
             BinaryValue(BinaryValueKind.STRING, stringValue = value)

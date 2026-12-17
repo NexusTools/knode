@@ -85,12 +85,11 @@ internal object JestEachFormatter {
     }
 
     private fun toLongOrNull(value: Any?): Long? = when (value) {
-        is Byte -> value.toLong()
-        is Short -> value.toLong()
-        is Int -> value.toLong()
         is Long -> value
-        is Float -> if (value.isFinite()) value.toLong() else null
-        is Double -> if (value.isFinite()) value.toLong() else null
+        is Number -> {
+            val d = value.toDouble()
+            if (d.isFinite()) d.toLong() else null
+        }
         is String -> value.trim().toDoubleOrNull()?.roundToLong()
         else -> null
     }
@@ -117,9 +116,12 @@ internal object JestEachFormatter {
             }
             append('"')
         }
-        is Boolean, is Int, is Long, is Short, is Byte -> value.toString()
-        is Double -> if (value.isFinite()) value.toString() else "null"
-        is Float -> if (value.isFinite()) value.toString() else "null"
+        is Boolean -> value.toString()
+        is Long -> value.toString()
+        is Number -> {
+            val d = value.toDouble()
+            if (d.isFinite()) value.toString() else "null"
+        }
         is List<*> -> value.joinToString(",", "[", "]") { toJsonString(it) }
         is Array<*> -> value.joinToString(",", "[", "]") { toJsonString(it) }
         is Map<*, *> -> value.entries.joinToString(",", "{", "}") { (k, v) ->

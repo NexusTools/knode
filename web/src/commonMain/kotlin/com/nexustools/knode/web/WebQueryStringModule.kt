@@ -43,16 +43,102 @@ class WebQueryStringModule : KNodeQuerystringModule {
     }
 
     override fun escape(str: String): String {
-        val g = WebPlatformBridge.globalThisObject()
-        return WebPlatformBridge.asString(
-            WebPlatformBridge.call1(g, "encodeURIComponent", WebPlatformBridge.fromString(str))
-        ) ?: str
+        if (str.isEmpty()) return ""
+        val bytes = encodeUtf8Safe(str)
+        val sb = StringBuilder(bytes.size)
+        for (b in bytes) {
+            val code = b.toInt() and 0xFF
+            if (isUnreservedUrlChar(code)) {
+                sb.append(code.toChar())
+            } else {
+                sb.append('%')
+                sb.append(HEX_UPPER[code ushr 4])
+                sb.append(HEX_UPPER[code and 0x0F])
+            }
+        }
+        return sb.toString()
     }
 
     override fun unescape(str: String): String {
-        val g = WebPlatformBridge.globalThisObject()
-        return WebPlatformBridge.asString(
-            WebPlatformBridge.call1(g, "decodeURIComponent", WebPlatformBridge.fromString(str))
-        ) ?: str
+        if (str.isEmpty()) return ""
+        val out = ArrayList<Byte>(str.length)
+        var i = 0
+        while (i < str.length) {
+            val ch = str[i]
+            if (ch == '+') {
+                out.add(' '.code.toByte())
+                i++
+                continue
+            }
+            if (ch == '%' && i + 2 < str.length) {
+                val hi = hexDigit(str[i + 1])
+                val lo = hexDigit(str[i + 2])
+                if (hi >= 0 && lo >= 0) {
+                    out.add(((hi shl 4) or lo).toByte())
+                    i += 3
+                    continue
+                }
+            }
+            if (ch.code <= 0x7F) {
+                out.add(ch.code.toByte())
+                i++
+            } else if (ch.isHighSurrogate() && i + 1 < str.length && str[i + 1].isLowSurrogate()) {
+                for (b in str.substring(i, i + 2).encodeToByteArray()) out.add(b)
+                i += 2
+            } else {
+                val bytes = if (ch.isSurrogate()) {
+                    byteArrayOf(0xEF.toByte(), 0xBF.toByte(), 0xBD.toByte())
+                } else {
+                    ch.toString().encodeToByteArray()
+                }
+                for (b in bytes) out.add(b)
+                i++
+            }
+        }
+        return out.toByteArray().decodeToString()
+    }
+
+    private fun isUnreservedUrlChar(code: Int): Boolean =
+        (code in '0'.code..'9'.code) ||
+            (code in 'A'.code..'Z'.code) ||
+            (code in 'a'.code..'z'.code) ||
+            code == '-'.code ||
+            code == '.'.code ||
+            code == '_'.code ||
+            code == '~'.code
+
+    private fun hexDigit(ch: Char): Int = when (ch) {
+        in '0'..'9' -> ch - '0'
+        in 'a'..'f' -> ch - 'a' + 10
+        in 'A'..'F' -> ch - 'A' + 10
+        else -> -1
+    }
+
+    private fun encodeUtf8Safe(str: String): ByteArray {
+        val out = ArrayList<Byte>(str.length)
+        var i = 0
+        while (i < str.length) {
+            val ch = str[i]
+            if (ch.code <= 0x7F) {
+                out.add(ch.code.toByte())
+                i++
+            } else if (ch.isHighSurrogate() && i + 1 < str.length && str[i + 1].isLowSurrogate()) {
+                for (b in str.substring(i, i + 2).encodeToByteArray()) out.add(b)
+                i += 2
+            } else if (ch.isSurrogate()) {
+                out.add(0xEF.toByte())
+                out.add(0xBF.toByte())
+                out.add(0xBD.toByte())
+                i++
+            } else {
+                for (b in ch.toString().encodeToByteArray()) out.add(b)
+                i++
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private companion object {
+        const val HEX_UPPER = "0123456789ABCDEF"
     }
 }

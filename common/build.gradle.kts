@@ -64,6 +64,10 @@ kotlin {
                 withCompilations { it.target.name == "android" }
             }
             group("native") {
+                group("posix") {
+                    withApple()
+                    withLinux()
+                }
                 group("nativeDesktop") {
                     withMingw()
                     withLinux()

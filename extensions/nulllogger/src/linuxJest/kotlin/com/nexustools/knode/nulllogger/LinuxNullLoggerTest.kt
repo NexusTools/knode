@@ -42,4 +42,15 @@ val linuxNullLoggerSuite = jestSuite("LinuxNullLogger") {
         expect(calls[0].second).toBe("*Daemon* g")
         expect(NullLoggerBackendSelector.registeredIds()).toContain(SyslogBackend.ID)
     }
+
+    it("allocates persistent native ident for openlog and releases it on close") {
+        val backend = SyslogBackend(ident = "knode-persistent-test")
+        NullLogger.active = backend
+        NullLogger.setMinLevel(LoggerLevel.INFORMATION)
+        expect(backend.hasPersistentIdent).toBe(false)
+        NullLogger("Syslog").info("persistent ident check")
+        expect(backend.hasPersistentIdent).toBe(true)
+        backend.close()
+        expect(backend.hasPersistentIdent).toBe(false)
+    }
 }

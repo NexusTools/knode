@@ -64,7 +64,10 @@ class RtcDataChannel internal constructor(
     fun send(data: String) {
         val st = lock.withLock { currentState }
         if (st != RtcDataChannelState.OPEN) {
-            throw IllegalStateException("RTCDataChannel.readyState is '${st.wireValue}', expected 'open'")
+            throw WebRtcException(
+                message = "RTCDataChannel.readyState is '${st.wireValue}', expected 'open'",
+                code = "ERR_WEBRTC_INVALID_STATE"
+            )
         }
         sendTextImpl(this, data)
     }
@@ -72,7 +75,10 @@ class RtcDataChannel internal constructor(
     fun send(data: ByteArray) {
         val st = lock.withLock { currentState }
         if (st != RtcDataChannelState.OPEN) {
-            throw IllegalStateException("RTCDataChannel.readyState is '${st.wireValue}', expected 'open'")
+            throw WebRtcException(
+                message = "RTCDataChannel.readyState is '${st.wireValue}', expected 'open'",
+                code = "ERR_WEBRTC_INVALID_STATE"
+            )
         }
         sendBinaryImpl(this, data)
     }

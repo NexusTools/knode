@@ -70,7 +70,12 @@ object KJestSourceVerificationTaskTest {
                     "val s = jestSuite(\"a\") { describe.skip(\"skip\") {} }" to "Forbidden skipped test",
                     "val s = jestSuite(\"a\") { it(\"todo\") { TODO(\"later\") } }" to "Forbidden TODO()",
                     "val s = jestSuite(\"a\") { it(\"taut\") { expect(true).toBe(true) } }" to "Forbidden tautological",
-                    "val s = jestSuite(\"a\") { it(\"taut2\") { expect(0).toEqual(0) } }" to "Forbidden tautological"
+                    "val s = jestSuite(\"a\") { it(\"taut2\") { expect(0).toEqual(0) } }" to "Forbidden tautological",
+                    "val s = jestSuite(\"a\") { it(\"rc\") { runCatching { 1 } } }" to "Forbidden runCatching",
+                    "val s = jestSuite(\"a\") { it(\"spin\") { while (!flag.compareAndSet(false, true)) {} } }" to "Forbidden busy-wait",
+                    "val s = jestSuite(\"a\") { it(\"sys\") { platform.posix.system(\"echo 1\") } }" to "Forbidden platform.posix.system() call",
+                    "val s = jestSuite(\"a\") { it(\"popen\") { popen(\"ls\", \"r\") } }" to "Forbidden popen() call",
+                    "private typealias LegacyAlias = String\nval s = jestSuite(\"a\") {}" to "Forbidden typealias"
                 )
                 for ((code, expectedFragment) in badSamples) {
                     specFile.writeText(code)
@@ -127,6 +132,77 @@ object KJestSourceVerificationTaskTest {
                     enforceAntiCheat.set(true)
                     skipAntiCheatForProject.set(false)
                 }
+                task.verify()
+            }
+        }
+
+        test("treats allowedSourceSetTreeSuffixes as canonical jest source directories") {
+            withTempDir { dir ->
+                val customDir = File(dir, "src/jvmCustomRunner/kotlin").apply { mkdirs() }
+                File(customDir, "CustomSpec.kt").writeText("import org.junit.Test\nclass Bad")
+
+                val project = ProjectBuilder.builder().withProjectDir(dir).build()
+                val task = project.tasks.register("verifyCustomSuffix", KJestSourceVerificationTask::class.java).get().apply {
+                    srcRootDir.set(File(dir, "src"))
+                    allowLegacyTestSourceSets.set(false)
+                    allowedSourceSetTreeSuffixes.set(listOf("CustomRunner"))
+                    enforceAntiCheat.set(true)
+                    skipAntiCheatForProject.set(false)
+                }
+                val err = assertFailsWith<GradleException> { task.verify() }
+                assertContains(err.message.orEmpty(), "Forbidden JUnit")
+            }
+        }
+
+        test("enforces main source hygiene checks when enabled and respects opt-out flags") {
+            withTempDir { dir ->
+                val mainDir = File(dir, "src/commonMain/kotlin").apply { mkdirs() }
+                val mainFile = File(mainDir, "MainCode.kt")
+
+                val project = ProjectBuilder.builder().withProjectDir(dir).build()
+                val task = project.tasks.register("verifyMainHygiene", KJestSourceVerificationTask::class.java).get().apply {
+                    srcRootDir.set(File(dir, "src"))
+                    allowLegacyTestSourceSets.set(false)
+                    enforceMainSourceHygiene.set(true)
+                    skipMainSourceHygieneForProject.set(false)
+                }
+
+                val badMainSamples = listOf(
+                    "fun a() = runCatching { 1 }" to "Forbidden runCatching usage in main source",
+                    "fun b() { try { 1 } catch (_: Throwable) {} }" to "Forbidden empty catch (_: ...) block in main source",
+                    "fun c() { try { 1 } catch (_: Exception) {\n // ignored\n } }" to "Forbidden empty catch (_: ...) block in main source",
+                    "fun d(flag: Any) { while (!flag.compareAndSet(false, true)) {} }" to "Forbidden busy-wait compareAndSet spinloop in main source",
+                    "fun e() { platform.posix.system(\"echo 1\") }" to "Forbidden platform.posix.system() call in main source",
+                    "fun f() { popen(\"ls\", \"r\") }" to "Forbidden popen() call in main source"
+                )
+                for ((code, expectedFragment) in badMainSamples) {
+                    mainFile.writeText("package demo\n$code\n")
+                    val err = assertFailsWith<GradleException> { task.verify() }
+                    assertContains(err.message.orEmpty(), expectedFragment)
+                }
+
+                // Non-empty catch (_: ...) and patterns in comments/strings pass
+                mainFile.writeText(
+                    """
+                    package demo
+                    // runCatching { 1 }
+                    fun parseOrNull(s: String): Int? = try {
+                        val msg = "catch (_: Throwable) {} popen()"
+                        if (msg.isNotEmpty()) s.toInt() else null
+                    } catch (_: NumberFormatException) {
+                        null
+                    }
+                    """.trimIndent()
+                )
+                task.verify()
+
+                // Opting out via skipMainSourceHygieneForProject or enforceMainSourceHygiene=false allows legacy patterns
+                mainFile.writeText("package demo\nfun legacy() = runCatching { 1 }\n")
+                task.skipMainSourceHygieneForProject.set(true)
+                task.verify()
+
+                task.skipMainSourceHygieneForProject.set(false)
+                task.enforceMainSourceHygiene.set(false)
                 task.verify()
             }
         }

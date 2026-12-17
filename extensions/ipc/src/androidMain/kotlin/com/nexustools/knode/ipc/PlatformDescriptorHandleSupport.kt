@@ -2,6 +2,7 @@ package com.nexustools.knode.ipc
 
 import android.os.ParcelFileDescriptor
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
+import java.io.IOException
 
 internal actual object PlatformDescriptorHandleSupport {
     actual fun defaultKind(): IpcDescriptorHandle.Kind = IpcDescriptorHandle.Kind.POSIX_FD
@@ -11,9 +12,9 @@ internal actual object PlatformDescriptorHandleSupport {
             throw KNodeUnsupportedCapabilityException("Invalid Android POSIX fd: $rawHandle.")
         }
         return try {
-            ParcelFileDescriptor.adoptFd(rawHandle.toInt()).dup().detachFd().toLong()
-        } catch (t: Throwable) {
-            throw IpcException("ParcelFileDescriptor.dup failed for fd $rawHandle.", code = "EIO", cause = t)
+            ParcelFileDescriptor.fromFd(rawHandle.toInt()).detachFd().toLong()
+        } catch (e: IOException) {
+            throw IpcException("ParcelFileDescriptor.fromFd failed for fd $rawHandle.", code = "EIO", cause = e)
         }
     }
 
@@ -21,7 +22,8 @@ internal actual object PlatformDescriptorHandleSupport {
         if (kind == IpcDescriptorHandle.Kind.POSIX_FD && rawHandle >= 0L) {
             try {
                 ParcelFileDescriptor.adoptFd(rawHandle.toInt()).close()
-            } catch (_: Throwable) {
+            } catch (e: IOException) {
+                throw IpcException("Failed to close Android POSIX fd $rawHandle.", code = "EIO", cause = e)
             }
         }
     }

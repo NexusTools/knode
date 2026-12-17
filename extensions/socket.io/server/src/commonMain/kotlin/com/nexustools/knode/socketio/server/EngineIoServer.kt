@@ -12,12 +12,12 @@ import com.nexustools.knode.model.KNodeNetListenOptions
 import com.nexustools.knode.model.KNodeSocketAddress
 import com.nexustools.knode.modules.url.URL
 import com.nexustools.knode.promise.KNodePromise
+import com.nexustools.knode.socketio.common.SioPromiseSupport
 import com.nexustools.knode.websockets.common.WsCryptoHelper
 import com.nexustools.knode.websockets.server.WebSocketServer
 import com.nexustools.knode.websockets.server.WebSocketServerOptions
 import com.nexustools.knode.websockets.server.WsHttpServer
 import com.nexustools.knode.websockets.server.WsUpgradeEmitter
-import kotlinx.coroutines.delay
 
 /**
  * Engine.IO v4 server attaching HTTP polling and WebSocket upgrades onto [WsHttpServer]
@@ -158,7 +158,7 @@ open class EngineIoServer(
     suspend fun listenAwait(
         port: Int = options.port,
         host: String = options.host
-    ): Int = awaitPromise(listen(port, host))
+    ): Int = SioPromiseSupport.await(listen(port, host))
 
     fun address(): KNodeSocketAddress? = attachedHttpServer.address()
 
@@ -187,7 +187,7 @@ open class EngineIoServer(
     }
 
     suspend fun closeAwait() {
-        awaitPromise(close())
+        SioPromiseSupport.await(close())
     }
 
     internal fun onConnection(listener: (EngineIoServerSession) -> Unit): KNodeDisposable =
@@ -340,31 +340,4 @@ open class EngineIoServer(
 
     private fun generateSid(): String =
         WsCryptoHelper.randomBytes(15).toString(KNodeBufferEncoding.BASE64URL)
-
-    private suspend fun <T> awaitPromise(promise: KNodePromise<T>): T {
-        if (eventLoop.isRunning) {
-            return promise.await()
-        }
-        var settled = false
-        var value: T? = null
-        var failure: Throwable? = null
-        promise.then(
-            onFulfilled = { v ->
-                value = v
-                settled = true
-            },
-            onRejected = { err ->
-                failure = err
-                settled = true
-            }
-        )
-        while (!settled) {
-            if (!eventLoop.runOnce()) {
-                delay(2)
-            }
-        }
-        failure?.let { throw it }
-        @Suppress("UNCHECKED_CAST")
-        return value as T
-    }
 }

@@ -18,7 +18,7 @@ import com.nexustools.knode.runtime.KNodePlatformLock
 class WritableStream(
     private val underlyingSink: KNodeWebWritableSink? = null,
     private val queuingStrategy: KNodeWebQueuingStrategy = CountQueuingStrategy(1),
-    private val eventLoop: KNodeEventLoop = KNodeEventLoop.current()
+    internal val eventLoop: KNodeEventLoop = KNodeEventLoop.current()
 ) : KNodeWebWritableStream {
     private enum class StreamState {
         WRITABLE,
@@ -47,24 +47,26 @@ class WritableStream(
 
     init {
         if (underlyingSink != null) {
-            val startResult = try {
-                underlyingSink.start()
-            } catch (t: Throwable) {
-                errorInternal(t)
-                null
-            }
-            if (startResult != null) {
-                startResult.then(
-                    onFulfilled = {
-                        lock.withLock { started = true }
-                        advanceQueue()
-                    },
-                    onRejected = { err ->
-                        errorInternal(err)
-                    }
-                )
-            } else {
-                started = true
+            eventLoop.withCurrent {
+                val startResult = try {
+                    underlyingSink.start()
+                } catch (t: Throwable) {
+                    errorInternal(t)
+                    null
+                }
+                if (startResult != null) {
+                    startResult.then(
+                        onFulfilled = {
+                            lock.withLock { started = true }
+                            advanceQueue()
+                        },
+                        onRejected = { err ->
+                            errorInternal(err)
+                        }
+                    )
+                } else {
+                    started = true
+                }
             }
         } else {
             started = true

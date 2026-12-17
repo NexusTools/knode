@@ -1,5 +1,6 @@
 package com.nexustools.knode.web
 
+import com.nexustools.knode.KNode
 import com.nexustools.knode.api.KNodeChildProcess
 import com.nexustools.knode.api.KNodeChildProcessModule
 import com.nexustools.knode.api.KNodeClusterModule
@@ -30,6 +31,7 @@ import com.nexustools.knode.api.KNodeVmContext
 import com.nexustools.knode.api.KNodeVmModule
 import com.nexustools.knode.api.KNodeVmScript
 import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeWritable
@@ -288,13 +290,82 @@ object WebUnsupportedCapabilityModules {
         override fun moveCursor(stream: KNodeWritable, dx: Int, dy: Int): Boolean = fail("moveCursor")
     }
 
+    private class WebVmContext(initial: Map<String, Any?>) : KNodeVmContext {
+        private val entries = LinkedHashMap<String, Any?>(initial)
+
+        override fun get(key: String): Any? = entries[key]
+
+        override fun set(key: String, value: Any?) {
+            entries[key] = value
+        }
+
+        override fun snapshot(): Map<String, Any?> = LinkedHashMap(entries)
+    }
+
+    private class WebInspectorSession : KNodeInspectorSession {
+        private var connected = false
+        private var disposed = false
+        private val notificationListeners = mutableListOf<(String, String?) -> Unit>()
+
+        override val isDisposed: Boolean
+            get() = disposed
+
+        override fun connect() {
+            if (disposed) {
+                throw KNodeException("Inspector session is already disposed", code = "ERR_INSPECTOR_CLOSED")
+            }
+            if (connected) {
+                throw KNodeException("Inspector session is already connected", code = "ERR_INSPECTOR_ALREADY_CONNECTED")
+            }
+            connected = true
+        }
+
+        override fun disconnect() {
+            connected = false
+        }
+
+        override fun post(method: String, paramsJson: String?): KNodePromise<String?> {
+            if (disposed || !connected) {
+                return KNodePromise.reject(
+                    KNodeException("Inspector session is not connected", code = "ERR_INSPECTOR_NOT_CONNECTED")
+                )
+            }
+            return KNodePromise.reject(
+                KNodeUnsupportedCapabilityException(
+                    "node:inspector.Session.post($method) requires Node.js V8 Inspector Protocol unavailable inside browser pages"
+                )
+            )
+        }
+
+        override fun onNotification(listener: (method: String, paramsJson: String?) -> Unit): KNodeDisposable {
+            notificationListeners.add(listener)
+            return object : KNodeDisposable {
+                override var isDisposed: Boolean = false
+                override fun dispose() {
+                    if (!isDisposed) {
+                        isDisposed = true
+                        notificationListeners.remove(listener)
+                    }
+                }
+            }
+        }
+
+        override fun dispose() {
+            if (!disposed) {
+                disposed = true
+                connected = false
+                notificationListeners.clear()
+            }
+        }
+    }
+
     val vm: KNodeVmModule = object : KNodeVmModule {
         private fun fail(op: String): Nothing = throw KNodeUnsupportedCapabilityException(
             "node:vm.$op() requires V8 isolated contexts unavailable in browser CSP environments"
         )
 
-        override fun createContext(sandbox: Map<String, Any?>): KNodeVmContext = fail("createContext")
-        override fun isContext(value: Any?): Boolean = false
+        override fun createContext(sandbox: Map<String, Any?>): KNodeVmContext = WebVmContext(sandbox)
+        override fun isContext(value: Any?): Boolean = value is WebVmContext
         override fun runInNewContext(code: String, sandbox: Map<String, Any?>, options: KNodeVmScriptOptions): Any? =
             fail("runInNewContext")
 
@@ -328,20 +399,25 @@ object WebUnsupportedCapabilityModules {
         override fun close() = fail("close")
         override fun url(): String? = null
         override fun waitForDebugger() = fail("waitForDebugger")
-        override fun createSession(): KNodeInspectorSession = fail("createSession")
+        override fun createSession(): KNodeInspectorSession = WebInspectorSession()
     }
 
     val module: KNodeModuleModule = object : KNodeModuleModule {
         override val builtinModules: List<String> =
-            KNodeModuleId.entries.map { it.moduleName }
+            (KNodeModuleId.entries.map { it.moduleName } + "stream/web").distinct().sorted()
 
         override fun isBuiltin(moduleName: String): Boolean =
             KNodeModuleId.fromSpecifier(moduleName) != null
 
-        override fun createRequire(filename: String): (String) -> Any? =
-            throw KNodeUnsupportedCapabilityException(
-                "node:module.createRequire() requires CommonJS filesystem loading unavailable in browser environments"
-            )
+        override fun createRequire(filename: String): (String) -> Any? = { specifier ->
+            if (isBuiltin(specifier)) {
+                KNode.require(specifier)
+            } else {
+                throw KNodeUnsupportedCapabilityException(
+                    "node:module.createRequire() requires CommonJS filesystem loading unavailable in browser environments ($specifier)"
+                )
+            }
+        }
 
         override fun registerHooks(hooks: KNodeModuleHooks): KNodeDisposable =
             throw KNodeUnsupportedCapabilityException(

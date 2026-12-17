@@ -12,7 +12,7 @@ import com.nexustools.knode.runtime.KNodeModuleRegistry
 
 internal actual object PlatformIpcClientDriver {
     private fun requireNodeNet(): KNodeNetModule {
-        if (!KNodeModuleRegistry.isRegistered(KNodeModuleId.NET)) {
+        if (!IpcPlatformExtensionInfo.isSupported) {
             throw KNodeUnsupportedCapabilityException(
                 "Local OS IPC requires a Node.js runtime with node:net enabled; browser environments cannot open pipes or domain sockets."
             )
@@ -42,7 +42,7 @@ internal actual object PlatformIpcClientDriver {
         timeoutMs: Int,
         config: IpcConfig
     ): KNodePromise<IpcConnection?> {
-        if (!KNodeModuleRegistry.isRegistered(KNodeModuleId.NET)) {
+        if (!IpcPlatformExtensionInfo.isSupported) {
             return KNodePromise.reject(
                 KNodeUnsupportedCapabilityException(
                     "Local OS IPC requires a Node.js runtime with node:net enabled; browser environments cannot open pipes or domain sockets."

@@ -20,7 +20,7 @@ kotlin {
     }
 
     android {
-        namespace = "com.nexustools.knode.modules.assert"
+        namespace = "com.nexustools.knode.modules.assertmodule"
         compileSdk = libs.versions.android.compileSdk.get().toInt()
         minSdk = libs.versions.android.minSdk.get().toInt()
 
@@ -59,15 +59,17 @@ kotlin {
     @OptIn(ExperimentalKotlinGradlePluginApi::class)
     applyDefaultHierarchyTemplate {
         common {
-            group("jvmAndAndroid") {
-                withJvm()
-                withCompilations { it.target.name == "android" }
-            }
-            group("native") {
-                group("nativeDesktop") {
-                    withMingw()
-                    withLinux()
-                    withMacos()
+            group("systemBacked") {
+                group("jvmAndAndroid") {
+                    withJvm()
+                    withCompilations { it.target.name == "android" }
+                }
+                group("native") {
+                    group("nativeDesktop") {
+                        withMingw()
+                        withLinux()
+                        withMacos()
+                    }
                 }
             }
             group("jsAndWasm") {

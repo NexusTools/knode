@@ -7,6 +7,7 @@ import com.nexustools.knode.api.KNodeMessagePort
 import com.nexustools.knode.api.KNodeWorker
 import com.nexustools.knode.api.KNodeWorkerThreadsModule
 import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeWritable
@@ -27,17 +28,49 @@ class WebWorkerThreadsModule : KNodeWorkerThreadsModule {
     override val threadId: Int
         get() = if (isMainThread) 0 else 1
 
-    override val workerData: Any? = null
+    override val workerData: Any?
+        get() = if (isMainThread) {
+            null
+        } else {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "worker_threads.workerData",
+                message = "worker_threads.workerData is not supported in browser Web Workers"
+            )
+        }
 
     override val parentPort: KNodeMessagePort? by lazy {
         if (isMainThread) null else BrowserMessagePort(WebPlatformBridge.globalThisObject())
     }
 
     override fun createWorker(scriptOrEntry: String, options: KNodeWorkerOptions): KNodeWorker {
+        if (options.workerData != null) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "worker_threads.Worker(workerData)",
+                message = "Passing options.workerData is not supported in browser Web Workers without an explicit message protocol"
+            )
+        }
+        if (!isBrowserWorkerScriptUrl(scriptOrEntry)) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "worker_threads.Worker($scriptOrEntry)",
+                message = "Browser Web Workers require a script URL (.js/.mjs/http(s):/blob:/data:) and cannot spawn bare worker entrypoint '$scriptOrEntry'"
+            )
+        }
         val raw = WebPlatformBridge.createWebWorker(scriptOrEntry, options.name)
-        val worker = BrowserWebWorker(nextThreadId++, raw)
-        options.workerData?.let { worker.postMessage(it) }
-        return worker
+        return BrowserWebWorker(nextThreadId++, raw)
+    }
+
+    private fun isBrowserWorkerScriptUrl(specifier: String): Boolean {
+        val trimmed = specifier.trim()
+        if (trimmed.isEmpty()) return false
+        return trimmed.startsWith("/") ||
+            trimmed.startsWith("./") ||
+            trimmed.startsWith("../") ||
+            trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("blob:", ignoreCase = true) ||
+            trimmed.startsWith("data:", ignoreCase = true) ||
+            trimmed.endsWith(".js", ignoreCase = true) ||
+            trimmed.endsWith(".mjs", ignoreCase = true)
     }
 
     override fun createMessageChannel(): KNodeMessageChannel {
@@ -53,7 +86,6 @@ class WebWorkerThreadsModule : KNodeWorkerThreadsModule {
         private val messageListeners = mutableListOf<(Any?) -> Unit>()
         private val errorListeners = mutableListOf<(Throwable) -> Unit>()
         private val exitListeners = mutableListOf<(Int) -> Unit>()
-        private val onlineListeners = mutableListOf<() -> Unit>()
 
         override val stdin: KNodeWritable? = null
         override val stdout: KNodeReadable = WebMemoryReadable(KNodeBuffer.EMPTY)
@@ -114,9 +146,10 @@ class WebWorkerThreadsModule : KNodeWorkerThreadsModule {
         }
 
         override fun onOnline(listener: () -> Unit): KNodeDisposable {
-            onlineListeners.add(listener)
-            listener()
-            return disp(onlineListeners, listener)
+            throw KNodeUnsupportedCapabilityException(
+                capability = "worker_threads.Worker.on('online')",
+                message = "Browser Web Workers do not emit a synchronous or guaranteed 'online' lifecycle event"
+            )
         }
 
         override fun dispose() {

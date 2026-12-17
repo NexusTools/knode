@@ -7,6 +7,7 @@ import com.nexustools.knode.api.KNodeFetchModule
 import com.nexustools.knode.codecs.BinaryObjectCodec
 import com.nexustools.knode.model.KNodeFetchRequestInit
 import com.nexustools.knode.modules.url.URLSearchParams
+import kotlinx.coroutines.CancellationException
 
 /**
  * Provides fallback model metadata and live REST `/models` discovery across all supported providers.
@@ -269,6 +270,7 @@ object ModelCatalog {
                 return emptyList()
             }
         } catch (err: Throwable) {
+            if (err is CancellationException) throw err
             KNodeModuleAccess.logger.warn("Failed to dynamically fetch models for $provider:", err.message ?: err.toString())
         }
 

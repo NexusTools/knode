@@ -100,6 +100,7 @@ internal expect object WebPlatformBridge {
     fun hardwareConcurrency(): Int
     fun userAgent(): String
     fun navigatorPlatform(): String
+    fun currentArch(): String
     fun performanceMemoryInfo(): Pair<Long, Long>?
 
     fun queueMicrotask(block: () -> Unit)

@@ -1,20 +1,26 @@
+@file:OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+
 package com.nexustools.knode.runtime
 
-import com.nexustools.knode.KNode
 import com.nexustools.knode.exception.KNodeModuleNotEnabledException
+import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicReference
 
 /**
  * Central registry managing lazy built-in module factories, instances, and optional dynamic resolution.
  */
 object KNodeModuleRegistry {
     private val registryLock = KNodePlatformLock()
-    private val moduleLocks = Array(KNodeModuleId.entries.size) { KNodePlatformLock() }
-    private val factories = mutableMapOf<KNodeModuleId, () -> KNodeBuiltinModule>()
-    private val instances = mutableMapOf<KNodeModuleId, KNodeBuiltinModule>()
+    private val factories = arrayOfNulls<(() -> KNodeBuiltinModule)?>(KNodeModuleId.entries.size)
+    private val cachedInstances = Array(KNodeModuleId.entries.size) {
+        AtomicReference<KNodeBuiltinModule?>(null)
+    }
+
+    @Volatile
     private var dynamicLazyFlag: Boolean = false
 
     var lazyDynamicLoadingEnabled: Boolean
-        get() = registryLock.withLock { dynamicLazyFlag }
+        get() = dynamicLazyFlag
         set(value) {
             registryLock.withLock {
                 dynamicLazyFlag = value
@@ -23,10 +29,9 @@ object KNodeModuleRegistry {
 
     fun registerFactory(moduleId: KNodeModuleId, factory: () -> KNodeBuiltinModule) {
         registryLock.withLock {
-            factories[moduleId] = factory
-            instances.remove(moduleId)
+            factories[moduleId.ordinal] = factory
+            cachedInstances[moduleId.ordinal].store(null)
         }
-        KNode.resetSlot(moduleId)
     }
 
     fun <T : KNodeBuiltinModule> registerProvider(provider: KNodeBuiltinModuleProvider<T>) {
@@ -35,71 +40,89 @@ object KNodeModuleRegistry {
 
     fun <T : KNodeBuiltinModule> registerInstance(moduleId: KNodeModuleId, instance: T) {
         registryLock.withLock {
-            instances[moduleId] = instance
-            factories.remove(moduleId)
+            cachedInstances[moduleId.ordinal].store(instance)
+            factories[moduleId.ordinal] = null
         }
-        KNode.resetSlot(moduleId)
     }
+
+    fun getFastOrNull(moduleId: KNodeModuleId): KNodeBuiltinModule? =
+        cachedInstances[moduleId.ordinal].load()
+
+    fun getFastOrLoad(moduleId: KNodeModuleId): KNodeBuiltinModule =
+        cachedInstances[moduleId.ordinal].load() ?: getOrLoad(moduleId)
 
     fun getOrLoad(moduleId: KNodeModuleId): KNodeBuiltinModule =
         getOrNull(moduleId) ?: throw KNodeModuleNotEnabledException(moduleId)
 
     fun getOrNull(moduleId: KNodeModuleId): KNodeBuiltinModule? {
-        val fast = registryLock.withLock { instances[moduleId] }
-        if (fast != null) return fast
+        cachedInstances[moduleId.ordinal].load()?.let { return it }
 
-        return moduleLocks[moduleId.ordinal].withLock {
-            val again = registryLock.withLock { instances[moduleId] }
-            if (again != null) return@withLock again
+        return registryLock.withLock {
+            val idx = moduleId.ordinal
+            cachedInstances[idx].load()?.let { return@withLock it }
 
-            var factory = registryLock.withLock { factories[moduleId] }
-            if (factory == null && lazyDynamicLoadingEnabled) {
+            var factory = factories[idx]
+            if (factory == null && dynamicLazyFlag) {
                 val loadedSymbol = KNodeDynamicLibraryLoader.loadModuleSymbol(
                     sharedLibStem = moduleId.sharedLibStem,
                     symbolName = moduleId.nativeRegisterSymbol
                 )
                 if (loadedSymbol) {
-                    val registeredNow = registryLock.withLock { instances[moduleId] }
-                    if (registeredNow != null) return@withLock registeredNow
-                    factory = registryLock.withLock { factories[moduleId] }
+                    cachedInstances[idx].load()?.let { return@withLock it }
+                    factory = factories[idx]
                 }
                 if (factory == null) {
                     val loadedProvider = KNodeDynamicLibraryLoader.loadProviderClass(moduleId.providerClassName)
                     if (loadedProvider) {
-                        val registeredNow = registryLock.withLock { instances[moduleId] }
-                        if (registeredNow != null) return@withLock registeredNow
-                        factory = registryLock.withLock { factories[moduleId] }
+                        cachedInstances[idx].load()?.let { return@withLock it }
+                        factory = factories[idx]
                     }
                 }
             }
 
             val resolvedFactory = factory ?: return@withLock null
             val created = resolvedFactory()
-            registryLock.withLock {
-                instances[moduleId] = created
-            }
+            cachedInstances[idx].store(created)
             created
         }
     }
 
     fun isLoaded(moduleId: KNodeModuleId): Boolean =
-        registryLock.withLock { instances.containsKey(moduleId) }
+        cachedInstances[moduleId.ordinal].load() != null
 
-    fun isRegistered(moduleId: KNodeModuleId): Boolean =
-        registryLock.withLock { instances.containsKey(moduleId) || factories.containsKey(moduleId) }
+    fun isRegistered(moduleId: KNodeModuleId): Boolean = registryLock.withLock {
+        val idx = moduleId.ordinal
+        cachedInstances[idx].load() != null || factories[idx] != null
+    }
 
-    fun loadedModules(): Set<KNodeModuleId> =
-        registryLock.withLock { instances.keys.toSet() }
+    fun loadedModules(): Set<KNodeModuleId> = registryLock.withLock {
+        buildSet {
+            for (id in KNodeModuleId.entries) {
+                if (cachedInstances[id.ordinal].load() != null) {
+                    add(id)
+                }
+            }
+        }
+    }
 
-    fun registeredModules(): Set<KNodeModuleId> =
-        registryLock.withLock { (instances.keys + factories.keys).toSet() }
+    fun registeredModules(): Set<KNodeModuleId> = registryLock.withLock {
+        buildSet {
+            for (id in KNodeModuleId.entries) {
+                val idx = id.ordinal
+                if (cachedInstances[idx].load() != null || factories[idx] != null) {
+                    add(id)
+                }
+            }
+        }
+    }
 
     fun clear() {
         registryLock.withLock {
-            instances.clear()
-            factories.clear()
+            for (i in KNodeModuleId.entries.indices) {
+                cachedInstances[i].store(null)
+                factories[i] = null
+            }
             dynamicLazyFlag = false
         }
-        KNode.resetSlots()
     }
 }

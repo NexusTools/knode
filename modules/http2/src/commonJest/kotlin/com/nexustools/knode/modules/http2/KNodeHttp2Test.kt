@@ -9,6 +9,7 @@ import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeHttp2Constants
 import com.nexustools.knode.model.KNodeHttp2ServerOptions
+import com.nexustools.knode.model.KNodeHttp2SessionOptions
 import com.nexustools.knode.model.KNodeHttp2Settings
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
@@ -193,6 +194,120 @@ val knodeHttp2Suite = jestSuite("KNodeHttp2") {
 
             expect(connectErr).toBeNotNull()
             expect((closedPingErr as? KNodeException)?.code).toBe("ERR_HTTP2_SESSION_CLOSED")
+        }
+
+        it("http2SessionTracksOutboundFlowControlWindowsAndServerPush") {
+            KNodeModuleRegistry.registerProvider(KNodeHttp2ModuleProvider)
+            if (!KNodeHttp2.isNativeBackend()) return@it
+
+            val payloadSize = 90_000
+            val largePayload = ByteArray(payloadSize) { idx -> ('A'.code + (idx % 26)).toByte() }
+            var serverReceivedSize = -1
+            var pushDisabledErrCode: String? = null
+            var pushedPath: String? = null
+            var pushedBody = ""
+            var mainBody = ""
+            var withPushBody = ""
+            var noPushBody = ""
+            var failure: Throwable? = null
+
+            val server = KNodeHttp2.createServer { stream, headers ->
+                when (headers[":path"]) {
+                    "/upload" -> {
+                        var count = 0
+                        stream.onData { buf -> count += buf.length }
+                        stream.onEnd {
+                            serverReceivedSize = count
+                            stream.respond(mapOf(":status" to "200"))
+                            stream.end(KNodeBuffer.from("len=$count"))
+                        }
+                    }
+                    "/with-push" -> {
+                        stream.pushStream(mapOf(":method" to "GET", ":path" to "/asset.txt")).then { promised ->
+                            promised.respond(mapOf(":status" to "200"))
+                            promised.end(KNodeBuffer.from("pushed-asset"))
+                        }
+                        stream.respond(mapOf(":status" to "200"))
+                        stream.end(KNodeBuffer.from("main-ok"))
+                    }
+                }
+            }
+
+            val loop = KNodeEventLoop()
+            var remaining = 3
+            loop.withCurrent {
+                server.listen(0, "127.0.0.1") {
+                    val port = server.address()!!.port
+                    // 1) Session with enablePush = true: 90KB upload > 65535 initial window + server push
+                    val client = KNodeHttp2.connect("http://127.0.0.1:$port") { sess ->
+                        fun doneOne() {
+                            remaining--
+                            if (remaining == 0) {
+                                sess.close().then { server.close() }
+                            }
+                        }
+
+                        (sess as Http2Session).on("push") { args ->
+                            val pushed = args[0] as Http2Stream
+                            @Suppress("UNCHECKED_CAST")
+                            val hdrs = args[1] as Map<String, String>
+                            pushedPath = hdrs[":path"]
+                            pushed.onData { pushedBody += it.toString() }
+                            pushed.onEnd { doneOne() }
+                        }
+
+                        val up = sess.request(mapOf(":method" to "POST", ":path" to "/upload"), endStream = false)
+                        up.onData { mainBody += it.toString() }
+                        up.onEnd { doneOne() }
+                        up.end(KNodeBuffer.wrap(largePayload))
+
+                        val mainReq = sess.request(mapOf(":method" to "GET", ":path" to "/with-push"), endStream = true)
+                        mainReq.onData { withPushBody += it.toString() }
+                        mainReq.onEnd { doneOne() }
+                    }
+                    client.onError { err -> failure = err; server.close() }
+                }
+                server.onError { err -> failure = err; server.close() }
+            }
+            loop.run()
+
+            // Verify SETTINGS_ENABLE_PUSH = 0 blocks push stream creation cleanly on session
+            val noPushLoop = KNodeEventLoop()
+            val noPushServer = KNodeHttp2.createServer { stream, _ ->
+                try {
+                    stream.pushStream(mapOf(":method" to "GET", ":path" to "/disallowed"))
+                } catch (err: KNodeException) {
+                    pushDisabledErrCode = err.code
+                }
+                stream.respond(mapOf(":status" to "200"))
+                stream.end(KNodeBuffer.from("ok"))
+            }
+            noPushLoop.withCurrent {
+                noPushServer.listen(0, "127.0.0.1") {
+                    val port = noPushServer.address()!!.port
+                    val c2 = KNodeHttp2.connect(
+                        "http://127.0.0.1:$port",
+                        KNodeHttp2SessionOptions(
+                            settings = KNodeHttp2Settings(enablePush = false)
+                        )
+                    ) { sess ->
+                        val r = sess.request(mapOf(":method" to "GET", ":path" to "/"), endStream = true)
+                        r.onData { noPushBody += it.toString() }
+                        r.onEnd { sess.close().then { noPushServer.close() } }
+                    }
+                    c2.onError { err -> failure = err; noPushServer.close() }
+                }
+            }
+            noPushLoop.run()
+
+            failure?.let { throw it }
+            expect(serverReceivedSize).toBe(payloadSize)
+            expect(mainBody).toBe("len=$payloadSize")
+            expect(withPushBody).toBe("main-ok")
+            expect(pushedPath).toBe("/asset.txt")
+            expect(pushedBody).toBe("pushed-asset")
+            expect(pushDisabledErrCode).toBe("ERR_HTTP2_PUSH_DISABLED")
+            expect(noPushBody).toBe("ok")
         }
     }
 }

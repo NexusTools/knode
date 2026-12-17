@@ -11,6 +11,7 @@ import com.nexustools.knode.ftp.common.FtpException
 import com.nexustools.knode.ftp.common.FtpReply
 import com.nexustools.knode.ftp.common.FtpSecurityMode
 import com.nexustools.knode.ftp.common.FtpTransferMode
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
@@ -21,6 +22,9 @@ import kotlinx.coroutines.withTimeout
 
 @JestSuite
 val ftpServerSessionSuite: JestSuiteNode = jestSuite("FtpServerSession") {
+    beforeEach {
+        ensureFtpServerTestRuntime()
+    }
     describe("FTP server verbs, permissions, active/passive modes, and session lifecycle") {
         it("exercises all control verbs, error codes, anonymous login, and server events") {
             val loop = KNodeEventLoop.current()
@@ -172,17 +176,24 @@ val ftpServerSessionSuite: JestSuiteNode = jestSuite("FtpServerSession") {
                     port = 0,
                     security = FtpSecurityMode.EXPLICIT_TLS_REQUIRED,
                     allowActiveMode = false,
-                    idleTimeoutMs = 150L
+                    idleTimeoutMs = 500L
                 ),
                 eventLoop = loop
             )
             val addr = server.listenAwait()
             try {
                 val codec = FtpControlCodec()
-                val sock = KNodeNet.connect(KNodeNetConnectOptions(port = addr.port, host = "127.0.0.1"))
+                val connected = CompletableDeferred<Unit>()
                 val got421 = CompletableDeferred<FtpReply>()
                 val got530 = CompletableDeferred<FtpReply>()
-                sock.onError { }
+                val sock = KNodeNet.connect(KNodeNetConnectOptions(port = addr.port, host = "127.0.0.1")) {
+                    if (!connected.isCompleted) connected.complete(Unit)
+                }
+                sock.onError { err ->
+                    if (!connected.isCompleted) connected.completeExceptionally(err)
+                    if (!got530.isCompleted) got530.completeExceptionally(err)
+                    if (!got421.isCompleted) got421.completeExceptionally(err)
+                }
                 sock.onData { buf ->
                     codec.feed(buf)
                     for (r in codec.drainReplies()) {
@@ -190,8 +201,6 @@ val ftpServerSessionSuite: JestSuiteNode = jestSuite("FtpServerSession") {
                         if (r.code == 421 && !got421.isCompleted) got421.complete(r)
                     }
                 }
-                val connected = CompletableDeferred<Unit>()
-                sock.onConnect { connected.complete(Unit) }
                 withTimeout(5_000L) { connected.await() }
 
                 // Sending USER without AUTH TLS must return 530 on EXPLICIT_TLS_REQUIRED

@@ -65,14 +65,9 @@ object BinaryObjectCodec {
 
         return when (value) {
             is Boolean -> BinaryValue.ofBoolean(value)
-            is Byte -> BinaryValue.ofInt8(value)
-            is Short -> BinaryValue.ofInt16(value)
-            is Int -> BinaryValue.ofInt32(value)
             is Long -> BinaryValue.ofInt64(value)
             is ULong -> BinaryValue.ofUInt64(value)
-            is Float -> BinaryValue.ofFloat32(value)
-            is Double -> BinaryValue.ofFloat64(value)
-            is Number -> BinaryValue.ofNumber(value)
+            is Number -> classifyNumberToBinaryValue(value)
             is Char -> BinaryValue.ofString(value.toString())
             is CharSequence -> BinaryValue.ofString(value.toString())
             is Enum<*> -> BinaryValue.ofString(value.name)
@@ -136,22 +131,14 @@ object BinaryObjectCodec {
 
         val adapter = lock.withLock { typeAdapters[targetClass] as? BinaryTypeAdapter<T> }
         if (adapter != null) {
-            return try {
-                adapter.fromValue(value)
-            } catch (_: Throwable) {
-                defaultValue
-            }
+            return adapter.fromValue(value)
         }
 
         val factory = lock.withLock {
             objectFactories[targetClass] as? ((Map<String, BinaryValue>) -> T)
         }
         if (factory != null && (value.isObject || value.isMap)) {
-            return try {
-                factory(value.mapEntries)
-            } catch (_: Throwable) {
-                defaultValue
-            }
+            return factory(value.mapEntries)
         }
 
         val result: Any? = when (targetClass) {
@@ -245,6 +232,9 @@ object BinaryObjectCodec {
                 else -> defaultValue
             }
             else -> {
+                val codecDecoded = BinaryCodecRegistry.decode(targetClass, value)
+                if (codecDecoded != null) return codecDecoded
+
                 if (value.isString) {
                     val resolved = BinaryObjectReflector.resolveEnumConstant(
                         targetClass = targetClass,
@@ -255,8 +245,6 @@ object BinaryObjectCodec {
                 }
 
                 if (value.isObject || value.isMap) {
-                    val codecDecoded = BinaryCodecRegistry.decode(targetClass, value)
-                    if (codecDecoded != null) return codecDecoded
                     if (defaultValue is BinarySerializableObject) {
                         val constructed = defaultValue.fromBinaryFields(value.mapEntries)
                         if (constructed != null && targetClass.isInstance(constructed)) {
@@ -297,7 +285,7 @@ object BinaryObjectCodec {
     ): T? {
         val parsed = try {
             jsonToValue(json)
-        } catch (_: Throwable) {
+        } catch (_: IllegalArgumentException) {
             return defaultValue
         }
         return fromValue(parsed, targetClass, defaultValue)

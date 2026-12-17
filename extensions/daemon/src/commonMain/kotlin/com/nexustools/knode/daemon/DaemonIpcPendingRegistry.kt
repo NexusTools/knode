@@ -34,7 +34,7 @@ internal class DaemonIpcPendingRegistry(
 
     fun failAllPending(reason: String) {
         val entries = lock.withLock {
-            val copy = pendingReplies.entries.toList()
+            val copy = pendingReplies.entries.map { it.key to it.value }
             pendingReplies.clear()
             copy
         }

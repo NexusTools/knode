@@ -167,9 +167,9 @@ internal object SchemaColorUtil {
         val s = raw.trim().lowercase()
         val deg = when {
             s.endsWith("deg") -> s.removeSuffix("deg").trim().toFloatOrNull()
+            s.endsWith("grad") -> s.removeSuffix("grad").trim().toFloatOrNull()?.let { it * 0.9f }
             s.endsWith("rad") -> s.removeSuffix("rad").trim().toFloatOrNull()?.let { it * 57.29578f }
             s.endsWith("turn") -> s.removeSuffix("turn").trim().toFloatOrNull()?.let { it * 360f }
-            s.endsWith("grad") -> s.removeSuffix("grad").trim().toFloatOrNull()?.let { it * 0.9f }
             else -> s.toFloatOrNull()
         } ?: return null
         var norm = deg % 360f

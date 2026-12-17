@@ -1,10 +1,12 @@
 package com.nexustools.knode.modules.fs
 
+import com.nexustools.knode.api.KNodeFsWatcher
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.exception.KNodeSystemException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.loop.KNodeTimerHandle
 import com.nexustools.knode.model.KNodeFsRmOptions
 import com.nexustools.knode.model.KNodeFsWatchEvent
 import com.nexustools.knode.model.KNodeFsWatchOptions
@@ -82,24 +84,48 @@ val jvmFsDeepSuite = jestSuite("JvmFsDeep") {
                 val events = mutableListOf<KNodeFsWatchEvent>()
                 val loop = KNodeEventLoop()
                 loop.withCurrent {
-                    val watcher = KNodeFs.watch(workDir, KNodeFsWatchOptions(recursive = true)) { ev ->
-                        events.add(ev)
-                    }
-                    try {
-                        loop.setTimeout(100L) {
-                            KNodeFs.writeTextFileSync(subFile, "created")
-                        }
-                        loop.setTimeout(250L) {
-                            KNodeFs.appendFileSync(subFile, KNodeBuffer.from("-modified"))
-                        }
-                        loop.setTimeout(400L) {
+                    var appended = false
+                    var unlinked = false
+                    lateinit var watcher: KNodeFsWatcher
+                    lateinit var safetyTimer: KNodeTimerHandle
+                    var followUpCloseTimer: KNodeTimerHandle? = null
+                    fun finishWatch() {
+                        safetyTimer.cancel()
+                        followUpCloseTimer?.cancel()
+                        if (Files.exists(Paths.get(subFile))) {
                             KNodeFs.unlinkSync(subFile)
                         }
-                        loop.setTimeout(1200L) {
-                            watcher.close()
+                        watcher.close()
+                    }
+                    watcher = KNodeFs.watch(workDir, KNodeFsWatchOptions(recursive = true)) { ev ->
+                        events.add(ev)
+                        if (appended && !unlinked && Files.exists(Paths.get(subFile))) {
+                            unlinked = true
+                            KNodeFs.unlinkSync(subFile)
+                            if (followUpCloseTimer == null) {
+                                followUpCloseTimer = loop.setTimeout(250L) {
+                                    finishWatch()
+                                }
+                            }
+                        } else if (unlinked && events.size >= 2) {
+                            finishWatch()
+                        }
+                    }
+                    try {
+                        safetyTimer = loop.setTimeout(6_000L) {
+                            finishWatch()
+                        }
+                        loop.setTimeout(50L) {
+                            KNodeFs.writeTextFileSync(subFile, "created")
+                        }
+                        loop.setTimeout(100L) {
+                            KNodeFs.appendFileSync(subFile, KNodeBuffer.from("-modified"))
+                            appended = true
                         }
                         loop.run()
                     } finally {
+                        safetyTimer.cancel()
+                        followUpCloseTimer?.cancel()
                         watcher.close()
                     }
                 }
@@ -112,7 +138,7 @@ val jvmFsDeepSuite = jestSuite("JvmFsDeep") {
 
         it("jvmFsBackendErrorBranchesFdOpsSingleFileWatchAndExceptionMappingWork") {
             val workDir = KNodeFs.mkdtempSync(KNodePath.join(KNodeOs.tmpdir(), "knode-jvm-fs-deep2-${KNodeProcess.pid}-"))
-            val backend = JvmFsBackend()
+            val backend = PlatformFs
             try {
                 val missing = KNodePath.join(workDir, "missing.txt")
                 val dir = KNodePath.join(workDir, "sub")
@@ -230,6 +256,16 @@ val jvmFsDeepSuite = jestSuite("JvmFsDeep") {
                 }
                 dynLoop.run()
 
+                // Watch session close is idempotent without surfacing late watchService close errors
+                val session = backend.startWatch(
+                    dynRoot,
+                    KNodeFsWatchOptions(),
+                    onEvent = { },
+                    onError = { }
+                )
+                session.close()
+                session.close()
+
                 // JvmCommonFsSupport helpers & mapIoException branches
                 expect(JvmCommonFsSupport.joinPath("", "child")).toBe("child")
                 expect(JvmCommonFsSupport.joinPath("parent", "")).toBe("parent")
@@ -248,6 +284,81 @@ val jvmFsDeepSuite = jestSuite("JvmFsDeep") {
                 expect(JvmCommonFsSupport.mapIoException("s", IOException("Directory not empty")).code).toBe("ENOTEMPTY")
                 expect(JvmCommonFsSupport.mapIoException("s", IOException("Permission denied")).code).toBe("EACCES")
                 expect(JvmCommonFsSupport.mapIoException("s", IOException("unexpected disk failure")).code).toBe("EIO")
+            } finally {
+                KNodeFs.rmSync(workDir, KNodeFsRmOptions(recursive = true, force = true))
+            }
+        }
+
+        it("jvmBackendCoversErrorBranchesChownChmodTruncateAndWatchedDirDeletion") {
+            val workDir = KNodeFs.mkdtempSync(KNodePath.join(KNodeOs.tmpdir(), "knode-jvm-fs-err-${KNodeProcess.pid}-"))
+            try {
+                val missing = KNodePath.join(workDir, "missing.txt")
+                val regFile = KNodePath.join(workDir, "reg.txt")
+                val subDir = KNodePath.join(workDir, "sub")
+                val nested = KNodePath.join(subDir, "inside.txt")
+                PlatformFs.writeFileSync(regFile, "abc".encodeToByteArray(), 0x1A4)
+                PlatformFs.mkdirSync(subDir, 0x1ED)
+                PlatformFs.writeFileSync(nested, "inside".encodeToByteArray(), 0x1A4)
+
+                expect(captureJvmFsCode { PlatformFs.readFileSync(missing) }).toBe("ENOENT")
+                expect(captureJvmFsCode { PlatformFs.writeFileSync(subDir, "x".encodeToByteArray(), 0x1A4) }).toBeNotNull()
+                expect(captureJvmFsCode { PlatformFs.appendFileSync(subDir, "x".encodeToByteArray()) }).toBeNotNull()
+                expect(captureJvmFsCode { PlatformFs.mkdirSync(KNodePath.join(missing, "deep"), 0x1ED) }).toBe("ENOENT")
+                expect(PlatformFs.createTempDirectorySync(subDir)).toBe(false)
+                expect(captureJvmFsCode { PlatformFs.createTempDirectorySync(KNodePath.join(missing, "tmp")) }).toBe("ENOENT")
+
+                // accessSync R_OK / W_OK / X_OK + chmodSync + chownSync
+                PlatformFs.chmodSync(regFile, 0x100) // read-only owner, no W/X
+                expect(captureJvmFsCode { PlatformFs.accessSync(regFile, com.nexustools.knode.model.KNodeFsConstants.W_OK) }).toBe("EACCES")
+                expect(captureJvmFsCode { PlatformFs.accessSync(regFile, com.nexustools.knode.model.KNodeFsConstants.X_OK) }).toBe("EACCES")
+                PlatformFs.chmodSync(regFile, 0x1E4) // restore RWX owner
+                PlatformFs.accessSync(regFile, com.nexustools.knode.model.KNodeFsConstants.W_OK or com.nexustools.knode.model.KNodeFsConstants.X_OK)
+                expect(captureJvmFsCode { PlatformFs.chmodSync(missing, 0x1A4) }).toBe("ENOENT")
+                expect(captureJvmFsCode { PlatformFs.chownSync(missing, 0, 0) }).toBe("ENOENT")
+                PlatformFs.chownSync(regFile, -1, -1)
+                // Invalid numeric principal fails UserPrincipalLookupService on POSIX or succeeds on Windows NTFS
+                try {
+                    PlatformFs.chownSync(regFile, 999999999, -1)
+                } catch (_: KNodeSystemException) {
+                    // expected on POSIX when principal 999999999 is missing
+                }
+
+                // rmdirSync / unlinkSync / renameSync / copyFileSync / realpathSync / truncatePathSync errors
+                expect(captureJvmFsCode { PlatformFs.rmdirSync(missing) }).toBe("ENOENT")
+                expect(captureJvmFsCode { PlatformFs.rmdirSync(regFile) }).toBe("ENOTDIR")
+                expect(captureJvmFsCode { PlatformFs.rmdirSync(subDir) }).toBe("ENOTEMPTY")
+                expect(captureJvmFsCode { PlatformFs.unlinkSync(missing) }).toBe("ENOENT")
+                expect(captureJvmFsCode { PlatformFs.unlinkSync(subDir) }).toBe("EPERM")
+                expect(captureJvmFsCode { PlatformFs.renameSync(missing, regFile) }).toBe("ENOENT")
+                expect(captureJvmFsCode { PlatformFs.copyFileSync(missing, regFile, false) }).toBe("ENOENT")
+                expect(captureJvmFsCode { PlatformFs.realpathSync(missing) }).toBe("ENOENT")
+                expect(captureJvmFsCode { PlatformFs.truncatePathSync(missing, 5L) }).toBe("ENOENT")
+                PlatformFs.truncatePathSync(regFile, 12L)
+                expect(PlatformFs.statSync(regFile).size).toBe(12L)
+                PlatformFs.truncatePathSync(regFile, 2L)
+                expect(PlatformFs.statSync(regFile).size).toBe(2L)
+
+                // startWatch on missing path + deleting watched dir causes watch loop key.reset() termination
+                expect(captureJvmFsCode {
+                    PlatformFs.startWatch(missing, KNodeFsWatchOptions(), onEvent = { }, onError = { })
+                }).toBe("ENOENT")
+                PlatformFs.sleepMsSync(5L)
+                expect(PlatformFs.joinPath("a", "b").isNotEmpty()).toBe(true)
+                expect(PlatformFs.parentDirectory(regFile)).toBe(Paths.get(regFile).parent.toString())
+
+                val tempWatchDir = KNodePath.join(workDir, "vanishing-watch")
+                PlatformFs.mkdirSync(tempWatchDir, 0x1ED)
+                val vanishLoop = KNodeEventLoop()
+                vanishLoop.nextTick {
+                    val watcher = KNodeFs.watch(tempWatchDir) { }
+                    vanishLoop.setTimeout(80L) {
+                        PlatformFs.rmdirSync(tempWatchDir)
+                    }
+                    vanishLoop.setTimeout(350L) {
+                        watcher.close()
+                    }
+                }
+                vanishLoop.run()
             } finally {
                 KNodeFs.rmSync(workDir, KNodeFsRmOptions(recursive = true, force = true))
             }

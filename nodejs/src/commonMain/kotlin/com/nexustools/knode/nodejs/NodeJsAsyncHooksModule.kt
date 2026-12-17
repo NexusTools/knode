@@ -5,90 +5,68 @@ package com.nexustools.knode.nodejs
 import com.nexustools.knode.api.KNodeAsyncHook
 import com.nexustools.knode.api.KNodeAsyncHooksModule
 import com.nexustools.knode.api.KNodeAsyncLocalStorage
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.model.KNodeAsyncHookCallbacks
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:async_hooks`.
  */
 class NodeJsAsyncHooksModule : KNodeAsyncHooksModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:async_hooks")
-    }
+    private var cached: NodeAsyncHooksExternal? = null
+
+    private inline fun raw(): NodeAsyncHooksExternal =
+        cached ?: loadNodeBuiltin<NodeAsyncHooksExternal>("node:async_hooks").also { cached = it }
 
     override fun executionAsyncId(): Long =
-        NodeJsModuleBridge.asDouble(NodeJsModuleBridge.call0(rawModule, "executionAsyncId"))?.toLong() ?: 0L
+        raw().executionAsyncId().toLong()
 
     override fun triggerAsyncId(): Long =
-        NodeJsModuleBridge.asDouble(NodeJsModuleBridge.call0(rawModule, "triggerAsyncId"))?.toLong() ?: 0L
+        raw().triggerAsyncId().toLong()
 
     override fun executionAsyncResource(): Any? =
-        NodeJsModuleBridge.call0(rawModule, "executionAsyncResource")
+        raw().executionAsyncResource()
 
     override fun createHook(callbacks: KNodeAsyncHookCallbacks): KNodeAsyncHook {
-        val opts = NodeJsModuleBridge.newObject()
+        val opts = newJsObjectAs<NodeAsyncHookCallbacksExternal>()
         callbacks.init?.let { cb ->
-            NodeJsModuleBridge.setProp(
-                opts,
-                "init",
-                NodeJsModuleBridge.fn4 { asyncId, type, triggerAsyncId, resource ->
-                    cb(
-                        NodeJsModuleBridge.asDouble(asyncId)?.toLong() ?: 0L,
-                        NodeJsModuleBridge.asString(type) ?: "",
-                        NodeJsModuleBridge.asDouble(triggerAsyncId)?.toLong() ?: 0L,
-                        resource
-                    )
-                }
-            )
+            opts.init = jsFn4 { asyncId, type, triggerAsyncId, resource ->
+                cb(
+                    jsAsDouble(asyncId)?.toLong() ?: 0L,
+                    jsAsString(type) ?: "",
+                    jsAsDouble(triggerAsyncId)?.toLong() ?: 0L,
+                    resource
+                )
+            }
         }
         callbacks.before?.let { cb ->
-            NodeJsModuleBridge.setProp(
-                opts,
-                "before",
-                NodeJsModuleBridge.fn1 { asyncId -> cb(NodeJsModuleBridge.asDouble(asyncId)?.toLong() ?: 0L) }
-            )
+            opts.before = jsFn1 { asyncId -> cb(jsAsDouble(asyncId)?.toLong() ?: 0L) }
         }
         callbacks.after?.let { cb ->
-            NodeJsModuleBridge.setProp(
-                opts,
-                "after",
-                NodeJsModuleBridge.fn1 { asyncId -> cb(NodeJsModuleBridge.asDouble(asyncId)?.toLong() ?: 0L) }
-            )
+            opts.after = jsFn1 { asyncId -> cb(jsAsDouble(asyncId)?.toLong() ?: 0L) }
         }
         callbacks.destroy?.let { cb ->
-            NodeJsModuleBridge.setProp(
-                opts,
-                "destroy",
-                NodeJsModuleBridge.fn1 { asyncId -> cb(NodeJsModuleBridge.asDouble(asyncId)?.toLong() ?: 0L) }
-            )
+            opts.destroy = jsFn1 { asyncId -> cb(jsAsDouble(asyncId)?.toLong() ?: 0L) }
         }
         callbacks.promiseResolve?.let { cb ->
-            NodeJsModuleBridge.setProp(
-                opts,
-                "promiseResolve",
-                NodeJsModuleBridge.fn1 { asyncId -> cb(NodeJsModuleBridge.asDouble(asyncId)?.toLong() ?: 0L) }
-            )
+            opts.promiseResolve = jsFn1 { asyncId -> cb(jsAsDouble(asyncId)?.toLong() ?: 0L) }
         }
-        val rawHook = NodeJsModuleBridge.call1(rawModule, "createHook", opts)!!
-        return NativeAsyncHook(rawHook)
+        return NativeAsyncHook(raw().createHook(opts))
     }
 
-    override fun <T> createAsyncLocalStorage(): KNodeAsyncLocalStorage<T> {
-        val rawAls = NodeJsModuleBridge.construct0(rawModule, "AsyncLocalStorage")
-        return NativeAsyncLocalStorage(rawAls)
-    }
+    override fun <T> createAsyncLocalStorage(): KNodeAsyncLocalStorage<T> =
+        NativeAsyncLocalStorage(castJsAny(jsConstruct0(raw().AsyncLocalStorage)))
 
-    private class NativeAsyncHook(private val raw: JsAny) : KNodeAsyncHook {
+    private class NativeAsyncHook(private val raw: NodeAsyncHookExternal) : KNodeAsyncHook {
         override var isDisposed: Boolean = false
 
         override fun enable(): KNodeAsyncHook {
-            NodeJsModuleBridge.call0(raw, "enable")
+            raw.enable()
             return this
         }
 
         override fun disable(): KNodeAsyncHook {
-            NodeJsModuleBridge.call0(raw, "disable")
+            raw.disable()
             return this
         }
 
@@ -100,63 +78,58 @@ class NodeJsAsyncHooksModule : KNodeAsyncHooksModule {
         }
     }
 
-    private class NativeAsyncLocalStorage<T>(private val raw: JsAny) : KNodeAsyncLocalStorage<T> {
-        private var nextToken = 1
-        private val storeValues = mutableMapOf<Int, T>()
+    private class NativeAsyncLocalStorage<T>(private val raw: NodeAsyncLocalStorageExternal) : KNodeAsyncLocalStorage<T> {
+        private class StoreBox<T>(val value: T)
 
         override fun <R> run(store: T, callback: () -> R): R {
-            val token = nextToken++
-            storeValues[token] = store
             var result: R? = null
             var hasResult = false
-            try {
-                NodeJsModuleBridge.call2(
-                    raw,
-                    "run",
-                    NodeJsModuleBridge.fromInt(token),
-                    NodeJsModuleBridge.fn0 {
-                        result = callback()
-                        hasResult = true
-                    }
-                )
-            } finally {
-                storeValues.remove(token)
-            }
-            @Suppress("UNCHECKED_CAST")
-            if (hasResult) return result as R
-            throw IllegalStateException("AsyncLocalStorage.run callback did not complete")
-        }
-
-        override fun <R> exit(callback: () -> R): R {
-            var result: R? = null
-            var hasResult = false
-            NodeJsModuleBridge.call1(
-                raw,
-                "exit",
-                NodeJsModuleBridge.fn0 {
+            val boxRef = toOpaqueKotlinRef(StoreBox(store))
+            raw.run(
+                boxRef,
+                jsFn0 {
                     result = callback()
                     hasResult = true
                 }
             )
             @Suppress("UNCHECKED_CAST")
             if (hasResult) return result as R
-            throw IllegalStateException("AsyncLocalStorage.exit callback did not complete")
+            throw KNodeException(
+                message = "AsyncLocalStorage.run callback did not complete",
+                code = "ERR_ASYNC_HOOKS_INTERNAL"
+            )
+        }
+
+        override fun <R> exit(callback: () -> R): R {
+            var result: R? = null
+            var hasResult = false
+            raw.exit(
+                jsFn0 {
+                    result = callback()
+                    hasResult = true
+                }
+            )
+            @Suppress("UNCHECKED_CAST")
+            if (hasResult) return result as R
+            throw KNodeException(
+                message = "AsyncLocalStorage.exit callback did not complete",
+                code = "ERR_ASYNC_HOOKS_INTERNAL"
+            )
         }
 
         override fun getStore(): T? {
-            val token = NodeJsModuleBridge.asInt(NodeJsModuleBridge.call0(raw, "getStore")) ?: return null
-            return storeValues[token]
+            val ref = raw.getStore() ?: return null
+            @Suppress("UNCHECKED_CAST")
+            val box = fromOpaqueKotlinRef(ref) as? StoreBox<T> ?: return null
+            return box.value
         }
 
         override fun enterWith(store: T) {
-            val token = nextToken++
-            storeValues[token] = store
-            NodeJsModuleBridge.call1(raw, "enterWith", NodeJsModuleBridge.fromInt(token))
+            raw.enterWith(toOpaqueKotlinRef(StoreBox(store)))
         }
 
         override fun disable() {
-            NodeJsModuleBridge.call0(raw, "disable")
-            storeValues.clear()
+            raw.disable()
         }
     }
 }

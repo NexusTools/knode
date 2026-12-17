@@ -6,6 +6,7 @@ import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.events.KNodeAbortController
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.exception.KNodeModuleNotEnabledException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
@@ -30,40 +31,50 @@ val knodeNetSuite = jestSuite("KNodeNet") {
         KNodeModuleRegistry.registerProvider(KNodeNetModuleProvider)
         expect(KNode.net).toBe(KNodeNet)
         expect(KNodeModuleRegistry.getOrLoad(KNodeModuleId.NET)).toBe(KNodeNet)
-        expect(KNodeNet.isIP("127.0.0.1")).toBe(4)
-        expect(KNodeNet.isIP("::1")).toBe(6)
-        expect(KNodeNet.isIP("2001:db8::1")).toBe(6)
-        expect(KNodeNet.isIP("::ffff:127.0.0.1")).toBe(6)
-        expect(KNodeNet.isIP("fe80::1%eth0")).toBe(6)
-        expect(KNodeNet.isIP("999.999.999.999")).toBe(0)
-        expect(KNodeNet.isIP("01.02.03.04")).toBe(0)
-        expect(KNodeNet.isIP("1::2::3")).toBe(0)
-        expect(KNodeNet.isIP("fe80::1%")).toBe(0)
-        expect(KNodeNet.isIP("")).toBe(0)
+        expect(IpAddressValidator.isIP("127.0.0.1")).toBe(4)
+        expect(IpAddressValidator.isIP("::1")).toBe(6)
+        expect(IpAddressValidator.isIP("2001:db8::1")).toBe(6)
+        expect(IpAddressValidator.isIP("::ffff:127.0.0.1")).toBe(6)
+        expect(IpAddressValidator.isIP("fe80::1%eth0")).toBe(6)
+        expect(IpAddressValidator.isIP("999.999.999.999")).toBe(0)
+        expect(IpAddressValidator.isIP("01.02.03.04")).toBe(0)
+        expect(IpAddressValidator.isIP("1::2::3")).toBe(0)
+        expect(IpAddressValidator.isIP("fe80::1%")).toBe(0)
+        expect(IpAddressValidator.isIP("")).toBe(0)
+        expect(IpAddressValidator.isIPv4("192.168.1.1")).toBe(true)
+        expect(IpAddressValidator.isIPv4("::1")).toBe(false)
+        expect(IpAddressValidator.isIPv6("fe80::1")).toBe(true)
+        expect(IpAddressValidator.isIPv6("127.0.0.1")).toBe(false)
+
+        val ip4 = try {
+            KNodeNet.isIP("127.0.0.1")
+        } catch (_: KNodeUnsupportedCapabilityException) {
+            return@it
+        }
+        expect(ip4).toBe(4)
         expect(KNodeNet.isIPv4("192.168.1.1")).toBe(true)
-        expect(KNodeNet.isIPv4("::1")).toBe(false)
         expect(KNodeNet.isIPv6("fe80::1")).toBe(true)
-        expect(KNodeNet.isIPv6("127.0.0.1")).toBe(false)
     }
 
     it("TCP server and socket round-trip with options and metadata") {
-        if (KNodeNet.resolveBackend() == null) {
-            expect { KNodeNet.createServer() }.toThrow(KNodeModuleNotEnabledException::class)
-            expect { KNodeNet.connect(12345, "127.0.0.1") }.toThrow(KNodeModuleNotEnabledException::class)
-            return@it
-        }
         var echoed = ""
         var remoteAddr: String? = null
         var localPort: Int? = null
         var serverConnCount = -1
         val done = CompletableDeferred<Unit>()
         lateinit var server: com.nexustools.knode.api.KNodeNetServer
-        server = KNodeNet.createServer { conn ->
-            server.getConnections().then { cnt -> serverConnCount = cnt }
-            conn.onData { buf ->
-                conn.write("echo:" + buf.toString())
-                conn.end()
+        server = try {
+            KNodeNet.createServer { conn ->
+                server.getConnections().then { cnt -> serverConnCount = cnt }
+                conn.onData { buf ->
+                    conn.write("echo:" + buf.toString())
+                    conn.end()
+                }
             }
+        } catch (err: KNodeModuleNotEnabledException) {
+            expect(err.moduleId).toBe(KNodeModuleId.NET)
+            expect { KNodeNet.connect(12345, "127.0.0.1") }.toThrow(KNodeModuleNotEnabledException::class)
+            return@it
         }
         server.onError { err ->
             if (!done.isCompleted) done.completeExceptionally(err)
@@ -107,10 +118,13 @@ val knodeNetSuite = jestSuite("KNodeNet") {
     }
 
     it("Socket supports pause/resume, timeout, allowHalfOpen, and lookup on localhost") {
-        if (KNodeNet.resolveBackend() == null) {
-            expect { KNodeNet.createServer() }.toThrow(KNodeModuleNotEnabledException::class)
+        val probe = try {
+            KNodeNet.createServer()
+        } catch (err: KNodeModuleNotEnabledException) {
+            expect(err.moduleId).toBe(KNodeModuleId.NET)
             return@it
         }
+        probe.dispose()
         val (received, lookupHost, timedOut) = withTimeout(15_000L) {
             CoroutineScope(Dispatchers.Default).async {
                 val prev = KNodeEventLoop.setCurrent(KNodeEventLoop.default)
@@ -163,10 +177,13 @@ val knodeNetSuite = jestSuite("KNodeNet") {
     }
 
     it("Server maxConnections and AbortSignal close server cleanly") {
-        if (KNodeNet.resolveBackend() == null) {
-            expect { KNodeNet.createServer() }.toThrow(KNodeModuleNotEnabledException::class)
+        val probe = try {
+            KNodeNet.createServer()
+        } catch (err: KNodeModuleNotEnabledException) {
+            expect(err.moduleId).toBe(KNodeModuleId.NET)
             return@it
         }
+        probe.dispose()
         val (acceptedCount, abortedClosed) = withTimeout(15_000L) {
             CoroutineScope(Dispatchers.Default).async {
                 val prev = KNodeEventLoop.setCurrent(KNodeEventLoop.default)
@@ -214,11 +231,14 @@ val knodeNetSuite = jestSuite("KNodeNet") {
     }
 
     it("TCP loopback echo completes in Dispatchers.Default coroutine on KNodeEventLoop.default without manual loop.run()") {
-        if (KNodeNet.resolveBackend() == null) {
-            expect { KNodeNet.createServer() }.toThrow(KNodeModuleNotEnabledException::class)
+        val probe = try {
+            KNodeNet.createServer()
+        } catch (err: KNodeModuleNotEnabledException) {
+            expect(err.moduleId).toBe(KNodeModuleId.NET)
             expect { KNodeNet.connect(12345, "127.0.0.1") }.toThrow(KNodeModuleNotEnabledException::class)
             return@it
         }
+        probe.dispose()
         val echoed = withTimeout(15_000L) {
             CoroutineScope(Dispatchers.Default).async {
                 val prev = KNodeEventLoop.setCurrent(KNodeEventLoop.default)
@@ -241,18 +261,20 @@ val knodeNetSuite = jestSuite("KNodeNet") {
 
                     val received = StringBuilder()
                     val finished = CompletableDeferred<String>()
-                    val client = KNodeNet.connect(KNodeNetConnectOptions(port = port, host = "127.0.0.1"))
-                    client.onError { err ->
-                        if (!finished.isCompleted) finished.completeExceptionally(err)
-                    }
-                    client.onConnect {
-                        client.write("coroutine-ping", KNodeBufferEncoding.UTF8)
-                    }
-                    client.onData { buf ->
-                        received.append(buf.toString())
-                    }
-                    client.onEnd {
-                        if (!finished.isCompleted) finished.complete(received.toString())
+                    KNodeEventLoop.default.enqueuePendingCallback {
+                        val client = KNodeNet.connect(KNodeNetConnectOptions(port = port, host = "127.0.0.1"))
+                        client.onError { err ->
+                            if (!finished.isCompleted) finished.completeExceptionally(err)
+                        }
+                        client.onConnect {
+                            client.write("coroutine-ping", KNodeBufferEncoding.UTF8)
+                        }
+                        client.onData { buf ->
+                            received.append(buf.toString())
+                        }
+                        client.onEnd {
+                            if (!finished.isCompleted) finished.complete(received.toString())
+                        }
                     }
                     finished.await()
                 } finally {
@@ -266,11 +288,14 @@ val knodeNetSuite = jestSuite("KNodeNet") {
     }
 
     it("connection refused emits error promptly without manual loop.run()") {
-        if (KNodeNet.resolveBackend() == null) {
-            expect { KNodeNet.createServer() }.toThrow(KNodeModuleNotEnabledException::class)
+        val probe0 = try {
+            KNodeNet.createServer()
+        } catch (err: KNodeModuleNotEnabledException) {
+            expect(err.moduleId).toBe(KNodeModuleId.NET)
             expect { KNodeNet.connect(12345, "127.0.0.1") }.toThrow(KNodeModuleNotEnabledException::class)
             return@it
         }
+        probe0.dispose()
         val error = withTimeout(15_000L) {
             CoroutineScope(Dispatchers.Default).async {
                 val prev = KNodeEventLoop.setCurrent(KNodeEventLoop.default)
@@ -284,13 +309,15 @@ val knodeNetSuite = jestSuite("KNodeNet") {
                     probe.close().await()
 
                     val errDeferred = CompletableDeferred<Throwable>()
-                    val client = KNodeNet.connect(KNodeNetConnectOptions(port = unusedPort, host = "127.0.0.1"))
-                    client.onError { err ->
-                        if (!errDeferred.isCompleted) errDeferred.complete(err)
-                    }
-                    client.onConnect {
-                        if (!errDeferred.isCompleted) {
-                            errDeferred.completeExceptionally(IllegalStateException("Unexpectedly connected to closed port $unusedPort"))
+                    KNodeEventLoop.default.enqueuePendingCallback {
+                        val client = KNodeNet.connect(KNodeNetConnectOptions(port = unusedPort, host = "127.0.0.1"))
+                        client.onError { err ->
+                            if (!errDeferred.isCompleted) errDeferred.complete(err)
+                        }
+                        client.onConnect {
+                            if (!errDeferred.isCompleted) {
+                                errDeferred.completeExceptionally(IllegalStateException("Unexpectedly connected to closed port $unusedPort"))
+                            }
                         }
                     }
                     errDeferred.await()
@@ -304,10 +331,13 @@ val knodeNetSuite = jestSuite("KNodeNet") {
     }
 
     it("Socket and Server metadata, options, localAddress, ref/unref, createConnection, and error paths work") {
-        if (KNodeNet.resolveBackend() == null) {
-            expect { KNodeNet.createServer() }.toThrow(KNodeModuleNotEnabledException::class)
+        val probe0 = try {
+            KNodeNet.createServer()
+        } catch (err: KNodeModuleNotEnabledException) {
+            expect(err.moduleId).toBe(KNodeModuleId.NET)
             return@it
         }
+        probe0.dispose()
         val (connInfo, writeAfterDestroyOk, conflictErr, lookupErrSeen) = withTimeout(15_000L) {
             CoroutineScope(Dispatchers.Default).async {
                 val prev = KNodeEventLoop.setCurrent(KNodeEventLoop.default)
@@ -398,18 +428,25 @@ val knodeNetSuite = jestSuite("KNodeNet") {
                         err is KNodeException && err.code == "ERR_STREAM_DESTROYED"
                     }
 
-                    // Lookup error on invalid hostname (attach listeners before connect to avoid races)
-                    val badHostClient = Socket().attachBackend(KNodeNet.resolveBackend()!!)
-                    val lookupFailed = CompletableDeferred<Throwable>()
-                    badHostClient.onLookup { err, _, _, _ ->
-                        if (err != null && !lookupFailed.isCompleted) lookupFailed.complete(err)
+                    // Lookup error on invalid hostname (attach listeners on a paused loop to avoid races)
+                    var badHostErr: Throwable? = null
+                    val lookupErrLoop = KNodeEventLoop()
+                    val prevLookupLoop = KNodeEventLoop.setCurrent(lookupErrLoop)
+                    try {
+                        lookupErrLoop.withCurrent {
+                            val badHostClient = KNodeNet.connect(KNodeNetConnectOptions(port = 80, host = "nonexistent.invalid"))
+                            badHostClient.onLookup { err, _, _, _ ->
+                                if (err != null && badHostErr == null) badHostErr = err
+                            }
+                            badHostClient.onError { err ->
+                                if (badHostErr == null) badHostErr = err
+                            }
+                        }
+                        lookupErrLoop.run()
+                    } finally {
+                        KNodeEventLoop.setCurrent(prevLookupLoop)
                     }
-                    badHostClient.onError { err ->
-                        if (!lookupFailed.isCompleted) lookupFailed.complete(err)
-                    }
-                    badHostClient.connect(KNodeNetConnectOptions(port = 80, host = "nonexistent.invalid.local"))
-                    val badHostErr = lookupFailed.await()
-                    badHostClient.destroy()
+                    val resolvedBadHostErr = badHostErr ?: error("Expected lookup error for invalid hostname")
 
                     // Verify createConnection(port, host, listener) helper overload on KNodeNet;
                     // register onData/onEnd inside the connect listener before writing so no echo is missed.
@@ -433,7 +470,7 @@ val knodeNetSuite = jestSuite("KNodeNet") {
                         meta + listOf(echoOut.toString()),
                         writeRejectedAfterDestroy,
                         conflict,
-                        badHostErr
+                        resolvedBadHostErr
                     )
                 } finally {
                     server.close().await()

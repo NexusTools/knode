@@ -3,6 +3,7 @@ package com.nexustools.knode.modules.zlib
 import com.nexustools.knode.KNode
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.exception.KNodeModuleNotEnabledException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
@@ -34,11 +35,15 @@ val knodeZlibSuite = jestSuite("KNodeZlib") {
             val raw = KNodeZlib.deflateRawSync(sample)
             expect(KNodeZlib.inflateRawSync(raw).toString()).toBe(sample.toString())
 
-            val br = KNodeZlib.brotliCompressSync(sample)
-            expect(KNodeZlib.brotliDecompressSync(br).toString()).toBe(sample.toString())
+            try {
+                val br = KNodeZlib.brotliCompressSync(sample)
+                expect(KNodeZlib.brotliDecompressSync(br).toString()).toBe(sample.toString())
 
-            val emptyBr = KNodeZlib.brotliCompressSync(KNodeBuffer.EMPTY)
-            expect(KNodeZlib.brotliDecompressSync(emptyBr).toByteArray()).toEqual(ByteArray(0))
+                val emptyBr = KNodeZlib.brotliCompressSync(KNodeBuffer.EMPTY)
+                expect(KNodeZlib.brotliDecompressSync(emptyBr).toByteArray()).toEqual(ByteArray(0))
+            } catch (err: KNodeUnsupportedCapabilityException) {
+                expect(err.capability).toBe("brotli")
+            }
 
             val loop = KNodeEventLoop()
             val prevLoop = KNodeEventLoop.setCurrent(loop)

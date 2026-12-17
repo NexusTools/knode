@@ -1,5 +1,7 @@
 package com.nexustools.knode.gradle
 
+import com.nexustools.knode.gradle.spi.KNodeExtensionBuildContext
+import com.nexustools.knode.gradle.spi.KNodeExtensionContributorRegistry
 import com.nexustools.knode.jest.gradle.KJestExecTask
 import org.gradle.api.Action
 import org.gradle.api.Project
@@ -74,6 +76,29 @@ internal class KNodeNativeSharedLinkHook {
                 val sharedTaskName = "buildKNodeSharedLibsFor$capLinkTaskName"
 
                 val lazyStagedModules = project.provider { extension.modules.lazyStagedSharedModules() }
+                val extraWinLibsProvider = project.provider {
+                    if (!KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName)) {
+                        emptyList()
+                    } else {
+                        val spiContext = KNodeExtensionBuildContext(
+                            projectRootDir = project.projectDir,
+                            projectName = project.name,
+                            appId = extension.app.appId,
+                            appName = extension.app.appName,
+                            appVersion = extension.app.appVersion,
+                            baseName = extension.app.baseName,
+                            generatedPackageName = extension.app.resolveGeneratedPackageName(),
+                            enabledExtensionModulePaths = extension.extensions.enabledExtensionModulePaths(),
+                            customExtensionModulePaths = extension.extensions.customModulePaths,
+                            enabledTargetScopes = extension.backends.enabledTargetScopes().toSet(),
+                            extensionOptions = extension.extensions.extensionOptions
+                        )
+                        KNodeExtensionContributorRegistry.activeContributors(spiContext)
+                            .mapNotNull { it.contributeDesktop(KNodeTargetScope.WINDOWS, spiContext) }
+                            .flatMap { it.windowsSystemLibs }
+                            .distinct()
+                    }
+                }
                 val isLazyProvider = project.provider { extension.modules.lazyLoadModules }
                 val includedStemsProvider = project.provider {
                     if (extension.modules.lazyLoadModules) {
@@ -124,6 +149,7 @@ internal class KNodeNativeSharedLinkHook {
                             optimized.set(project.provider { binary.optimized })
                             debuggable.set(project.provider { binary.debuggable })
                             includedModuleStems.set(includedStemsProvider)
+                            extraWindowsSystemLibs.set(extraWinLibsProvider)
                             konanHomePath.set(resolvedKonanHomeProvider)
                             konanDataDirPath.set(resolvedKonanDataDirProvider)
                             gradleUserHomePath.set(gradleUserHomePathValue)
@@ -146,9 +172,6 @@ internal class KNodeNativeSharedLinkHook {
                 val sharedLibsDirProvider = sharedLibsTask.flatMap { it.outputSharedLibsDir }
                 val manifestFileProvider = sharedLibsTask.flatMap { it.cachedLibrariesManifestFile }
 
-                // Keep configuration cache / UP-TO-DATE happy if lazy modules list changes
-                lazyStagedModules.hashCode()
-
                 linkTaskProvider.configure {
                     val linkTask = this
                     val taskExtras = linkTask.extensions.extraProperties
@@ -163,6 +186,10 @@ internal class KNodeNativeSharedLinkHook {
                     linkTask.dependsOn(sharedLibsTask)
                     linkTask.inputs.files(sharedLibsDirProvider)
                     linkTask.inputs.file(manifestFileProvider)
+                    linkTask.inputs.property(
+                        "knodeLazyStagedModules",
+                        lazyStagedModules.map { mods -> mods.map { it.sharedLibStem }.sorted() }
+                    )
 
                     val isOptimized = linkTask.optimized
                     val outFileProvider = linkTask.outputFile
@@ -183,7 +210,8 @@ internal class KNodeNativeSharedLinkHook {
                                 manifestFile = manifestFileProvider.get().asFile,
                                 outFile = outFileProvider.get(),
                                 destDir = destDirProvider.get().asFile,
-                                stageSharedLibraries = true
+                                stageSharedLibraries = true,
+                                extraWindowsSystemLibs = extraWinLibsProvider.get()
                             )
                         }
                     )

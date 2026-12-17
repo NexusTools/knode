@@ -2,6 +2,7 @@ package com.nexustools.knode.mysql
 
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 
@@ -156,6 +157,16 @@ val mysqlWireAndAuthSuite: JestSuiteNode = jestSuite("MysqlWireAndAuth") {
             }
             expect(decoded).toEqual(values)
             expect(pos).toBe(bytes.size)
+        }
+
+        it("computes CSPRNG randomBytes and rejects negative sizes") {
+            val a = MysqlCryptoHelper.randomBytes(16)
+            val b = MysqlCryptoHelper.randomBytes(16)
+            expect(a).toHaveLength(16)
+            expect(b).toHaveLength(16)
+            expect(a.contentEquals(b)).toBe(false)
+            expect(MysqlCryptoHelper.randomBytes(0)).toHaveLength(0)
+            expect { MysqlCryptoHelper.randomBytes(-1) }.toThrow()
         }
     }
 }

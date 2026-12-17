@@ -18,9 +18,10 @@ class ReadableStreamBYOBReader internal constructor(
         val resolvers: KNodePromiseResolvers<KNodeWebStreamReadResult>
     )
 
+    private val eventLoop = ownerStream?.eventLoop
     private val lock = KNodePlatformLock()
     private val pendingReads = ArrayDeque<ByobRequest>()
-    private val closedResolvers: KNodePromiseResolvers<Unit> = KNodePromise.withResolvers()
+    private val closedResolvers: KNodePromiseResolvers<Unit> = KNodePromise.withResolvers(eventLoop)
 
     init {
         ownerStream?.attachByobReader(this)
@@ -32,12 +33,14 @@ class ReadableStreamBYOBReader internal constructor(
     fun read(view: KNodeBuffer): KNodePromise<KNodeWebStreamReadResult> {
         if (view.length == 0) {
             return KNodePromise.reject(
-                KNodeException("BYOB read view must have non-zero byteLength", code = "ERR_INVALID_ARG_VALUE")
+                KNodeException("BYOB read view must have non-zero byteLength", code = "ERR_INVALID_ARG_VALUE"),
+                eventLoop
             )
         }
         val stream = lock.withLock { ownerStream }
             ?: return KNodePromise.reject(
-                KNodeException("ReadableStreamBYOBReader has been released", code = "ERR_INVALID_STATE")
+                KNodeException("ReadableStreamBYOBReader has been released", code = "ERR_INVALID_STATE"),
+                eventLoop
             )
         return stream.readFromByobReader(this, view)
     }
@@ -45,7 +48,8 @@ class ReadableStreamBYOBReader internal constructor(
     fun cancel(reason: Throwable? = null): KNodePromise<Unit> {
         val stream = lock.withLock { ownerStream }
             ?: return KNodePromise.reject(
-                KNodeException("ReadableStreamBYOBReader has been released", code = "ERR_INVALID_STATE")
+                KNodeException("ReadableStreamBYOBReader has been released", code = "ERR_INVALID_STATE"),
+                eventLoop
             )
         return stream.cancelInternal(reason)
     }

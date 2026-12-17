@@ -398,14 +398,14 @@ val knodeUtilSuite = jestSuite("KNodeUtil") {
 
             // TextEncoder lone surrogates and multi-byte encodeInto truncation
             val encoder = TextEncoder()
-            val loneEncoded = encoder.encode("\uD800A")
+            val loneEncoded = encoder.encode(charArrayOf(0xD800.toChar(), 'A').concatToString())
             expect(loneEncoded.length).toBe(4) // U+FFFD (3 bytes) + 'A' (1 byte)
             val smallDest = KNodeBuffer.alloc(3)
             val res2 = encoder.encodeInto("é😀", smallDest)
             expect(res2.first).toBe(1)
             expect(res2.second).toBe(2)
             val tinyDest = KNodeBuffer.alloc(2)
-            val resLone = encoder.encodeInto("\uD800", tinyDest)
+            val resLone = encoder.encodeInto(charArrayOf(0xD800.toChar()).concatToString(), tinyDest)
             expect(resLone.first).toBe(0)
             expect(resLone.second).toBe(0)
 

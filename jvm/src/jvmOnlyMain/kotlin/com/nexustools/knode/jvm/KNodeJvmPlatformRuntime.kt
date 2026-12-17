@@ -1,6 +1,8 @@
 package com.nexustools.knode.jvm
 
 import com.nexustools.knode.exception.KNodeSystemException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
+import com.nexustools.knode.runtime.KNodeSignalSupport
 import java.lang.management.ManagementFactory
 import java.util.Locale
 
@@ -39,6 +41,7 @@ internal actual object KNodeJvmPlatformRuntime {
         ManagementFactory.getRuntimeMXBean().inputArguments.toList()
 
     actual fun killProcess(pid: Int, signal: String): Boolean {
+        val sigNum = KNodeSignalSupport.parsePosixSignalNumber(signal)
         if (pid <= 0) {
             throw KNodeSystemException(
                 code = "ESRCH",
@@ -57,12 +60,14 @@ internal actual object KNodeJvmPlatformRuntime {
             )
         }
         val handle = opt.get()
-        val normalizedSignal = signal.trim().uppercase(Locale.ROOT)
-        return when (normalizedSignal) {
-            "", "0" -> handle.isAlive
-            "SIGKILL", "9" -> handle.destroyForcibly()
-            "SIGTERM", "15", "SIGINT", "2", "SIGHUP", "1" -> handle.destroy()
-            else -> handle.destroy()
+        return when (sigNum) {
+            0 -> handle.isAlive
+            9 -> handle.destroyForcibly()
+            1, 2, 15 -> handle.destroy()
+            else -> throw KNodeUnsupportedCapabilityException(
+                capability = "process.kill($pid, $signal)",
+                message = "Signal '$signal' (POSIX $sigNum) is not supported by JVM ProcessHandle"
+            )
         }
     }
 

@@ -7,41 +7,33 @@ import com.nexustools.knode.api.KNodeStringDecoderModule
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:string_decoder`.
  */
 class NodeJsStringDecoderModule : KNodeStringDecoderModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:string_decoder")
-    }
+    private var cached: NodeStringDecoderExternal? = null
+
+    private inline fun raw(): NodeStringDecoderExternal =
+        cached ?: loadNodeBuiltin<NodeStringDecoderExternal>("node:string_decoder").also { cached = it }
 
     override fun createDecoder(encoding: KNodeBufferEncoding): KNodeStringDecoder {
-        val raw = NodeJsModuleBridge.construct1(
-            rawModule,
-            "StringDecoder",
-            NodeJsModuleBridge.fromString(encoding.canonicalName)
-        )
-        return NativeStringDecoder(encoding, raw)
+        val instance = mapNodeError {
+            castJsAny<NodeStringDecoderInstanceExternal>(
+                jsConstruct1(raw().StringDecoder, jsFromString(encoding.canonicalName))
+            )
+        }
+        return NativeStringDecoder(encoding, instance)
     }
 
     private class NativeStringDecoder(
         override val encoding: KNodeBufferEncoding,
-        private val raw: JsAny
+        private val raw: NodeStringDecoderInstanceExternal
     ) : KNodeStringDecoder {
         override fun write(buffer: KNodeBuffer): String =
-            NodeJsModuleBridge.asString(
-                NodeJsModuleBridge.call1(raw, "write", NodeJsModuleBridge.toUint8Array(buffer))
-            ) ?: ""
+            raw.write(kBufferToJsView(buffer))
 
-        override fun end(buffer: KNodeBuffer?): String {
-            val res = if (buffer != null) {
-                NodeJsModuleBridge.call1(raw, "end", NodeJsModuleBridge.toUint8Array(buffer))
-            } else {
-                NodeJsModuleBridge.call0(raw, "end")
-            }
-            return NodeJsModuleBridge.asString(res) ?: ""
-        }
+        override fun end(buffer: KNodeBuffer?): String =
+            if (buffer != null) raw.end(kBufferToJsView(buffer)) else raw.end()
     }
 }

@@ -11,7 +11,8 @@ import com.nexustools.knode.promise.KNodePromiseResolvers
 import com.nexustools.knode.websockets.common.WsCloseCode
 import com.nexustools.knode.websockets.common.WsException
 import com.nexustools.knode.websockets.common.WsReadyState
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Multiplatform RFC 6455 WebSocket client built on `:modules:net`, `:modules:tls`, `:modules:http`,
@@ -301,22 +302,30 @@ open class WebSocketClient(
         if (eventLoop.isRunning) {
             return promise.await()
         }
-        var settled = false
+        val settledSignal = CompletableDeferred<Unit>()
         var resultValue: T? = null
         var resultError: Throwable? = null
         promise.then(
             onFulfilled = { v ->
                 resultValue = v
-                settled = true
+                settledSignal.complete(Unit)
             },
             onRejected = { err ->
                 resultError = err
-                settled = true
+                settledSignal.complete(Unit)
             }
         )
-        while (!settled) {
+        while (!settledSignal.isCompleted) {
             if (!eventLoop.runOnce()) {
-                delay(2)
+                val nextDelayMs = eventLoop.nextTimerDelayMs()
+                if (nextDelayMs == null && eventLoop.isAutoPumpEnabled) {
+                    settledSignal.await()
+                } else {
+                    val waitMs = nextDelayMs?.coerceIn(1L, 50L) ?: 50L
+                    withTimeoutOrNull(waitMs) {
+                        settledSignal.await()
+                    }
+                }
             }
         }
         resultError?.let { throw it }

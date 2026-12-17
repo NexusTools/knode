@@ -10,6 +10,9 @@ import kotlin.js.ExperimentalWasmJsInterop
 private external fun wasmIsNodeJsRuntime(): Boolean
 
 actual object ConformancePlatformSupport {
+    actual val isNodeJs: Boolean
+        get() = wasmIsNodeJsRuntime()
+
     actual val isBrowserSandbox: Boolean
         get() = !wasmIsNodeJsRuntime()
 

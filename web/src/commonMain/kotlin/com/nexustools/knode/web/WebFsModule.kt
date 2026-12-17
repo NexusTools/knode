@@ -369,18 +369,18 @@ class WebFsModule : KNodeFsModule {
         return DeferredOpfsReadable(delegateResolvers.promise)
     }
 
-    override fun createWriteStream(path: String, options: KNodeFsWriteStreamOptions): KNodeWritable {
-        val chunks = mutableListOf<KNodeBuffer>()
-        return WebMemoryWritable(
-            highWaterMark = options.highWaterMark,
-            onCommit = { chunk ->
-                chunks.add(chunk)
-                KNodePromise.resolve(Unit)
+    override fun createWriteStream(path: String, options: KNodeFsWriteStreamOptions): KNodeWritable =
+        WebMemoryWritable(highWaterMark = options.highWaterMark) { combined ->
+            if (options.flags.contains('a')) {
+                appendFile(path, combined)
+            } else if (options.start != null) {
+                resolveFileHandle(path, create = true).thenCompose { handle ->
+                    writeFileHandleBytes(handle, combined, path, keepExistingData = true, seekOffset = options.start)
+                }
+            } else {
+                writeFile(path, combined, options.mode)
             }
-        ).let { mem ->
-            DeferredOpfsWritable(path, options, mem, chunks)
         }
-    }
 
     override fun watch(
         filename: String,
@@ -890,30 +890,6 @@ class WebFsModule : KNodeFsModule {
             if (!disposedFlag) {
                 disposedFlag = true
                 resolved?.dispose()
-            }
-        }
-    }
-
-    private inner class DeferredOpfsWritable(
-        private val path: String,
-        private val options: KNodeFsWriteStreamOptions,
-        private val delegate: WebMemoryWritable,
-        private val chunks: MutableList<KNodeBuffer>
-    ) : KNodeWritable by delegate {
-        override fun end(finalBuffer: KNodeBuffer?): KNodePromise<Unit> {
-            if (finalBuffer != null && finalBuffer.length > 0) write(finalBuffer)
-            val combined = KNodeBuffer.concat(chunks)
-            val writeOp = if (options.flags.contains('a')) {
-                appendFile(path, combined)
-            } else if (options.start != null) {
-                resolveFileHandle(path, create = true).thenCompose { handle ->
-                    writeFileHandleBytes(handle, combined, path, keepExistingData = true, seekOffset = options.start)
-                }
-            } else {
-                writeFile(path, combined, options.mode)
-            }
-            return writeOp.thenCompose {
-                delegate.end(null)
             }
         }
     }

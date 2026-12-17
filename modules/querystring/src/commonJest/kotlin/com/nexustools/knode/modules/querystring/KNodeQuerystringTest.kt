@@ -59,8 +59,9 @@ val knodeQuerystringSuite = jestSuite("KNodeQuerystring") {
             expect(KNodeQuerystring.unescape("hello+world%21%26%3D%C3%A9%F0%9F%9A%80")).toBe("hello world!&=é🚀")
             expect(KNodeQuerystring.unescape("100%25+legit+%ZZ+%2")).toBe("100% legit %ZZ %2")
             // Lone surrogate replaced safely with U+FFFD in escape & unescape
-            expect(KNodeQuerystring.escape("\uD83D")).toBe("%EF%BF%BD")
-            expect(KNodeQuerystring.unescape("\uD83D")).toBe("\uFFFD")
+            val loneHigh = charArrayOf(0xD83D.toChar()).concatToString()
+            expect(KNodeQuerystring.escape(loneHigh)).toBe("%EF%BF%BD")
+            expect(KNodeQuerystring.unescape(loneHigh)).toBe("\uFFFD")
 
             KNodeModuleRegistry.registerProvider(KNodeQuerystringModuleProvider)
             expect(KNode.querystring).toBe(KNodeQuerystring)

@@ -1,8 +1,11 @@
 package com.nexustools.knode.socketio.common
 
 import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
+import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.promise.KNodePromise
 
 @JestSuite
 val eioAndSioCodecSuite: JestSuiteNode = jestSuite("EioAndSioCodecSuite") {
@@ -226,6 +229,26 @@ val eioAndSioCodecSuite: JestSuiteNode = jestSuite("EioAndSioCodecSuite") {
             expect(recon.receivedCount).toBe(0)
             expect { recon.takeBinary(byteArrayOf(1)) }.toThrow("out of bounds")
             expect { recon.takeBinary(byteArrayOf(2)) }.toThrow("extra")
+        }
+
+        it("awaits resolved and rejected KNodePromises via SioPromiseSupport without polling") {
+            val resolved = KNodePromise.resolve("ok-value")
+            expect(SioPromiseSupport.await(resolved)).toBe("ok-value")
+
+            val resolvers = KNodePromise.withResolvers<Int>()
+            KNodeEventLoop.current().setTimeout(10L) {
+                resolvers.resolve(42)
+            }
+            expect(SioPromiseSupport.await(resolvers.promise)).toBe(42)
+
+            val failing = KNodePromise.reject<String>(SioException("boom-err", code = "ERR_TEST"))
+            var caught: SioException? = null
+            try {
+                SioPromiseSupport.await(failing)
+            } catch (err: SioException) {
+                caught = err
+            }
+            expect(caught?.code).toBe("ERR_TEST")
         }
     }
 }

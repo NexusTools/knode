@@ -318,4 +318,145 @@ val bluetoothExtensionSuite: JestSuiteNode = jestSuite("BluetoothExtensionTest")
         }
         expect(err?.errorName).toEqual(BluetoothException.NOT_SUPPORTED_ERROR)
     }
+
+    it("exercises active platform BluetoothProvider without CLI shell-outs", timeoutMs = 15_000L) {
+        val directProvider = createPlatformBluetoothProvider()
+        expect(directProvider.backendId.isNotBlank()).toBe(true)
+
+        val manager = BluetoothExtension.install()
+        val provider = manager.currentProvider()
+        val available = manager.getAvailability()
+        val devices = manager.getDevices()
+        expect(devices.size >= 0).toBe(true)
+        if (!provider.isSupported) {
+            expect(available).toBe(false)
+            var scanErr: BluetoothException? = null
+            try {
+                manager.requestDevice(BluetoothRequestOptions(acceptAllDevices = true))
+            } catch (e: BluetoothException) {
+                scanErr = e
+            }
+            expect(scanErr?.errorName).toEqual(BluetoothException.NOT_SUPPORTED_ERROR)
+        }
+    }
+
+    it("covers BluetoothScanFilter, UUID normalizer, model equals/hashCode, and BluetoothManager error paths", timeoutMs = 15_000L) {
+        // BluetoothUuidNormalizer full coverage
+        expect(BluetoothUuidNormalizer.canonicalUuid("battery_level")).toBe("00002a19-0000-1000-8000-00805f9b34fb")
+        expect(BluetoothUuidNormalizer.canonicalUuid("gatt.client_characteristic_configuration"))
+            .toBe("00002902-0000-1000-8000-00805f9b34fb")
+        expect(BluetoothUuidNormalizer.canonicalUuid("0x180D")).toBe("0000180d-0000-1000-8000-00805f9b34fb")
+        expect(BluetoothUuidNormalizer.canonicalUuid("12345678-1234-1234-1234-1234567890ab"))
+            .toBe("12345678-1234-1234-1234-1234567890ab")
+        expect { BluetoothUuidNormalizer.canonicalUuid("  ") }.toThrow(BluetoothException::class)
+        expect { BluetoothUuidNormalizer.canonicalUuid("not-a-valid-uuid-at-all") }.toThrow(BluetoothException::class)
+        expect(BluetoothUuidNormalizer.canonicalUuidOrNull("  ")).toBeNull()
+        expect(BluetoothUuidNormalizer.canonicalUuidOrNull("12345678_1234_1234_1234_1234567890ab")).toBeNull()
+        expect(BluetoothUuidNormalizer.canonicalUuidOrNull("12345678-1234-1234-1234-1234567890zz")).toBeNull()
+
+        // BluetoothScanFilter branches
+        expect(BluetoothScanFilter().isEmpty()).toBe(true)
+        val dev = BluetoothDeviceInfo(
+            id = "d1",
+            name = "Thermometer-1",
+            address = "AA:BB:CC:DD:EE:FF",
+            rssi = -55,
+            advertisedServiceUuids = listOf("0x1809"),
+            services = listOf(BluetoothGattServiceInfo("0x180A", isPrimary = true)),
+            manufacturerData = mapOf(0x004C to byteArrayOf(0x10, 0x2F, 0x30))
+        )
+        expect(BluetoothScanFilter().matches(dev)).toBe(false)
+        expect(BluetoothScanFilter(name = "Other").matches(dev)).toBe(false)
+        expect(BluetoothScanFilter(namePrefix = "Scale").matches(dev)).toBe(false)
+        expect(BluetoothScanFilter(namePrefix = "Therm").matches(dev.copy(name = null))).toBe(false)
+        expect(BluetoothScanFilter(services = listOf("bad-uuid")).matches(dev)).toBe(false)
+        expect(BluetoothScanFilter(services = listOf("0x180F")).matches(dev)).toBe(false)
+        expect(BluetoothScanFilter(manufacturerId = 0x0006).matches(dev)).toBe(false)
+        expect(
+            BluetoothScanFilter(
+                manufacturerId = 0x004C,
+                manufacturerDataPrefix = byteArrayOf(0x10, 0x20, 0x30, 0x40)
+            ).matches(dev)
+        ).toBe(false)
+        expect(
+            BluetoothScanFilter(
+                manufacturerId = 0x004C,
+                manufacturerDataPrefix = byteArrayOf(0x10, 0x20),
+                manufacturerDataMask = byteArrayOf(0xFF.toByte(), 0xF0.toByte())
+            ).matches(dev)
+        ).toBe(true)
+        expect(
+            BluetoothScanFilter(
+                manufacturerId = 0x004C,
+                manufacturerDataPrefix = byteArrayOf(0x10, 0x90.toByte()),
+                manufacturerDataMask = byteArrayOf(0xFF.toByte(), 0xF0.toByte())
+            ).matches(dev)
+        ).toBe(false)
+
+        val f1 = BluetoothScanFilter(
+            services = listOf("0x1809"),
+            name = "N",
+            namePrefix = "N",
+            manufacturerId = 1,
+            manufacturerDataPrefix = byteArrayOf(1),
+            manufacturerDataMask = byteArrayOf(2)
+        )
+        val f2 = f1.copy(manufacturerDataPrefix = byteArrayOf(1), manufacturerDataMask = byteArrayOf(2))
+        val f3 = f1.copy(manufacturerDataMask = null)
+        expect(f1 == f1).toBe(true)
+        expect(f1.equals("bad")).toBe(false)
+        expect(f1 == f2).toBe(true)
+        expect(f1 == f3).toBe(false)
+        expect(f1.hashCode()).toBe(f2.hashCode())
+        expect(f3.hashCode() != 0).toBe(true)
+
+        // Device, Characteristic, Descriptor equals/hashCode
+        val dCopy = dev.copy(manufacturerData = mapOf(0x004C to byteArrayOf(0x10, 0x2F, 0x30)))
+        expect(dev == dev).toBe(true)
+        expect(dev.equals("x")).toBe(false)
+        expect(dev == dCopy).toBe(true)
+        expect(dev == dev.copy(manufacturerData = mapOf(0x004C to byteArrayOf(0x99.toByte())))).toBe(false)
+        expect(dev == dev.copy(manufacturerData = emptyMap())).toBe(false)
+        expect(dev.hashCode()).toBe(dCopy.hashCode())
+
+        val desc1 = BluetoothGattDescriptorInfo("0x2902", byteArrayOf(1, 0))
+        val desc2 = BluetoothGattDescriptorInfo("0x2902", null)
+        expect(desc1 == desc1).toBe(true)
+        expect(desc1.equals(1)).toBe(false)
+        expect(desc1 == BluetoothGattDescriptorInfo("0x2902", byteArrayOf(1, 0))).toBe(true)
+        expect(desc1 == desc2).toBe(false)
+        expect(desc2 == BluetoothGattDescriptorInfo("0x2902", null)).toBe(true)
+        expect(desc1.hashCode() != desc2.hashCode()).toBe(true)
+
+        val char1 = BluetoothGattCharacteristicInfo("0x2A37", "0x180D", value = byteArrayOf(5), descriptors = listOf(desc1))
+        val char2 = char1.copy(value = null)
+        expect(char1 == char1).toBe(true)
+        expect(char1.equals(1)).toBe(false)
+        expect(char1 == char1.copy(value = byteArrayOf(5))).toBe(true)
+        expect(char1 == char2).toBe(false)
+        expect(char1.hashCode() != char2.hashCode()).toBe(true)
+
+        // BluetoothManager error branches & listener removal
+        val unsupportedMgr = BluetoothManager(TestBluetoothProvider(isSupported = false))
+        expect.suspending { unsupportedMgr.connect("id") }.rejects.toThrow(BluetoothException::class)
+        expect.suspending { unsupportedMgr.getPrimaryServices("id") }.rejects.toThrow(BluetoothException::class)
+
+        val emptyProv = TestBluetoothProvider(isSupported = true)
+        val mgr = BluetoothManager(emptyProv)
+        val cl: (String, String, String, ByteArray) -> Unit = { _, _, _, _ -> }
+        val dl: (String) -> Unit = {}
+        mgr.addCharacteristicChangedListener(cl)
+        mgr.removeCharacteristicChangedListener(cl)
+        mgr.addDisconnectionListener(dl)
+        mgr.removeDisconnectionListener(dl)
+        expect.suspending { mgr.requestDevice(BluetoothRequestOptions(acceptAllDevices = true)) }
+            .rejects.toThrow(BluetoothException::class)
+        emptyProv.registerDevice(dev)
+        expect.suspending { mgr.requestDevice(BluetoothRequestOptions(acceptAllDevices = true)) }
+            .rejects.toThrow(BluetoothException::class)
+        mgr.setDeviceChooser(BluetoothDeviceChooser { _, _ -> null })
+        expect.suspending { mgr.requestDevice(BluetoothRequestOptions(acceptAllDevices = true)) }
+            .rejects.toThrow(BluetoothException::class)
+        mgr.setProviderOverride(null)
+    }
 }

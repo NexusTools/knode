@@ -16,6 +16,7 @@ import com.nexustools.knode.ftp.common.FtpProtectionLevel
 import com.nexustools.knode.ftp.common.FtpReply
 import com.nexustools.knode.ftp.common.FtpTransferMode
 import com.nexustools.knode.io.KNodeDuplex
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
@@ -440,6 +441,9 @@ private class LoopbackFtpMiniServer(
 
 @JestSuite
 val ftpClientTestSuite: JestSuiteNode = jestSuite("FtpClient") {
+    beforeEach {
+        ensureFtpClientTestRuntime()
+    }
     describe("FtpClientOptions, FtpTransferProgress, and FtpDataChannelClient") {
         it("constructs default options and progress snapshots accurately") {
             val opts = FtpClientOptions()

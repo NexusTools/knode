@@ -61,5 +61,16 @@ val kNodeBackendsConfigSuite = jestSuite("KNodeBackendsConfig") {
             expect(ext).toBeNotNull()
             expect(project.tasks.findByName(KNodeGradlePlugin.TASK_GENERATE_BOOTSTRAP)).toBeNotNull()
         }
+
+        it("recognizes variant-prefixed Kotlin compile tasks for bootstrap dependencies") {
+            val project = ProjectBuilder.builder().withName("knode-variant-compile").build()
+            val gtkTask = project.tasks.register("compileGtkKotlinLinuxX64").get()
+            val kdeTask = project.tasks.register("compileKdeKotlinLinuxArm64").get()
+            val sassTask = project.tasks.register("compileGenericUiSass").get()
+
+            expect(KNodeGradlePlugin.isKotlinCompileTask(gtkTask)).toBe(true)
+            expect(KNodeGradlePlugin.isKotlinCompileTask(kdeTask)).toBe(true)
+            expect(KNodeGradlePlugin.isKotlinCompileTask(sassTask)).toBe(false)
+        }
     }
 }

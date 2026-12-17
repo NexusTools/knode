@@ -3,11 +3,14 @@ package com.nexustools.knode.mysql
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeDuplex
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.model.KNodeKeyPairOptions
 import com.nexustools.knode.model.KNodeNetListenOptions
+import com.nexustools.knode.modules.crypto.KNodeCrypto
 import com.nexustools.knode.modules.net.KNodeNet
 import com.nexustools.knode.promise.KNodePromise
 
@@ -16,7 +19,8 @@ private class EdgeMockMysqlServer(
     private val advertiseDeprecateEof: Boolean = true,
     private val advertiseCompress: Boolean = false,
     private val authPlugin: String = "mysql_native_password",
-    private val switchToNativeOnLogin: Boolean = false
+    private val switchToNativeOnLogin: Boolean = false,
+    private val fullAuthPublicKeyPem: String? = null
 ) {
     private val server = KNodeNet.createServer { sock -> handleClient(sock) }
     val commands = mutableListOf<String>()
@@ -198,6 +202,10 @@ private class EdgeMockMysqlServer(
                 0x16 -> {
                     val sql = p.decodeToString(1, p.size)
                     commands.add("PREPARE:$sql")
+                    if (sql == "PREPARE_ERR") {
+                        sendErr(1, 1146, "42S02", "Table missing on prepare")
+                        return
+                    }
                     var seq = 1
                     val prepOk = ByteArray(12)
                     prepOk[0] = 0x00
@@ -251,14 +259,23 @@ private class EdgeMockMysqlServer(
                             sw.add(0)
                             sendPayload(sw.toByteArray(), nextSeq)
                         } else if (authPlugin == "caching_sha2_password") {
-                            stage = 2
-                            sendPayload(byteArrayOf(0x01, 0x03), nextSeq)
-                            sendOk(nextSeq + 1)
+                            if (fullAuthPublicKeyPem != null) {
+                                stage = 10
+                                sendPayload(byteArrayOf(0x01, 0x04), nextSeq)
+                            } else {
+                                stage = 2
+                                sendPayload(byteArrayOf(0x01, 0x03), nextSeq)
+                                sendOk(nextSeq + 1)
+                            }
                             if (useComp) {
                                 compressionActive = true
                                 val rem = rawAssembler.drainUnconsumed()
                                 if (rem.isNotEmpty()) compAssembler.feed(rem)
                             }
+                        } else if (authPlugin == "sha256_password") {
+                            stage = 10
+                            val pktBytes = byteArrayOf(0x01) + (fullAuthPublicKeyPem ?: "").encodeToByteArray() + byteArrayOf(0x00)
+                            sendPayload(pktBytes, nextSeq)
                         } else {
                             stage = 2
                             sendOk(nextSeq)
@@ -276,6 +293,20 @@ private class EdgeMockMysqlServer(
                         if (advertiseCompress) {
                             compressionActive = true
                         }
+                    }
+                    10 -> {
+                        if (pkt.payload.size == 1 && (pkt.payload[0] == 0x01.toByte() || pkt.payload[0] == 0x02.toByte())) {
+                            stage = 11
+                            val pem = fullAuthPublicKeyPem.orEmpty()
+                            sendPayload(byteArrayOf(0x01) + pem.encodeToByteArray() + byteArrayOf(0x00), nextSeq)
+                        } else {
+                            stage = 2
+                            sendOk(nextSeq)
+                        }
+                    }
+                    11 -> {
+                        stage = 2
+                        sendOk(nextSeq)
                     }
                     else -> processCommand(pkt)
                 }
@@ -445,6 +476,79 @@ val mysqlConnectionProtocolEdgeSuite: JestSuiteNode = jestSuite("MysqlConnection
                 pool.endAwait()
                 expect(pool.isClosed).toBe(true)
                 expect(pool.getConnection()).rejects.toThrow("pool is closed")
+            } finally {
+                mock.close()
+            }
+        }
+
+        it("covers caching_sha2_password full RSA auth, serverRsaPublicKeyPem, SSL capability error, PREPARE_ERR, transaction rollback, and destroyAwait", timeoutMs = 30_000L) {
+            val loop = KNodeEventLoop.current()
+            val kp = KNodeCrypto.generateKeyPair("rsa", KNodeKeyPairOptions(modulusLength = 2048)).await()
+            val mock = EdgeMockMysqlServer(
+                loop = loop,
+                authPlugin = "caching_sha2_password",
+                fullAuthPublicKeyPem = kp.publicKeyPem
+            )
+            val port = mock.listen()
+            try {
+                // 1. allowPublicKeyRetrieval = false throws clear security guidance
+                val disallowed = MysqlConnection(
+                    MysqlConnectOptions(host = "127.0.0.1", port = port, user = "u", password = "pw", security = MysqlSecurityMode.DISABLED, allowPublicKeyRetrieval = false),
+                    loop
+                )
+                expect.suspending { disallowed.connectAwait() }.rejects.toThrow("allowPublicKeyRetrieval")
+                disallowed.destroyAwait()
+
+                // 2. security = REQUIRED rejected when mock doesn't advertise CLIENT_SSL
+                val noSsl = MysqlConnection(
+                    MysqlConnectOptions(host = "127.0.0.1", port = port, user = "u", password = "pw", security = MysqlSecurityMode.REQUIRED),
+                    loop
+                )
+                expect.suspending { noSsl.connectAwait() }.rejects.toThrow("CLIENT_SSL")
+                noSsl.destroyAwait()
+
+                // 3. caching_sha2_password full auth via allowPublicKeyRetrieval = true + PREPARE_ERR + rollback + destroy
+                val conn = MysqlConnection(
+                    MysqlConnectOptions(host = "127.0.0.1", port = port, user = "u", password = "pw", security = MysqlSecurityMode.DISABLED, allowPublicKeyRetrieval = true),
+                    loop
+                )
+                var closedFired = false
+                conn.onClose { closedFired = true }
+                conn.connectAwait()
+
+                expect.suspending { conn.prepareAwait("PREPARE_ERR") }.rejects.toThrow("Table missing")
+                val errStream = conn.executeStream("PREPARE_ERR")
+                var streamErrMsg: String? = null
+                errStream.onError { e -> streamErrMsg = e.message }
+                expect.suspending { errStream.awaitCompletion() }.rejects.toThrow("Table missing")
+                expect(streamErrMsg).toContain("Table missing")
+
+                expect.suspending {
+                    conn.transaction<Unit> { tx ->
+                        tx.queryAwait("INSERT INTO t VALUES (1)")
+                        throw MysqlException("abort tx")
+                    }
+                }.rejects.toThrow("abort tx")
+                conn.rollbackAwait()
+                conn.commitAwait()
+                conn.destroyAwait()
+                expect(closedFired).toBe(true)
+
+                // 4. Preset serverRsaPublicKeyPem bypasses 0x02 round-trip
+                val presetConn = MysqlConnection(
+                    MysqlConnectOptions(
+                        host = "127.0.0.1",
+                        port = port,
+                        user = "u",
+                        password = "pw",
+                        security = MysqlSecurityMode.DISABLED,
+                        serverRsaPublicKeyPem = kp.publicKeyPem
+                    ),
+                    loop
+                )
+                presetConn.connectAwait()
+                presetConn.pingAwait()
+                presetConn.endAwait()
             } finally {
                 mock.close()
             }

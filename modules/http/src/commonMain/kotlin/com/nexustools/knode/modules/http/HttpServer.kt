@@ -95,6 +95,7 @@ open class HttpServer internal constructor(
             return
         }
         lock.withLock { openSockets.add(socket) }
+        socket.setKeepAlive(true, 30_000L)
         val parser = wireBridge.createParser(responseMode = false, maxHeaderBytes = options.maxHeaderSize)
         var currentReq: HttpIncomingMessage? = null
         var currentRes: HttpServerResponse? = null
@@ -183,8 +184,14 @@ open class HttpServer internal constructor(
             cancelKeepAliveTimer()
             val tail = try {
                 parser.finishOnEof()
-            } catch (_: Throwable) {
-                emptyList()
+            } catch (err: Throwable) {
+                val activeReq = currentReq
+                currentReq = null
+                activeReq?.destroy(err)
+                lock.withLock { openSockets.remove(socket) }
+                emit("clientError", err, socket)
+                socket.destroy()
+                return@onEnd
             }
             for (ev in tail) {
                 if (ev is Http1ParseSignal.BodyChunk) currentReq?.pushBodyChunk(ev.data)

@@ -39,11 +39,22 @@ kotlin {
     iosArm64()
     iosSimulatorArm64()
 
-    macosArm64()
+    listOf(
+        macosArm64(),
+        linuxX64(),
+        linuxArm64()
+    ).forEach { posixTarget ->
+        posixTarget.compilations.getByName("main") {
+            cinterops {
+                create("posixspawn") {
+                    defFile(project.file("src/nativeInterop/cinterop/posixspawn.def"))
+                    packageName("com.nexustools.knode.modules.childprocess.posixspawn")
+                }
+            }
+        }
+    }
 
     mingwX64()
-    linuxX64()
-    linuxArm64()
 
     js {
         browser()
@@ -59,15 +70,17 @@ kotlin {
     @OptIn(ExperimentalKotlinGradlePluginApi::class)
     applyDefaultHierarchyTemplate {
         common {
-            group("jvmAndAndroid") {
-                withJvm()
-                withCompilations { it.target.name == "android" }
-            }
-            group("native") {
-                group("nativeDesktop") {
-                    withMingw()
-                    withLinux()
-                    withMacos()
+            group("systemBacked") {
+                group("jvmAndAndroid") {
+                    withJvm()
+                    withCompilations { it.target.name == "android" }
+                }
+                group("native") {
+                    group("nativeDesktop") {
+                        withMingw()
+                        withLinux()
+                        withMacos()
+                    }
                 }
             }
             group("jsAndWasm") {
@@ -87,6 +100,14 @@ kotlin {
                 implementation(project(":jest:core"))
             }
         }
+        val jsAndWasmJest = maybeCreate("jsAndWasmJest").apply {
+            dependsOn(commonJest)
+            dependencies {
+                implementation(project(":nodejs"))
+            }
+        }
+        maybeCreate("jsJest").apply { dependsOn(jsAndWasmJest) }
+        maybeCreate("wasmJsJest").apply { dependsOn(jsAndWasmJest) }
         named("jvmAndAndroidMain").dependencies {
             implementation(project(":system"))
             implementation(project(":jvm"))
@@ -105,6 +126,15 @@ kotlin {
         }
         named("linuxMain").dependencies {
             implementation(project(":desktop"))
+        }
+        val posixMain = maybeCreate("posixMain").apply {
+            dependsOn(named("nativeMain").get())
+        }
+        named("appleMain") {
+            dependsOn(posixMain)
+        }
+        named("linuxMain") {
+            dependsOn(posixMain)
         }
     }
 }

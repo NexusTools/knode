@@ -2,6 +2,7 @@ package com.nexustools.knode.mysql
 
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
@@ -14,6 +15,9 @@ import kotlinx.coroutines.flow.toList
 
 @JestSuite
 val mysqlWireAndRowDeepSuite: JestSuiteNode = jestSuite("MysqlWireAndRowDeep") {
+    beforeEach {
+        ensureMysqlTestRuntime()
+    }
     describe("MysqlWireCodec packet codecs, column types, compression, and error paths") {
         it("parses HandshakeV10 errors, truncated headers, SSLRequest, and HandshakeResponse41 variants") {
             expect { MysqlWireCodec.parseHandshakeV10(ByteArray(0)) }.toThrow(MysqlException::class)

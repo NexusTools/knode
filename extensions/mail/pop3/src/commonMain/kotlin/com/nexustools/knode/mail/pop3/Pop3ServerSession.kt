@@ -11,8 +11,10 @@ import com.nexustools.knode.mail.common.MailAuthMechanism
 import com.nexustools.knode.mail.common.MailAuthProvider
 import com.nexustools.knode.mail.common.MailException
 import com.nexustools.knode.mail.common.MailSecurityMode
+import com.nexustools.knode.modules.tls.KNodeTlsUpgrade
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
@@ -353,7 +355,7 @@ class Pop3ServerSession internal constructor(
         val leftover = drainLeftoverBytes()
         sendLine("+OK Begin TLS negotiation")
         rawSock.flush().finallyDo {
-            Pop3TlsUpgrader.upgradeServer(rawSock, leftover, options.tlsOptions, eventLoop)
+            KNodeTlsUpgrade.upgradeServer(rawSock, leftover, options.tlsOptions, eventLoop)
                 .then { upgraded ->
                     lock.withLock {
                         tlsActiveFlag = true
@@ -363,7 +365,10 @@ class Pop3ServerSession internal constructor(
                     }
                     attachSocket(upgraded)
                 }
-                .catchError { _ ->
+                .catchError { err ->
+                    if (server.listenerCount("error") > 0) {
+                        server.emit("error", err)
+                    }
                     close()
                 }
         }
@@ -378,27 +383,37 @@ class Pop3ServerSession internal constructor(
                 try {
                     mailboxStore.commitDeletions(user, deletedUids)
                     sendLine("+OK ${options.bannerHost} POP3 server signing off")
-                } catch (err: Throwable) {
+                } catch (err: Exception) {
+                    if (err is CancellationException) throw err
                     sendLine("-ERR failed to update maildrop: ${err.message}")
                 }
-                try {
-                    socket.flush().await()
-                    socket.end().await()
-                } catch (_: Throwable) {
-                }
-                close()
+                flushEndAndClose()
             }
         } else {
             state = SessionState.UPDATE
             sendLine("+OK ${options.bannerHost} POP3 server signing off")
             sessionScope.launch {
-                try {
-                    socket.flush().await()
-                    socket.end().await()
-                } catch (_: Throwable) {
-                }
-                close()
+                flushEndAndClose()
             }
+        }
+    }
+
+    private suspend fun flushEndAndClose() {
+        try {
+            socket.flush().await()
+            socket.end().await()
+        } catch (err: Exception) {
+            if (err is CancellationException) throw err
+            val msg = err.message.orEmpty()
+            val benignClose = msg.contains("closed", ignoreCase = true) ||
+                msg.contains("ECONNRESET", ignoreCase = true) ||
+                msg.contains("EPIPE", ignoreCase = true) ||
+                msg.contains("EOF", ignoreCase = true)
+            if (!benignClose && server.listenerCount("error") > 0) {
+                server.emit("error", err)
+            }
+        } finally {
+            close()
         }
     }
 
@@ -511,7 +526,10 @@ class Pop3ServerSession internal constructor(
     private fun verifyPlainToken(b64: String) {
         val creds = try {
             MailAuthMechanism.decodePlain(b64)
-        } catch (_: MailException) {
+        } catch (err: MailException) {
+            if (server.listenerCount("error") > 0) {
+                server.emit("error", err)
+            }
             sendLine("-ERR malformed PLAIN credentials")
             return
         }
@@ -526,7 +544,10 @@ class Pop3ServerSession internal constructor(
     private fun verifyXOAuth2Token(b64: String) {
         val creds = try {
             MailAuthMechanism.decodeXOAuth2(b64)
-        } catch (_: MailException) {
+        } catch (err: MailException) {
+            if (server.listenerCount("error") > 0) {
+                server.emit("error", err)
+            }
             sendLine("-ERR malformed XOAUTH2 credentials")
             return
         }

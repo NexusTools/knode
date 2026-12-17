@@ -4,13 +4,19 @@ import com.nexustools.knode.api.KNodePathModule
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.exception.KNodeAbortError
 import com.nexustools.knode.exception.KNodeAssertionError
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.exception.KNodeSystemException
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
+import com.nexustools.knode.buffer.KNodeByteOrder
 import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeParsedPath
+import com.nexustools.knode.promise.KNodePromise
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 private class FakePathModule : KNodePathModule {
     override val sep: String = "/"
@@ -68,23 +74,31 @@ val knodeProcessAndExceptionsSuite = jestSuite("KNodeProcessAndExceptions") {
             expect(abortErr.code).toBe("ABORT_ERR")
         }
 
-        it("lazyModuleSlotCachesAndResets") {
+        it("moduleRegistryFastPathCachesAndResets") {
             var creations = 0
-            val slot = KNodeLazyModuleSlot(KNodeModuleId.PATH) {
+            KNodeModuleRegistry.registerFactory(KNodeModuleId.PATH) {
                 creations++
                 FakePathModule()
             }
-            expect(slot.isLoaded).toBe(false)
-            val first = slot.get()
-            expect(slot.isLoaded).toBe(true)
-            val second = slot.get()
+            expect(KNodeModuleRegistry.isLoaded(KNodeModuleId.PATH)).toBe(false)
+            expect(KNodeModuleRegistry.getFastOrNull(KNodeModuleId.PATH)).toBeNull()
+            val first = KNodeModuleRegistry.getFastOrLoad(KNodeModuleId.PATH)
+            expect(KNodeModuleRegistry.isLoaded(KNodeModuleId.PATH)).toBe(true)
+            val second = KNodeModuleRegistry.getFastOrLoad(KNodeModuleId.PATH)
             expect(second).toBe(first)
             expect(creations).toBe(1)
 
-            slot.reset()
-            expect(slot.isLoaded).toBe(false)
-            slot.get()
+            KNodeModuleRegistry.registerFactory(KNodeModuleId.PATH) {
+                creations++
+                FakePathModule()
+            }
+            expect(KNodeModuleRegistry.isLoaded(KNodeModuleId.PATH)).toBe(false)
+            KNodeModuleRegistry.getFastOrLoad(KNodeModuleId.PATH)
             expect(creations).toBe(2)
+
+            KNodeModuleRegistry.clear()
+            expect(KNodeModuleRegistry.isLoaded(KNodeModuleId.PATH)).toBe(false)
+            expect(KNodeModuleRegistry.isRegistered(KNodeModuleId.PATH)).toBe(false)
         }
 
         it("processDefaultAndCustomBackendCoverEnvStdioAndLifecycle") {
@@ -187,6 +201,193 @@ val knodeProcessAndExceptionsSuite = jestSuite("KNodeProcessAndExceptions") {
             } finally {
                 exitDisp.dispose()
             }
+
+            expect(KNodeSignalSupport.parsePosixSignalNumber("")).toBe(0)
+            expect(KNodeSignalSupport.parsePosixSignalNumber("0")).toBe(0)
+            expect(KNodeSignalSupport.parsePosixSignalNumber("SIGTERM")).toBe(15)
+            expect(KNodeSignalSupport.parsePosixSignalNumber("SIGUSR1", darwin = true)).toBe(30)
+            expect(KNodeSignalSupport.parsePosixSignalNumber("9")).toBe(9)
+            var badSigCode: String? = null
+            try {
+                KNodeSignalSupport.parsePosixSignalNumber("SIGBOGUS")
+            } catch (err: KNodeException) {
+                badSigCode = err.code
+            }
+            expect(badSigCode).toBe("ERR_UNKNOWN_SIGNAL")
+        }
+
+        it("coversUnconfiguredStreamsDefaultKillNextTickExitAbortProcessListenersAndExceptionBranches") {
+            KNodeProcess.resetBackend()
+            val stdin = KNodeProcess.stdin
+            expect(stdin.isReadable).toBe(false)
+            expect(stdin.isPaused).toBe(true)
+            expect(stdin.isEnded).toBe(true)
+            expect(stdin.bytesRead).toBe(0L)
+            expect(stdin.byteOrder).toBe(KNodeByteOrder.LITTLE_ENDIAN)
+            stdin.byteOrder = KNodeByteOrder.BIG_ENDIAN
+            expect(stdin.isDisposed).toBe(false)
+            expect { stdin.read(16) }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.readAll() }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.resume() }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.unshift(KNodeBuffer.alloc(1)) }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.pipe(KNodeProcess.stdout, endDestination = true) }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.onData { } }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.onEnd { } }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.onError { } }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.onClose { } }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.close() }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdin.dispose() }.toThrow(KNodeUnsupportedCapabilityException::class)
+
+            val stdout = KNodeProcess.stdout
+            expect(stdout.isWritable).toBe(false)
+            expect(stdout.isFinished).toBe(true)
+            expect(stdout.bytesWritten).toBe(0L)
+            expect(stdout.highWaterMark).toBe(16384)
+            stdout.highWaterMark = 4096
+            expect(stdout.byteOrder).toBe(KNodeByteOrder.LITTLE_ENDIAN)
+            stdout.byteOrder = KNodeByteOrder.BIG_ENDIAN
+            expect(stdout.isDisposed).toBe(false)
+            expect { stdout.flush() }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdout.end(null) }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdout.onDrain { } }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdout.onFinish { } }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdout.onError { } }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdout.onClose { } }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdout.close() }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect { stdout.dispose() }.toThrow(KNodeUnsupportedCapabilityException::class)
+
+            // Custom backend default kill(pid), exit(), abort(), nextTick()
+            var killSig: String? = null
+            val custom = object : KNodeProcessBackend {
+                override val pid: Int = 10
+                override val ppid: Int = 1
+                override val platform: String = "linux"
+                override val arch: String = "arm64"
+                override val argv: List<String> = emptyList()
+                override val execPath: String = "/bin/knode"
+                override val execArgv: List<String> = emptyList()
+                override val stdin = null
+                override val stdout = null
+                override val stderr = null
+                override fun cwd(): String = "/"
+                override fun chdir(directory: String) {}
+                override fun envSnapshot(): Map<String, String> = emptyMap()
+                override fun getEnv(name: String): String? = null
+                override fun setEnv(name: String, value: String) {}
+                override fun unsetEnv(name: String) {}
+                override fun memoryUsage(): KNodeMemoryUsage = KNodeMemoryUsage(0L, 0L, 0L)
+                override fun hrtimeNanos(): Long = 1L
+                override fun exit(code: Int): Nothing = throw TestProcessExitException(code)
+                override fun abort(): Nothing = throw TestProcessExitException(134)
+                override fun kill(pid: Int, signal: String): Boolean {
+                    killSig = signal
+                    return true
+                }
+            }
+            KNodeProcess.installBackend(custom)
+            expect(custom.kill(10)).toBe(true)
+            expect(killSig).toBe("SIGTERM")
+            expect(KNodeProcess.argv0).toBe("/bin/knode")
+
+            KNodeProcess.exitCode = null
+            var defaultExit = -1
+            try {
+                KNodeProcess.exit()
+            } catch (err: TestProcessExitException) {
+                defaultExit = err.code
+            }
+            expect(defaultExit).toBe(0)
+
+            KNodeProcess.exitCode = 7
+            var storedExit = -1
+            try {
+                KNodeProcess.exit()
+            } catch (err: TestProcessExitException) {
+                storedExit = err.code
+            }
+            expect(storedExit).toBe(7)
+
+            var abortCode = -1
+            try {
+                KNodeProcess.abort()
+            } catch (err: TestProcessExitException) {
+                abortCode = err.code
+            }
+            expect(abortCode).toBe(134)
+
+            val tickLoop = KNodeEventLoop()
+            var ticked = false
+            tickLoop.withCurrent {
+                KNodeProcess.nextTick { ticked = true }
+            }
+            tickLoop.run()
+            expect(ticked).toBe(true)
+
+            // Process lifecycle & error/rejection forwarding listeners on KNodeEventLoop.default
+            var sawBeforeExit = false
+            var sawExit = false
+            val sawUncaught = CompletableDeferred<String>()
+            val sawUnhandled = CompletableDeferred<KNodePromise<*>>()
+            val sawHandled = CompletableDeferred<Boolean>()
+            val d1 = KNodeProcess.subscribe("beforeExit") { sawBeforeExit = true }
+            val d2 = KNodeProcess.subscribe("exit") { sawExit = true }
+            val d3 = KNodeProcess.subscribe("uncaughtException") { args ->
+                sawUncaught.complete((args[0] as Throwable).message ?: "")
+            }
+            val d4 = KNodeProcess.subscribe("unhandledRejection") { args ->
+                sawUnhandled.complete(args[1] as KNodePromise<*>)
+            }
+            val d5 = KNodeProcess.subscribe("rejectionHandled") {
+                sawHandled.complete(true)
+            }
+            try {
+                val defLoop = KNodeEventLoop.default
+                if (!defLoop.isRunning && !defLoop.isAutoPumping && !defLoop.isAlive) {
+                    expect(defLoop.run()).toBe(0)
+                    expect(sawBeforeExit).toBe(true)
+                    expect(sawExit).toBe(true)
+                }
+                defLoop.dispatchCallback { throw IllegalStateException("proc-uncaught-check") }
+                expect(withTimeout(2_000L) { sawUncaught.await() }).toBe("proc-uncaught-check")
+
+                val rejPromise = KNodePromise.reject<Int>(KNodeException("proc-unhandled-rej"), defLoop)
+                defLoop.runOnce()
+                val observedProm = withTimeout(2_000L) { sawUnhandled.await() }
+                expect(observedProm === rejPromise).toBe(true)
+                expect(rejPromise.catchError { 0 }.await()).toBe(0)
+                expect(withTimeout(2_000L) { sawHandled.await() }).toBe(true)
+            } finally {
+                d1.dispose()
+                d2.dispose()
+                d3.dispose()
+                d4.dispose()
+                d5.dispose()
+            }
+
+            // KNodeAbortError, KNodeAssertionError, KNodeSignalSupport, and knodeBlockingIoDispatcher edges
+            expect(KNodeAbortError(reason = IllegalStateException()).message).toContain("IllegalStateException")
+            expect(KNodeAbortError(reason = "str-abort").message).toBe("str-abort")
+            expect(KNodeAbortError(reason = "x", message = "custom-abort").message).toBe("custom-abort")
+            expect(KNodeAssertionError(operator = null, actual = 1, expected = 2).message).toContain("actual=1, expected=2")
+
+            var negSigErr: String? = null
+            try {
+                KNodeSignalSupport.parsePosixSignalNumber("-1")
+            } catch (err: KNodeException) {
+                negSigErr = err.code
+            }
+            expect(negSigErr).toBe("ERR_UNKNOWN_SIGNAL")
+
+            var highSigErr: String? = null
+            try {
+                KNodeSignalSupport.parsePosixSignalNumber("65")
+            } catch (err: KNodeException) {
+                highSigErr = err.code
+            }
+            expect(highSigErr).toBe("ERR_UNKNOWN_SIGNAL")
+
+            val ioRes = withContext(knodeBlockingIoDispatcher) { "io-ok" }
+            expect(ioRes).toBe("io-ok")
         }
     }
 }

@@ -415,5 +415,74 @@ object SdpParser {
         priority: Long,
         address: String,
         port: Int
-    ): String = "candidate:$foundation $component $protocol $priority $address $port typ host"
+    ): String = formatCandidateString(
+        foundation = foundation,
+        component = component,
+        protocol = protocol,
+        priority = priority,
+        address = address,
+        port = port,
+        type = "host"
+    )
+
+    fun formatSrflxCandidateString(
+        foundation: String,
+        component: Int,
+        protocol: String,
+        priority: Long,
+        address: String,
+        port: Int,
+        relatedAddress: String,
+        relatedPort: Int
+    ): String = formatCandidateString(
+        foundation = foundation,
+        component = component,
+        protocol = protocol,
+        priority = priority,
+        address = address,
+        port = port,
+        type = "srflx",
+        relatedAddress = relatedAddress,
+        relatedPort = relatedPort
+    )
+
+    fun formatRelayCandidateString(
+        foundation: String,
+        component: Int,
+        protocol: String,
+        priority: Long,
+        address: String,
+        port: Int,
+        relatedAddress: String,
+        relatedPort: Int
+    ): String = formatCandidateString(
+        foundation = foundation,
+        component = component,
+        protocol = protocol,
+        priority = priority,
+        address = address,
+        port = port,
+        type = "relay",
+        relatedAddress = relatedAddress,
+        relatedPort = relatedPort
+    )
+
+    private fun formatCandidateString(
+        foundation: String,
+        component: Int,
+        protocol: String,
+        priority: Long,
+        address: String,
+        port: Int,
+        type: String,
+        relatedAddress: String? = null,
+        relatedPort: Int? = null
+    ): String {
+        val base = "candidate:$foundation $component $protocol $priority $address $port typ $type"
+        return if (relatedAddress != null && relatedPort != null) {
+            "$base raddr $relatedAddress rport $relatedPort"
+        } else {
+            base
+        }
+    }
 }

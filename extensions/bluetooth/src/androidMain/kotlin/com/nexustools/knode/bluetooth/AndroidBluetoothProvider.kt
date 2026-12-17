@@ -61,12 +61,9 @@ internal class AndroidBluetoothProvider(
     override val isSupported: Boolean
         get() {
             val ctx = contextProvider() ?: return false
-            val hasBle = try {
-                ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) ||
-                    ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
-            } catch (_: Throwable) {
-                false
-            }
+            val pm = ctx.packageManager ?: return false
+            val hasBle = pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH_LE) ||
+                pm.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
             return hasBle && resolveAdapter() != null
         }
 
@@ -79,12 +76,14 @@ internal class AndroidBluetoothProvider(
     override suspend fun getDevices(): List<BluetoothDeviceInfo> {
         val adapter = resolveAdapter() ?: return emptyList()
         val out = LinkedHashMap<String, BluetoothDeviceInfo>()
-        try {
-            for (dev in adapter.bondedDevices.orEmpty()) {
-                discoveredDevices[dev.address] = dev
-                out[dev.address] = toDeviceInfo(dev, paired = true)
-            }
+        val bondedDevices = try {
+            adapter.bondedDevices.orEmpty()
         } catch (_: SecurityException) {
+            emptySet()
+        }
+        for (dev in bondedDevices) {
+            discoveredDevices[dev.address] = dev
+            out[dev.address] = toDeviceInfo(dev, paired = true)
         }
         for ((addr, dev) in discoveredDevices) {
             if (addr !in out) {
@@ -105,13 +104,53 @@ internal class AndroidBluetoothProvider(
                     discoveredDevices[dev.address] = dev
                 }
             }
+            var scanStarted = false
+            var primaryError: Throwable? = null
             try {
                 scanner.startScan(callback)
+                scanStarted = true
                 delay(800L)
-                scanner.stopScan(callback)
             } catch (sec: SecurityException) {
-                throw BluetoothException(BluetoothException.SECURITY_ERROR, sec.message ?: "Bluetooth scan permission denied.", sec)
-            } catch (_: Throwable) {
+                val err = BluetoothException(BluetoothException.SECURITY_ERROR, sec.message ?: "Bluetooth scan permission denied.", sec)
+                primaryError = err
+                throw err
+            } catch (ise: IllegalStateException) {
+                val err = BluetoothException(BluetoothException.INVALID_STATE_ERROR, ise.message ?: "Bluetooth scanner unavailable.", ise)
+                primaryError = err
+                throw err
+            } catch (t: Throwable) {
+                primaryError = t
+                throw t
+            } finally {
+                if (scanStarted) {
+                    try {
+                        scanner.stopScan(callback)
+                    } catch (sec: SecurityException) {
+                        val stopErr = BluetoothException(
+                            BluetoothException.SECURITY_ERROR,
+                            sec.message ?: "Bluetooth scan stop permission denied.",
+                            sec
+                        )
+                        val existing = primaryError
+                        if (existing != null) {
+                            existing.addSuppressed(stopErr)
+                        } else {
+                            throw stopErr
+                        }
+                    } catch (ise: IllegalStateException) {
+                        val stopErr = BluetoothException(
+                            BluetoothException.INVALID_STATE_ERROR,
+                            ise.message ?: "Bluetooth scanner unavailable while stopping scan.",
+                            ise
+                        )
+                        val existing = primaryError
+                        if (existing != null) {
+                            existing.addSuppressed(stopErr)
+                        } else {
+                            throw stopErr
+                        }
+                    }
+                }
             }
         }
         return getDevices()
@@ -126,7 +165,7 @@ internal class AndroidBluetoothProvider(
             null
         } ?: throw BluetoothException(BluetoothException.NOT_FOUND_ERROR, "Bluetooth device '$deviceId' not found.")
 
-        gattByDeviceId[deviceId]?.let { existing ->
+        synchronized(lock) { gattByDeviceId[deviceId] }?.let { existing ->
             val mgr = resolveManager()
             if (mgr != null && mgr.getConnectionState(dev, BluetoothProfile.GATT) == BluetoothProfile.STATE_CONNECTED) {
                 return toDeviceInfo(dev, paired = true, gatt = existing)
@@ -146,7 +185,9 @@ internal class AndroidBluetoothProvider(
                         connectWaiters.remove(deviceId)
                         cont.resumeWithException(BluetoothException(BluetoothException.NETWORK_ERROR, "connectGatt returned null."))
                     } else {
-                        gattByDeviceId[deviceId] = gatt
+                        synchronized(lock) {
+                            gattByDeviceId[deviceId] = gatt
+                        }
                     }
                 } catch (sec: SecurityException) {
                     connectWaiters.remove(deviceId)
@@ -161,13 +202,16 @@ internal class AndroidBluetoothProvider(
     }
 
     override suspend fun disconnect(deviceId: String) {
-        val gatt = gattByDeviceId.remove(deviceId) ?: return
+        val gatt = synchronized(lock) { gattByDeviceId.remove(deviceId) } ?: return
         try {
             gatt.disconnect()
             gatt.close()
-        } catch (_: Throwable) {
+        } catch (sec: SecurityException) {
+            throw BluetoothException(BluetoothException.SECURITY_ERROR, sec.message ?: "Permission denied disconnecting '$deviceId'.", sec)
+        } finally {
+            val listener = synchronized(lock) { disconnectionListener }
+            listener?.invoke(deviceId)
         }
-        disconnectionListener?.invoke(deviceId)
     }
 
     override suspend fun getPrimaryServices(deviceId: String, serviceUuid: String?): List<BluetoothGattServiceInfo> {
@@ -240,16 +284,25 @@ internal class AndroidBluetoothProvider(
         } else {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         }
+        val key = "$deviceId|$serviceUuid|$characteristicUuid"
         if (Build.VERSION.SDK_INT >= 33) {
-            val status = gatt.writeCharacteristic(ch, value, writeType)
-            if (status != android.bluetooth.BluetoothStatusCodes.SUCCESS) {
-                throw BluetoothException(BluetoothException.NETWORK_ERROR, "writeCharacteristic failed with status=$status")
+            if (!withResponse) {
+                val status = gatt.writeCharacteristic(ch, value, writeType)
+                if (status != android.bluetooth.BluetoothStatusCodes.SUCCESS) {
+                    throw BluetoothException(BluetoothException.NETWORK_ERROR, "writeCharacteristic failed with status=$status")
+                }
+                return
             }
-            if (!withResponse) return
-            val key = "$deviceId|$serviceUuid|$characteristicUuid"
             withTimeoutOrNull(10_000L) {
                 suspendCancellableCoroutine<Unit> { cont ->
                     writeCharWaiters[key] = cont
+                    val status = gatt.writeCharacteristic(ch, value, writeType)
+                    if (status != android.bluetooth.BluetoothStatusCodes.SUCCESS) {
+                        writeCharWaiters.remove(key)
+                        cont.resumeWithException(
+                            BluetoothException(BluetoothException.NETWORK_ERROR, "writeCharacteristic failed with status=$status")
+                        )
+                    }
                 }
             } ?: run {
                 writeCharWaiters.remove(key)
@@ -259,7 +312,6 @@ internal class AndroidBluetoothProvider(
         }
         ch.writeType = writeType
         ch.value = value
-        val key = "$deviceId|$serviceUuid|$characteristicUuid"
         withTimeoutOrNull(10_000L) {
             suspendCancellableCoroutine<Unit> { cont ->
                 writeCharWaiters[key] = cont
@@ -311,20 +363,26 @@ internal class AndroidBluetoothProvider(
         val desc = findDescriptor(gatt, serviceUuid, characteristicUuid, descriptorUuid)
             ?: throw BluetoothException(BluetoothException.NOT_FOUND_ERROR, "Descriptor '$descriptorUuid' not found.")
         val key = "$deviceId|$serviceUuid|$characteristicUuid|$descriptorUuid"
-        if (Build.VERSION.SDK_INT >= 33) {
-            val status = gatt.writeDescriptor(desc, value)
-            if (status != android.bluetooth.BluetoothStatusCodes.SUCCESS) {
-                throw BluetoothException(BluetoothException.NETWORK_ERROR, "writeDescriptor failed with status=$status")
-            }
-        } else {
-            desc.value = value
-            if (!gatt.writeDescriptor(desc)) {
-                throw BluetoothException(BluetoothException.NETWORK_ERROR, "writeDescriptor() failed.")
-            }
-        }
         withTimeoutOrNull(10_000L) {
             suspendCancellableCoroutine<Unit> { cont ->
                 writeDescWaiters[key] = cont
+                if (Build.VERSION.SDK_INT >= 33) {
+                    val status = gatt.writeDescriptor(desc, value)
+                    if (status != android.bluetooth.BluetoothStatusCodes.SUCCESS) {
+                        writeDescWaiters.remove(key)
+                        cont.resumeWithException(
+                            BluetoothException(BluetoothException.NETWORK_ERROR, "writeDescriptor failed with status=$status")
+                        )
+                    }
+                } else {
+                    desc.value = value
+                    if (!gatt.writeDescriptor(desc)) {
+                        writeDescWaiters.remove(key)
+                        cont.resumeWithException(
+                            BluetoothException(BluetoothException.NETWORK_ERROR, "writeDescriptor() failed.")
+                        )
+                    }
+                }
             }
         } ?: run {
             writeDescWaiters.remove(key)
@@ -366,29 +424,48 @@ internal class AndroidBluetoothProvider(
     override fun setCharacteristicNotificationListener(
         listener: ((deviceId: String, serviceUuid: String, characteristicUuid: String, value: ByteArray) -> Unit)?
     ) {
-        notificationListener = listener
+        synchronized(lock) {
+            notificationListener = listener
+        }
     }
 
     override fun setDisconnectionListener(listener: ((deviceId: String) -> Unit)?) {
-        disconnectionListener = listener
+        synchronized(lock) {
+            disconnectionListener = listener
+        }
     }
 
     override fun dispose() {
-        for (gatt in gattByDeviceId.values) {
+        val gatts = synchronized(lock) {
+            notificationListener = null
+            disconnectionListener = null
+            discoveredDevices.clear()
+            gattByDeviceId.values.toList().also { gattByDeviceId.clear() }
+        }
+        var securityFailure: SecurityException? = null
+        for (gatt in gatts) {
             try {
                 gatt.disconnect()
                 gatt.close()
-            } catch (_: Throwable) {
+            } catch (sec: SecurityException) {
+                if (securityFailure == null) {
+                    securityFailure = sec
+                } else {
+                    securityFailure.addSuppressed(sec)
+                }
             }
         }
-        gattByDeviceId.clear()
-        discoveredDevices.clear()
-        notificationListener = null
-        disconnectionListener = null
+        if (securityFailure != null) {
+            throw BluetoothException(
+                BluetoothException.SECURITY_ERROR,
+                securityFailure.message ?: "SecurityException while closing Android Bluetooth GATT.",
+                securityFailure
+            )
+        }
     }
 
     private fun requireConnectedGatt(deviceId: String): BluetoothGatt =
-        gattByDeviceId[deviceId]
+        synchronized(lock) { gattByDeviceId[deviceId] }
             ?: throw BluetoothException(BluetoothException.INVALID_STATE_ERROR, "GATT server for '$deviceId' is not connected.")
 
     private fun findCharacteristic(gatt: BluetoothGatt, svcUuid: String, charUuid: String): BluetoothGattCharacteristic? {
@@ -463,10 +540,10 @@ internal class AndroidBluetoothProvider(
                 val cont = connectWaiters.remove(id)
                 cont?.resume(toDeviceInfo(gatt.device, paired = true, gatt = gatt))
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                gattByDeviceId.remove(id)
+                synchronized(lock) { gattByDeviceId.remove(id) }
                 val cont = connectWaiters.remove(id)
                 cont?.resumeWithException(BluetoothException(BluetoothException.NETWORK_ERROR, "Disconnected (status=$status)."))
-                disconnectionListener?.invoke(id)
+                synchronized(lock) { disconnectionListener }?.invoke(id)
             }
         }
 
@@ -518,7 +595,7 @@ internal class AndroidBluetoothProvider(
             val id = gatt.device.address
             val svcUuid = characteristic.service?.uuid?.toString()?.lowercase().orEmpty()
             val charUuid = characteristic.uuid.toString().lowercase()
-            notificationListener?.invoke(id, svcUuid, charUuid, value)
+            synchronized(lock) { notificationListener }?.invoke(id, svcUuid, charUuid, value)
         }
 
         @Deprecated("Deprecated in API 33")
@@ -559,3 +636,5 @@ internal class AndroidBluetoothProvider(
         const val CCCD_UUID: String = "00002902-0000-1000-8000-00805f9b34fb"
     }
 }
+
+internal actual fun createPlatformBluetoothProvider(): BluetoothProvider = AndroidBluetoothProvider()

@@ -85,9 +85,20 @@ open class Readable(
         StreamListenerHandle(this, "close", KNodeEventListener { listener() })
 
     fun destroy(error: Throwable? = null): Readable {
-        if (error != null) state.fail(error)
-        dispose()
+        try {
+            if (error != null) state.fail(error)
+        } finally {
+            dispose()
+        }
         return this
+    }
+
+    protected fun failQuietlyIfUnhandled(error: Throwable) {
+        try {
+            state.fail(error, emitOnlyIfListened = true)
+        } finally {
+            dispose()
+        }
     }
 
     override fun close(): KNodePromise<Unit> {

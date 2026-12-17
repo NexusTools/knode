@@ -14,7 +14,7 @@ class CustomClaudeProvider(
     customPricing: Map<String, ModelPricing>? = null,
     fetchModule: KNodeFetchModule = KNodeModuleAccess.fetch()
 ) : ClaudeProvider(
-    apiKey = apiKey.ifBlank { "custom-key" },
+    apiKey = apiKey,
     model = model.ifBlank { "custom-claude" },
     customPricing = customPricing,
     baseUrl = baseUrl.ifBlank { "http://localhost:8080" },

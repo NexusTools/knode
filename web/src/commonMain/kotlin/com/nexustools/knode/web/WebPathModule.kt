@@ -312,6 +312,6 @@ class WebPathModule private constructor(
             }
         }
         sb.append('$')
-        return Regex(sb.toString())
+        return if (isWin32) Regex(sb.toString(), RegexOption.IGNORE_CASE) else Regex(sb.toString())
     }
 }

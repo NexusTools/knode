@@ -2,108 +2,127 @@
 
 package com.nexustools.knode.nodejs
 
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.runtime.KNodeMemoryUsage
 import com.nexustools.knode.runtime.KNodeProcessBackend
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * [KNodeProcessBackend] delegating 1:1 to Node.js `globalThis.process` without eagerly requiring built-in modules.
  */
 class NodeJsProcessBackend : KNodeProcessBackend {
-    private val rawProcess: JsAny
-        get() = NodeJsModuleBridge.globalProcessObject()
+    private inline fun proc(): NodeProcessExternal = jsGlobalProcess()
+
+    private var cachedStdin: KNodeReadable? = null
+    private var stdinResolved: Boolean = false
+    private var cachedStdout: KNodeWritable? = null
+    private var stdoutResolved: Boolean = false
+    private var cachedStderr: KNodeWritable? = null
+    private var stderrResolved: Boolean = false
 
     override val pid: Int
-        get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(rawProcess, "pid")) ?: 0
+        get() = proc().pid
 
     override val ppid: Int
-        get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(rawProcess, "ppid")) ?: 0
+        get() = proc().ppid
 
     override val platform: String
-        get() = NodeJsModuleBridge.currentPlatform()
+        get() = jsCurrentPlatform()
 
     override val arch: String
-        get() = NodeJsModuleBridge.currentArch()
+        get() = jsCurrentArch()
 
     override val argv: List<String>
-        get() = NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.getProp(rawProcess, "argv"))
+        get() = NodeJsHelpers.toKotlinStringList(proc().argv)
 
     override val execPath: String
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(rawProcess, "execPath")) ?: ""
+        get() = proc().execPath ?: ""
 
     override val execArgv: List<String>
-        get() = NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.getProp(rawProcess, "execArgv"))
+        get() = NodeJsHelpers.toKotlinStringList(proc().execArgv)
 
-    override val stdin: KNodeReadable? by lazy {
-        NodeJsModuleBridge.getProp(rawProcess, "stdin")?.let { NodeJsReadableAdapter(it) }
-    }
+    override val stdin: KNodeReadable?
+        get() {
+            if (!stdinResolved) {
+                stdinResolved = true
+                cachedStdin = proc().stdin?.let { NodeJsReadableAdapter(it) }
+            }
+            return cachedStdin
+        }
 
-    override val stdout: KNodeWritable? by lazy {
-        NodeJsModuleBridge.getProp(rawProcess, "stdout")?.let { NodeJsWritableAdapter(it) }
-    }
+    override val stdout: KNodeWritable?
+        get() {
+            if (!stdoutResolved) {
+                stdoutResolved = true
+                cachedStdout = proc().stdout?.let { NodeJsWritableAdapter(it) }
+            }
+            return cachedStdout
+        }
 
-    override val stderr: KNodeWritable? by lazy {
-        NodeJsModuleBridge.getProp(rawProcess, "stderr")?.let { NodeJsWritableAdapter(it) }
-    }
+    override val stderr: KNodeWritable?
+        get() {
+            if (!stderrResolved) {
+                stderrResolved = true
+                cachedStderr = proc().stderr?.let { NodeJsWritableAdapter(it) }
+            }
+            return cachedStderr
+        }
 
-    override fun cwd(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawProcess, "cwd")) ?: "/"
+    override fun cwd(): String = proc().cwd()
 
     override fun chdir(directory: String) {
-        NodeJsModuleBridge.call1(rawProcess, "chdir", NodeJsModuleBridge.fromString(directory))
+        mapNodeError { proc().chdir(directory) }
     }
 
     override fun envSnapshot(): Map<String, String> =
-        NodeJsHelpers.toKotlinStringMap(NodeJsModuleBridge.getProp(rawProcess, "env"))
+        NodeJsHelpers.toKotlinStringMap(proc().env)
 
     override fun getEnv(name: String): String? {
-        val env = NodeJsModuleBridge.getProp(rawProcess, "env") ?: return null
-        return NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(env, name))
+        val env = proc().env ?: return null
+        return jsAsString(jsGetProp(env, name))
     }
 
     override fun setEnv(name: String, value: String) {
-        val env = NodeJsModuleBridge.getProp(rawProcess, "env") ?: return
-        NodeJsModuleBridge.setProp(env, name, NodeJsModuleBridge.fromString(value))
+        val env = proc().env ?: return
+        jsSetProp(env, name, jsFromString(value))
     }
 
     override fun unsetEnv(name: String) {
-        val env = NodeJsModuleBridge.getProp(rawProcess, "env") ?: return
-        NodeJsModuleBridge.deleteProp(env, name)
+        val env = proc().env ?: return
+        jsDeleteProp(env, name)
     }
 
     override fun memoryUsage(): KNodeMemoryUsage {
-        val raw = NodeJsModuleBridge.call0(rawProcess, "memoryUsage") ?: return KNodeMemoryUsage(0L, 0L, 0L)
+        val raw = proc().memoryUsage() ?: return KNodeMemoryUsage(0L, 0L, 0L)
         return KNodeMemoryUsage(
-            rss = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "rss"))?.toLong() ?: 0L,
-            heapTotal = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "heapTotal"))?.toLong() ?: 0L,
-            heapUsed = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "heapUsed"))?.toLong() ?: 0L,
-            external = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "external"))?.toLong() ?: 0L,
-            arrayBuffers = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "arrayBuffers"))?.toLong() ?: 0L
+            rss = raw.rss.toLong(),
+            heapTotal = raw.heapTotal.toLong(),
+            heapUsed = raw.heapUsed.toLong(),
+            external = raw.externalBytes.toLong(),
+            arrayBuffers = raw.arrayBuffers.toLong()
         )
     }
 
-    override fun hrtimeNanos(): Long = NodeJsModuleBridge.hrtimeNanos().toLong()
+    override fun hrtimeNanos(): Long = jsHrtimeNanos().toLong()
 
     override fun exit(code: Int): Nothing {
-        NodeJsModuleBridge.call1(rawProcess, "exit", NodeJsModuleBridge.fromInt(code))
-        throw IllegalStateException("process.exit($code) returned unexpectedly")
+        proc().exit(code)
+        throw KNodeException(
+            message = "process.exit($code) returned unexpectedly",
+            code = "ERR_PROCESS_EXIT"
+        )
     }
 
     override fun abort(): Nothing {
-        NodeJsModuleBridge.call0(rawProcess, "abort")
-        throw IllegalStateException("process.abort() returned unexpectedly")
+        proc().abort()
+        throw KNodeException(
+            message = "process.abort() returned unexpectedly",
+            code = "ERR_PROCESS_ABORT"
+        )
     }
 
     override fun kill(pid: Int, signal: String): Boolean =
-        NodeJsModuleBridge.asBoolean(
-            NodeJsModuleBridge.call2(
-                rawProcess,
-                "kill",
-                NodeJsModuleBridge.fromInt(pid),
-                NodeJsModuleBridge.fromString(signal)
-            )
-        ) ?: false
+        mapNodeError { proc().kill(pid, signal) }
 }

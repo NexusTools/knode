@@ -13,7 +13,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -27,13 +26,15 @@ class DaemonHost(
     logBufferCapacity: Int = 2_000,
     val aliases: Map<String, List<String>> = emptyMap(),
     val logBuffer: DaemonLogBuffer = DaemonLogBuffer(logBufferCapacity),
-    private val stderrWriter: (String) -> Unit = ::writeToProcessStderr
+    private val stderrWriter: ((String) -> Unit)? = null
 ) {
     private val lock = KNodePlatformLock()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val shutdownDeferred = CompletableDeferred<Int>()
     private var activeContract: DaemonLaunchContract? = null
     private var logListenerDispose: (() -> Unit)? = null
+    private var shutdownFlushDispose: (() -> Unit)? = null
+    private var shutdownAfterResponseFlush: Boolean = false
     private var started: Boolean = false
     private var stopped: Boolean = false
 
@@ -80,12 +81,21 @@ class DaemonHost(
             override suspend fun shutdown(gracefulTimeoutMs: Long): Boolean {
                 val accepted = service.shutdown(gracefulTimeoutMs)
                 if (accepted) {
-                    scope.launch {
-                        delay(10L)
-                        requestStop(DaemonExitCodes.OK)
+                    lock.withLock {
+                        shutdownAfterResponseFlush = true
                     }
                 }
                 return accepted
+            }
+        }
+
+        val shutdownOps = buildSet {
+            add(DaemonIpcOp.SHUTDOWN)
+            for (alias in aliases[DaemonIpcOp.SHUTDOWN].orEmpty()) {
+                val trimmed = alias.trim()
+                if (trimmed.isNotEmpty()) {
+                    add(trimmed)
+                }
             }
         }
 
@@ -95,6 +105,23 @@ class DaemonHost(
                 throw DaemonUnsupportedException(
                     "Failed to start daemon IPC server on endpoint '${contract.endpointName}'."
                 )
+            }
+            val disposeFlush = bridge.onResponseFlushed { req, resp ->
+                if (req.op !in shutdownOps || !resp.ok) return@onResponseFlushed
+                val shouldStop = lock.withLock {
+                    if (shutdownAfterResponseFlush) {
+                        shutdownAfterResponseFlush = false
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldStop) {
+                    requestStop(DaemonExitCodes.OK)
+                }
+            }
+            lock.withLock {
+                shutdownFlushDispose = disposeFlush
             }
             bridge.serve(wrappedService, aliases)
             val disposeLog = logBuffer.onAppend { entry ->
@@ -112,11 +139,17 @@ class DaemonHost(
             }
             bridge.publishState(DaemonLifecycleState.RUNNING, "Daemon host started")
         } catch (t: Throwable) {
-            lock.withLock {
+            val (disposeLog, disposeFlush) = lock.withLock {
                 started = false
+                shutdownAfterResponseFlush = false
+                val dLog = logListenerDispose
+                val dFlush = shutdownFlushDispose
+                logListenerDispose = null
+                shutdownFlushDispose = null
+                dLog to dFlush
             }
-            logListenerDispose?.invoke()
-            logListenerDispose = null
+            disposeFlush?.invoke()
+            disposeLog?.invoke()
             bridge.stopServer()
             throw t
         }
@@ -216,22 +249,45 @@ class DaemonHost(
             message = message
         )
         val stderrText = if (message.endsWith('\n')) message else "$message\n"
-        stderrWriter(stderrText)
+        val customWriter = stderrWriter
+        if (customWriter != null) {
+            customWriter(stderrText)
+        } else {
+            writeDefaultStderr(stderrText)
+        }
+    }
+
+    private fun writeDefaultStderr(text: String) {
+        val stderr = KNodeProcess.stderr
+        if (!stderr.isWritable) return
+        try {
+            stderr.write(text)
+        } catch (e: KNodeException) {
+            appendLog(
+                level = DaemonLogLevel.WARN,
+                source = "daemon",
+                message = "Unable to mirror diagnostic error to process stderr (${e.code}): ${e.message ?: "write failed"}"
+            )
+        }
     }
 
     fun stop(exitCode: Int = DaemonExitCodes.OK, reason: String? = "Daemon host stopped") {
-        val (contractSnapshot, disposeLog) = lock.withLock {
+        val (contractSnapshot, disposables) = lock.withLock {
             if (stopped) {
                 null
             } else {
                 stopped = true
+                shutdownAfterResponseFlush = false
                 val c = activeContract
-                val d = logListenerDispose
+                val dLog = logListenerDispose
+                val dFlush = shutdownFlushDispose
                 logListenerDispose = null
-                c to d
+                shutdownFlushDispose = null
+                c to (dLog to dFlush)
             }
         } ?: return
-        disposeLog?.invoke()
+        disposables.second?.invoke()
+        disposables.first?.invoke()
         if (bridge.isServerRunning) {
             bridge.publishState(DaemonLifecycleState.STOPPED, reason)
         }
@@ -246,17 +302,6 @@ class DaemonHost(
     }
 
     companion object {
-        private fun writeToProcessStderr(text: String) {
-            val stderr = KNodeProcess.stderr
-            if (stderr.isWritable) {
-                try {
-                    stderr.write(text)
-                } catch (_: KNodeException) {
-                    // Best-effort stderr diagnostic; retain in logBuffer when process stderr is closed/unavailable.
-                }
-            }
-        }
-
         suspend fun run(
             args: List<String>,
             service: DaemonIpcService,
@@ -267,7 +312,7 @@ class DaemonHost(
             logBufferCapacity: Int = 2_000,
             registerSignalHandlers: Boolean = true,
             logBuffer: DaemonLogBuffer = DaemonLogBuffer(logBufferCapacity),
-            stderrWriter: (String) -> Unit = ::writeToProcessStderr
+            stderrWriter: ((String) -> Unit)? = null
         ): Int {
             val contract = try {
                 DaemonLaunchContract.parse(args = args, env = env, defaultEndpoint = defaultEndpoint)
@@ -294,7 +339,7 @@ class DaemonHost(
             logBufferCapacity: Int = 2_000,
             registerSignalHandlers: Boolean = true,
             logBuffer: DaemonLogBuffer = DaemonLogBuffer(logBufferCapacity),
-            stderrWriter: (String) -> Unit = ::writeToProcessStderr
+            stderrWriter: ((String) -> Unit)? = null
         ): Int {
             val host = DaemonHost(
                 bridge = bridge,

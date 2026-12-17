@@ -1,5 +1,6 @@
 package com.nexustools.knode.gamepad
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlin.math.hypot
 
 /**
@@ -23,6 +24,7 @@ object GamepadLayoutMapper {
     const val DEFAULT_STICK_DEADZONE: Float = 0.14f
     const val DEFAULT_TRIGGER_DEADZONE: Float = 0.05f
 
+    private val mappingLock = KNodePlatformLock()
     private val customMappingsByVidPid = mutableMapOf<Long, GamepadHardwareMapping>()
     private val customMappingsByName = mutableMapOf<String, GamepadHardwareMapping>()
 
@@ -224,16 +226,20 @@ object GamepadLayoutMapper {
 
     fun registerSdlMapping(sdlLine: String): GamepadHardwareMapping? {
         val parsed = parseSdlMappingString(sdlLine) ?: return null
-        if (parsed.vendorId != 0 || parsed.productId != 0) {
-            customMappingsByVidPid[vidPidKey(parsed.vendorId, parsed.productId)] = parsed
+        mappingLock.withLock {
+            if (parsed.vendorId != 0 || parsed.productId != 0) {
+                customMappingsByVidPid[vidPidKey(parsed.vendorId, parsed.productId)] = parsed
+            }
+            customMappingsByName[parsed.profileName.lowercase()] = parsed
         }
-        customMappingsByName[parsed.profileName.lowercase()] = parsed
         return parsed
     }
 
     fun clearCustomMappings() {
-        customMappingsByVidPid.clear()
-        customMappingsByName.clear()
+        mappingLock.withLock {
+            customMappingsByVidPid.clear()
+            customMappingsByName.clear()
+        }
     }
 
     fun resolveMapping(
@@ -242,8 +248,10 @@ object GamepadLayoutMapper {
         deviceName: String,
         usePositionalSwitchLayout: Boolean = true
     ): GamepadHardwareMapping {
-        customMappingsByVidPid[vidPidKey(vendorId, productId)]?.let { return it }
-        customMappingsByName[deviceName.lowercase()]?.let { return it }
+        mappingLock.withLock {
+            customMappingsByVidPid[vidPidKey(vendorId, productId)]?.let { return it }
+            customMappingsByName[deviceName.lowercase()]?.let { return it }
+        }
         val profile = detectProfile(vendorId, productId, deviceName)
         return when (profile) {
             ControllerHardwareProfile.XBOX_ONE_SERIES,

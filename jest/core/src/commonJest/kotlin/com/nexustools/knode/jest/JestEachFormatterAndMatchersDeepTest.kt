@@ -3,6 +3,7 @@ package com.nexustools.knode.jest
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.jest.dsl.JestEachFormatter
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.jest.expect.AssertionFailureError

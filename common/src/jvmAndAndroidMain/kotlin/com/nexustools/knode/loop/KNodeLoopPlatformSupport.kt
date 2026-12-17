@@ -47,6 +47,17 @@ internal actual class KNodePlatformWaitSignal actual constructor() {
 internal actual object KNodeLoopPlatformSupport {
     private val currentLoopLocal = ThreadLocal<KNodeEventLoop?>()
     private val internalFrameDepthLocal = ThreadLocal<Int>()
+    private val defaultHook: KNodeEventLoopHook = object : KNodeEventLoopHook {
+        override val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
+
+        override fun currentTimeMillis(): Long = System.currentTimeMillis()
+
+        override fun monotonicNanos(): Long = knodeMonotonicNanos()
+
+        override fun wakeUp() {
+            // Loop wait signals handle direct wakeups; no external OS wake required by default.
+        }
+    }
 
     actual fun currentLoop(): KNodeEventLoop? = currentLoopLocal.get()
 
@@ -68,15 +79,5 @@ internal actual object KNodeLoopPlatformSupport {
         }
     }
 
-    actual fun createDefaultHook(): KNodeEventLoopHook = object : KNodeEventLoopHook {
-        override val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
-
-        override fun currentTimeMillis(): Long = System.currentTimeMillis()
-
-        override fun monotonicNanos(): Long = System.nanoTime()
-
-        override fun wakeUp() {
-            // Loop wait signals handle direct wakeups; no external OS wake required by default.
-        }
-    }
+    actual fun createDefaultHook(): KNodeEventLoopHook = defaultHook
 }

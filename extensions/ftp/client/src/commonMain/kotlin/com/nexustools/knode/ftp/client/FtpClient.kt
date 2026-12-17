@@ -28,6 +28,7 @@ import com.nexustools.knode.model.KNodeStreamOptions
 import com.nexustools.knode.modules.net.KNodeNet
 import com.nexustools.knode.modules.stream.Readable
 import com.nexustools.knode.modules.stream.Writable
+import com.nexustools.knode.modules.tls.KNodeTlsUpgrade
 import com.nexustools.knode.modules.tls.KNodeTls
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.promise.KNodePromiseResolvers
@@ -759,7 +760,7 @@ open class FtpClient(
                 detachTransportListeners()
                 val leftover = codec.drainBufferedLeftoverBytes()
                 codec.reset()
-                FtpTlsClientUpgrader.upgradeClient(
+                KNodeTlsUpgrade.upgradeClient(
                     socket = rawSock,
                     initialBufferedBytes = leftover,
                     tlsOptions = options.tlsOptions.copy(

@@ -459,6 +459,134 @@ open class KNodeWindowsCoffObjectPartitioner(
     }
 
     /**
+     * Extracts `(undefinedExternalSymbols, definedExternalOrWeakSymbols)` from a PE/COFF or BigObj
+     * [objectFile] without invoking any external linker.
+     */
+    open fun collectUndefinedAndDefinedSymbolsFromObject(objectFile: File): Pair<Set<String>, Set<String>> {
+        if (!objectFile.isFile) return emptySet<String>() to emptySet()
+        val parsed = parseCoff(objectFile.readBytes(), parseRelocsAndData = false)
+            ?: return emptySet<String>() to emptySet()
+        val undefined = linkedSetOf<String>()
+        val defined = linkedSetOf<String>()
+        for (sym in parsed.symBySlot) {
+            if (sym == null || sym.name.isEmpty()) continue
+            when (sym.storageClass) {
+                IMAGE_SYM_CLASS_EXTERNAL -> {
+                    if (sym.secNum == 0) {
+                        undefined.add(sym.name)
+                    } else if (sym.secNum > 0 || sym.secNum == -1) {
+                        defined.add(sym.name)
+                    }
+                }
+                IMAGE_SYM_CLASS_WEAK_EXTERNAL -> defined.add(sym.name)
+            }
+        }
+        return undefined to defined
+    }
+
+    /**
+     * Collects all external symbols (defined symbols and `__imp_*` / thunk imports) provided by an
+     * AR [archiveFile], using its `"/"` / `"/SYM64/"` linker index when present and falling back to
+     * COFF object and short-import header inspection otherwise.
+     */
+    open fun collectAllDefinedSymbolsFromArchive(archiveFile: File): Set<String> {
+        if (!archiveFile.isFile) return emptySet()
+        val bytes = archiveFile.readBytes()
+        if (bytes.size < AR_MAGIC.size || !bytes.copyOfRange(0, AR_MAGIC.size).contentEquals(AR_MAGIC)) {
+            if (isKnownCoffMachine(bytes) || isBigObjHeader(bytes)) {
+                return collectUndefinedAndDefinedSymbolsFromObject(archiveFile).second
+            }
+            return emptySet()
+        }
+
+        val collected = linkedSetOf<String>()
+        var foundSymbolIndex = false
+        var offset = AR_MAGIC.size
+        while (offset + AR_MEMBER_HEADER_SIZE <= bytes.size) {
+            if (bytes[offset + 58] != AR_FMAG_0 || bytes[offset + 59] != AR_FMAG_1) break
+            val memberName = String(bytes, offset, 16, Charsets.US_ASCII).trim()
+            val memberSize = String(bytes, offset + 48, 10, Charsets.US_ASCII).trim().toIntOrNull() ?: break
+            val payloadStart = offset + AR_MEMBER_HEADER_SIZE
+            val payloadEnd = payloadStart + memberSize
+            if (payloadEnd > bytes.size) break
+
+            if ((memberName == "/" || memberName == "/SYM64/") && memberSize >= 4) {
+                val isSym64 = memberName == "/SYM64/"
+                val entrySize = if (isSym64) 8 else 4
+                if (memberSize >= entrySize) {
+                    val buf = ByteBuffer.wrap(bytes, payloadStart, memberSize).slice().order(ByteOrder.BIG_ENDIAN)
+                    val symCountLong = if (isSym64) buf.getLong(0) else (buf.getInt(0).toLong() and 0xFFFF_FFFFL)
+                    val symTableBytes = symCountLong * entrySize.toLong()
+                    if (symCountLong >= 0L && symTableBytes in 0L..(memberSize - entrySize).toLong()) {
+                        val strStart = payloadStart + entrySize + symTableBytes.toInt()
+                        var cursor = strStart
+                        var parsedCount = 0L
+                        while (cursor < payloadEnd && parsedCount < symCountLong) {
+                            var end = cursor
+                            while (end < payloadEnd && bytes[end] != 0.toByte()) {
+                                end++
+                            }
+                            if (end > cursor) {
+                                collected.add(String(bytes, cursor, end - cursor, Charsets.UTF_8))
+                            }
+                            cursor = end + 1
+                            parsedCount++
+                        }
+                        if (parsedCount > 0L || symCountLong == 0L) {
+                            foundSymbolIndex = true
+                            break
+                        }
+                    }
+                }
+            } else if (memberName != "//" && memberSize >= COFF_HEADER_SIZE) {
+                val memberBytes = bytes.copyOfRange(payloadStart, payloadEnd)
+                if (isShortImportHeader(memberBytes)) {
+                    val symName = readNullTerminatedString(memberBytes, COFF_HEADER_SIZE)
+                    if (symName.isNotEmpty()) {
+                        collected.add("__imp_$symName")
+                        val importFlags = readU16LE(memberBytes, 18)
+                        val importType = importFlags and 0x3
+                        if (importType == 0) {
+                            collected.add(symName)
+                        }
+                    }
+                } else if (isKnownCoffMachine(memberBytes) || isBigObjHeader(memberBytes)) {
+                    val parsed = parseCoff(memberBytes, parseRelocsAndData = false)
+                    if (parsed != null) {
+                        for (sym in parsed.symBySlot) {
+                            if (sym == null || sym.name.isEmpty()) continue
+                            if (sym.storageClass == IMAGE_SYM_CLASS_WEAK_EXTERNAL ||
+                                (sym.storageClass == IMAGE_SYM_CLASS_EXTERNAL && (sym.secNum > 0 || sym.secNum == -1))
+                            ) {
+                                collected.add(sym.name)
+                            }
+                        }
+                    }
+                }
+            }
+            offset = payloadEnd + (memberSize and 1)
+        }
+        if (foundSymbolIndex && collected.isNotEmpty()) {
+            return collected
+        }
+        return collected
+    }
+
+    private fun isShortImportHeader(bytes: ByteArray): Boolean {
+        if (bytes.size <= COFF_HEADER_SIZE) return false
+        val sig1 = readU16LE(bytes, 0)
+        val sig2 = readU16LE(bytes, 2)
+        val version = readU16LE(bytes, 4)
+        val machine = readU16LE(bytes, 6)
+        return sig1 == 0 &&
+            sig2 == 0xFFFF &&
+            version == 0 &&
+            (machine == IMAGE_FILE_MACHINE_AMD64 ||
+                machine == IMAGE_FILE_MACHINE_I386 ||
+                machine == IMAGE_FILE_MACHINE_ARM64)
+    }
+
+    /**
      * Partitions [objectFiles] into DATA-safe DLL export shards so no shard exceeds [maxExportsPerShard]
      * non-excluded defined external symbols (staying well below the Windows PE 65,535 export limit).
      */

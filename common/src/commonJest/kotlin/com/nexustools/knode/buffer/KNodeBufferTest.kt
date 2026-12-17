@@ -1,8 +1,11 @@
+@file:OptIn(KNodeInternalNativeSpi::class)
+
 package com.nexustools.knode.buffer
 
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
+import com.nexustools.knode.runtime.KNodeInternalNativeSpi
 
 @JestSuite("KNodeBuffer")
 val knodeBufferSuite = jestSuite("KNodeBuffer") {
@@ -313,7 +316,7 @@ val knodeBufferSuite = jestSuite("KNodeBuffer") {
 
             // Lone surrogate -> U+FFFD (EF BF BD), 3-byte char, and full 4-byte surrogate pair
             val utfBuf = KNodeBuffer.alloc(16)
-            expect(utfBuf.write("\uD800", 0, 3, KNodeBufferEncoding.UTF8)).toBe(3)
+            expect(utfBuf.write(charArrayOf(0xD800.toChar()).concatToString(), 0, 3, KNodeBufferEncoding.UTF8)).toBe(3)
             expect(utfBuf.toString(KNodeBufferEncoding.HEX, 0, 3)).toBe("efbfbd")
             expect(utfBuf.write("\u20AC", 0, 3, KNodeBufferEncoding.UTF8)).toBe(3)
             expect(utfBuf.toString(KNodeBufferEncoding.UTF8, 0, 3)).toBe("\u20AC")
@@ -340,6 +343,134 @@ val knodeBufferSuite = jestSuite("KNodeBuffer") {
             expect(KNodeBuffer.EMPTY.indexOf("")).toBe(0)
             expect(KNodeBuffer.from("ab").lastIndexOf("abcd")).toBe(-1)
             expect(KNodeBuffer.from("ab").lastIndexOf("", byteOffset = -5)).toBe(-1)
+
+            // Zero-alloc UTF-8 byteLength across 1, 2, 3, 4-byte & lone surrogate codepoints
+            val utfSample = "a\u00E9\u20AC\uD83D\uDE80${0xD800.toChar()}"
+            expect(KNodeBuffer.byteLength(utfSample, KNodeBufferEncoding.UTF8))
+                .toBe(1 + 2 + 3 + 4 + 3)
+            expect(KNodeBuffer.from("", KNodeBufferEncoding.HEX).length).toBe(0)
+            expect(KNodeBuffer.from("a", KNodeBufferEncoding.HEX).length).toBe(0)
+
+            // readInt(offset, 8, LITTLE_ENDIAN) as well as BIG_ENDIAN
+            val num = KNodeBuffer.alloc(8)
+            num.writeBigInt64LE(-1234567890123L, 0)
+            expect(num.readInt(0, 8, KNodeByteOrder.LITTLE_ENDIAN)).toBe(-1234567890123L)
+        }
+
+        @OptIn(KNodeInternalNativeSpi::class)
+        it("wrapJsHandleMaterializesLazilyAndClearsHandleOnMutation") {
+            expect {
+                KNodeBuffer.wrapJsHandle("bad", -1) { ByteArray(0) }
+            }.toThrow(KNodeException::class)
+
+            val fakeHandle = Any()
+            var materializations = 0
+            val jsBuf = KNodeBuffer.wrapJsHandle(fakeHandle, 4) { handle ->
+                expect(handle).toBe(fakeHandle)
+                materializations++
+                byteArrayOf(0x11, 0x22, 0x33, 0x44)
+            }
+
+            // No materialization on wrap or rawJsHandleOrNull inspection
+            expect(materializations).toBe(0)
+            expect(jsBuf.rawJsHandleOrNull()).toBe(fakeHandle)
+
+            // Empty slice does not materialize
+            expect(jsBuf.subarray(2, 2).length).toBe(0)
+            expect(materializations).toBe(0)
+
+            // Read materializes once and preserves rawJsHandleOrNull
+            expect(jsBuf.readUInt16BE(0)).toBe(0x1122)
+            expect(materializations).toBe(1)
+            expect(jsBuf.readUInt16LE(2)).toBe(0x4433)
+            expect(materializations).toBe(1)
+            expect(jsBuf.rawJsHandleOrNull()).toBe(fakeHandle)
+
+            // Mutating write/set/fill/copy/swap clears rawJsHandleOrNull
+            jsBuf[0] = 0x55
+            expect(jsBuf.rawJsHandleOrNull()).toBeNull()
+            expect(jsBuf[0]).toBe(0x55.toByte())
+
+            val jsBuf2 = KNodeBuffer.wrapJsHandle(fakeHandle, 4) { byteArrayOf(1, 2, 3, 4) }
+            expect(jsBuf2.rawJsHandleOrNull()).toBe(fakeHandle)
+            KNodeBuffer.from(byteArrayOf(9, 8)).copy(jsBuf2)
+            expect(jsBuf2.rawJsHandleOrNull()).toBeNull()
+            expect(jsBuf2.toString(KNodeBufferEncoding.HEX)).toBe("09080304")
+
+            val jsBuf3 = KNodeBuffer.wrapJsHandle(fakeHandle, 4) { byteArrayOf(1, 2, 3, 4) }
+            val sub = jsBuf3.subarray(1, 3)
+            expect(sub.rawJsHandleOrNull()).toBeNull()
+            expect(jsBuf3.rawJsHandleOrNull()).toBeNull()
+            sub.fill(0xAA)
+            expect(jsBuf3.toString(KNodeBufferEncoding.HEX)).toBe("01aaaa04")
+        }
+
+        it("coversDefaultOffsetOverloadsEqualsNotFoundConcatOverflowAndBase64Padding") {
+            val buf = KNodeBuffer.alloc(8)
+            expect(buf.writeInt8(-42)).toBe(1)
+            expect(buf.readInt8()).toBe(-42)
+            expect(buf.writeUInt8(210)).toBe(1)
+            expect(buf.readUInt8()).toBe(210)
+
+            expect(buf.writeInt16LE(-1234)).toBe(2)
+            expect(buf.readInt16LE()).toBe(-1234)
+            expect(buf.writeInt16BE(-2345)).toBe(2)
+            expect(buf.readInt16BE()).toBe(-2345)
+            expect(buf.writeUInt16LE(54321)).toBe(2)
+            expect(buf.readUInt16LE()).toBe(54321)
+            expect(buf.writeUInt16BE(43210)).toBe(2)
+            expect(buf.readUInt16BE()).toBe(43210)
+
+            expect(buf.writeInt32LE(-0x1234567)).toBe(4)
+            expect(buf.readInt32LE()).toBe(-0x1234567)
+            expect(buf.writeInt32BE(0x12345678)).toBe(4)
+            expect(buf.readInt32BE()).toBe(0x12345678)
+            expect(buf.writeUInt32LE(0x89AB_CDEFL)).toBe(4)
+            expect(buf.readUInt32LE()).toBe(0x89AB_CDEFL)
+            expect(buf.writeUInt32BE(0xFEDC_BA98L)).toBe(4)
+            expect(buf.readUInt32BE()).toBe(0xFEDC_BA98L)
+
+            // Default-arg fill(String), write(String), wrap(ByteArray), byteLength(String), alloc(size, Int)
+            val txt = KNodeBuffer.alloc(6).fill("ab")
+            expect(txt.toString()).toBe("ababab")
+            expect(txt.write("XY")).toBe(2)
+            expect(txt.toString()).toBe("XYabab")
+
+            val wrapped = KNodeBuffer.wrap(byteArrayOf(1, 2, 3))
+            expect(wrapped.length).toBe(3)
+            expect(KNodeBuffer.byteLength("knode")).toBe(5)
+            expect(KNodeBuffer.alloc(3, 0x5A).toString(KNodeBufferEncoding.HEX)).toBe("5a5a5a")
+
+            // equals variants
+            val same = KNodeBuffer.wrap(byteArrayOf(1, 2, 3))
+            expect(wrapped.equals(wrapped)).toBe(true)
+            expect(wrapped == same).toBe(true)
+            expect(wrapped.equals("not-a-buffer")).toBe(false)
+
+            // indexOf / lastIndexOf not-found branches
+            expect(wrapped.indexOf(99)).toBe(-1)
+            expect(wrapped.indexOf("zz")).toBe(-1)
+            expect(wrapped.lastIndexOf(99)).toBe(-1)
+            expect(wrapped.lastIndexOf("zz")).toBe(-1)
+            expect(wrapped.lastIndexOf("zzzz")).toBe(-1)
+            expect(wrapped.lastIndexOf(KNodeBuffer.EMPTY, byteOffset = -10)).toBe(-1)
+
+            // ASCII encode + Base64 padding rem=1 / rem=2 + invalid chars ignored during decode
+            val ascii = KNodeBuffer.from("Hi!", KNodeBufferEncoding.ASCII)
+            expect(ascii.toString(KNodeBufferEncoding.ASCII)).toBe("Hi!")
+            expect(KNodeBuffer.from("a", KNodeBufferEncoding.UTF8).toString(KNodeBufferEncoding.BASE64)).toBe("YQ==")
+            expect(KNodeBuffer.from("ab", KNodeBufferEncoding.UTF8).toString(KNodeBufferEncoding.BASE64)).toBe("YWI=")
+            expect(KNodeBuffer.from("Y!W!I=", KNodeBufferEncoding.BASE64).toString()).toBe("ab")
+
+            // Zero-alloc concat length overflow guard via wrapJsHandle
+            val hugeStub = KNodeBuffer.wrapJsHandle(Any(), Int.MAX_VALUE) { ByteArray(0) }
+            var overflowCode: String? = null
+            try {
+                KNodeBuffer.concat(listOf(hugeStub, KNodeBuffer.alloc(1)))
+            } catch (e: KNodeException) {
+                overflowCode = e.code
+            }
+            expect(overflowCode).toBe("ERR_OUT_OF_RANGE")
         }
     }
 }

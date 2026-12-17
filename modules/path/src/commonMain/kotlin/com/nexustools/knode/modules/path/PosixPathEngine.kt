@@ -7,7 +7,7 @@ import com.nexustools.knode.runtime.KNodeProcess
 /**
  * Pure Kotlin POSIX `path` implementation following Node.js `path.posix` semantics.
  */
-internal object PosixPathEngine : KNodePathModule {
+internal object PosixPathEngine : FastPathEngine {
     override val sep: String = "/"
     override val delimiter: String = ":"
     override val posix: KNodePathModule
@@ -67,6 +67,27 @@ internal object PosixPathEngine : KNodePathModule {
     }
 
     override fun isAbsolute(path: String): Boolean = path.startsWith('/')
+
+    override fun join(a: String, b: String): String = when {
+        a.isEmpty() && b.isEmpty() -> "."
+        a.isEmpty() -> normalize(b)
+        b.isEmpty() -> normalize(a)
+        else -> normalize("$a/$b")
+    }
+
+    override fun join(a: String, b: String, c: String): String {
+        val sb = StringBuilder(a.length + b.length + c.length + 2)
+        if (a.isNotEmpty()) sb.append(a)
+        if (b.isNotEmpty()) {
+            if (sb.isNotEmpty()) sb.append('/')
+            sb.append(b)
+        }
+        if (c.isNotEmpty()) {
+            if (sb.isNotEmpty()) sb.append('/')
+            sb.append(c)
+        }
+        return if (sb.isEmpty()) "." else normalize(sb.toString())
+    }
 
     override fun join(vararg paths: String): String {
         if (paths.isEmpty()) return "."

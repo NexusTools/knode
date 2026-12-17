@@ -17,3 +17,5 @@ interface WebAuthnProvider {
 
     fun dispose() {}
 }
+
+internal expect fun createPlatformWebAuthnProvider(): WebAuthnProvider

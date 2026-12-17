@@ -12,7 +12,7 @@ import com.nexustools.knode.socketio.common.SioException
 import com.nexustools.knode.socketio.common.SioPacket
 import com.nexustools.knode.socketio.common.SioPacketType
 import com.nexustools.knode.socketio.common.SioParser
-import kotlinx.coroutines.delay
+import com.nexustools.knode.socketio.common.SioPromiseSupport
 
 /**
  * Connected server-side Socket.IO v4 client handle scoped to a [SocketIoNamespace].
@@ -154,7 +154,7 @@ open class SocketIoServerSocket internal constructor(
         event: String,
         vararg args: Any?,
         timeoutMs: Long = 0L
-    ): List<Any?> = awaitPromise(emitWithAckPromise(event, *args, timeoutMs = timeoutMs))
+    ): List<Any?> = SioPromiseSupport.await(emitWithAckPromise(event, *args, timeoutMs = timeoutMs))
 
     fun disconnect(closeTransport: Boolean = false): SocketIoServerSocket {
         if (!connected) return this
@@ -300,33 +300,6 @@ open class SocketIoServerSocket internal constructor(
             p.resolvers.reject(err)
         }
         emitter.emit("disconnect", reason)
-    }
-
-    private suspend fun <T> awaitPromise(promise: KNodePromise<T>): T {
-        if (eventLoop.isRunning) {
-            return promise.await()
-        }
-        var settled = false
-        var value: T? = null
-        var failure: Throwable? = null
-        promise.then(
-            onFulfilled = { v ->
-                value = v
-                settled = true
-            },
-            onRejected = { err ->
-                failure = err
-                settled = true
-            }
-        )
-        while (!settled) {
-            if (!eventLoop.runOnce()) {
-                delay(2)
-            }
-        }
-        failure?.let { throw it }
-        @Suppress("UNCHECKED_CAST")
-        return value as T
     }
 
     private data class PendingServerAck(

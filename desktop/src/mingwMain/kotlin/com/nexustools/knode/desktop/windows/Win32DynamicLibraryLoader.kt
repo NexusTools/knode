@@ -3,6 +3,7 @@
 package com.nexustools.knode.desktop.windows
 
 import com.nexustools.knode.runtime.KNodeDynamicLibraryLoader
+import com.nexustools.knode.runtime.KNodeInternalNativeSpi
 import com.nexustools.knode.runtime.KNodeNativeLibraryLoaderHook
 import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.CFunction
@@ -34,6 +35,7 @@ object Win32DynamicLibraryLoader : KNodeNativeLibraryLoaderHook {
         KNodeDynamicLibraryLoader.registerNativeLoader(this)
     }
 
+    @OptIn(KNodeInternalNativeSpi::class)
     override fun loadModuleSymbol(sharedLibStem: String, symbolName: String): Boolean {
         val cleanStem = sharedLibStem.trim()
         val cleanSymbol = symbolName.trim()
@@ -63,11 +65,13 @@ object Win32DynamicLibraryLoader : KNodeNativeLibraryLoaderHook {
     override fun isLibraryLoaded(sharedLibStem: String): Boolean =
         lock.withLock { loadedModules.containsKey(sharedLibStem.trim()) }
 
+    @KNodeInternalNativeSpi
     fun openLibrary(stemOrPath: String): HMODULE {
         return openLibraryOrNull(stemOrPath)
             ?: throw Win32ErrorTranslator.toSystemException("LoadLibraryW", path = stemOrPath)
     }
 
+    @KNodeInternalNativeSpi
     fun openLibraryOrNull(stemOrPath: String): HMODULE? {
         val key = stemOrPath.trim()
         if (key.isEmpty()) return null
@@ -83,9 +87,11 @@ object Win32DynamicLibraryLoader : KNodeNativeLibraryLoaderHook {
         return null
     }
 
+    @KNodeInternalNativeSpi
     fun getProcAddress(module: HMODULE, symbolName: String): COpaquePointer? =
         GetProcAddress(module, symbolName)
 
+    @KNodeInternalNativeSpi
     fun getModuleHandle(moduleName: String?): HMODULE? =
         GetModuleHandleW(moduleName)
 

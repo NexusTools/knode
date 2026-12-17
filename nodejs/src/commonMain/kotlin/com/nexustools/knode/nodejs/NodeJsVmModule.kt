@@ -13,13 +13,13 @@ import kotlin.js.JsAny
  * 1:1 lazy wrapper over Node.js `node:vm`.
  */
 class NodeJsVmModule : KNodeVmModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:vm")
-    }
+    private var cached: NodeVmExternal? = null
+
+    private inline fun raw(): NodeVmExternal =
+        cached ?: loadNodeBuiltin<NodeVmExternal>("node:vm").also { cached = it }
 
     override fun createContext(sandbox: Map<String, Any?>): KNodeVmContext {
-        val obj = mapToJsObject(sandbox)
-        val ctx = NodeJsModuleBridge.call1(rawModule, "createContext", obj)!!
+        val ctx = mapAnyNodeError { raw().createContext(mapToJsObject(sandbox)) }
         return NativeVmContext(ctx)
     }
 
@@ -29,96 +29,76 @@ class NodeJsVmModule : KNodeVmModule {
             is NodeJsOpaqueHandle -> value.raw
             else -> return false
         }
-        return NodeJsModuleBridge.asBoolean(
-            NodeJsModuleBridge.call1(rawModule, "isContext", target)
-        ) ?: false
+        return raw().isContext(target)
     }
 
     override fun runInNewContext(
         code: String,
         sandbox: Map<String, Any?>,
         options: KNodeVmScriptOptions
-    ): Any? {
-        val obj = mapToJsObject(sandbox)
-        val res = NodeJsModuleBridge.call3(
-            rawModule,
-            "runInNewContext",
-            NodeJsModuleBridge.fromString(code),
-            obj,
-            buildScriptOptions(options)
-        )
-        return unwrapValue(res)
-    }
+    ): Any? = NodeJsHelpers.fromJsValue(
+        mapAnyNodeError { raw().runInNewContext(code, mapToJsObject(sandbox), buildScriptOptions(options)) }
+    )
 
-    override fun runInThisContext(code: String, options: KNodeVmScriptOptions): Any? {
-        val res = NodeJsModuleBridge.call2(
-            rawModule,
-            "runInThisContext",
-            NodeJsModuleBridge.fromString(code),
-            buildScriptOptions(options)
+    override fun runInThisContext(code: String, options: KNodeVmScriptOptions): Any? =
+        NodeJsHelpers.fromJsValue(
+            mapAnyNodeError { raw().runInThisContext(code, buildScriptOptions(options)) }
         )
-        return unwrapValue(res)
-    }
 
     override fun compileScript(code: String, options: KNodeVmScriptOptions): KNodeVmScript {
-        val rawScript = NodeJsModuleBridge.construct2(
-            rawModule,
-            "Script",
-            NodeJsModuleBridge.fromString(code),
-            buildScriptOptions(options)
-        )
+        val rawScript = mapAnyNodeError {
+            castJsAny<NodeVmScriptExternal>(
+                jsConstruct2(raw().Script, jsFromString(code), buildScriptOptions(options))
+            )
+        }
         return NativeVmScript(rawScript)
     }
 
-    private fun buildScriptOptions(options: KNodeVmScriptOptions): JsAny {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "filename", NodeJsModuleBridge.fromString(options.filename))
-        NodeJsModuleBridge.setProp(opts, "lineOffset", NodeJsModuleBridge.fromInt(options.lineOffset))
-        NodeJsModuleBridge.setProp(opts, "columnOffset", NodeJsModuleBridge.fromInt(options.columnOffset))
-        options.timeoutMs?.let { NodeJsModuleBridge.setProp(opts, "timeout", NodeJsModuleBridge.fromDouble(it.toDouble())) }
-        NodeJsModuleBridge.setProp(opts, "breakOnSigint", NodeJsModuleBridge.fromBoolean(options.breakOnSigint))
-        return opts
-    }
+    private fun buildScriptOptions(options: KNodeVmScriptOptions): NodeVmScriptOptionsExternal =
+        newJsObjectAs<NodeVmScriptOptionsExternal>().apply {
+            filename = options.filename
+            lineOffset = options.lineOffset
+            columnOffset = options.columnOffset
+            options.timeoutMs?.let { timeout = it.toDouble() }
+            breakOnSigint = options.breakOnSigint
+        }
 
     private fun mapToJsObject(map: Map<String, Any?>): JsAny {
-        val obj = NodeJsModuleBridge.newObject()
+        val obj = newJsObject()
         for ((k, v) in map) {
-            NodeJsModuleBridge.setProp(obj, k, wrapValue(v))
+            jsSetProp(obj, k, NodeJsHelpers.toJsValue(v))
         }
         return obj
     }
 
-    private fun wrapValue(v: Any?): JsAny? = NodeJsHelpers.toJsValue(v)
-
-    private fun unwrapValue(raw: JsAny?): Any? = NodeJsHelpers.fromJsValue(raw)
-
-    private inner class NativeVmContext(val raw: JsAny) : KNodeVmContext {
+    private class NativeVmContext(val raw: JsAny) : KNodeVmContext {
         override fun get(key: String): Any? =
-            unwrapValue(NodeJsModuleBridge.getProp(raw, key))
+            NodeJsHelpers.fromJsValue(jsGetProp(raw, key))
 
         override fun set(key: String, value: Any?) {
-            NodeJsModuleBridge.setProp(raw, key, wrapValue(value))
+            jsSetProp(raw, key, NodeJsHelpers.toJsValue(value))
         }
 
         override fun snapshot(): Map<String, Any?> {
             val out = linkedMapOf<String, Any?>()
-            for (k in NodeJsModuleBridge.objectKeys(raw)) {
-                out[k] = unwrapValue(NodeJsModuleBridge.getProp(raw, k))
+            for (k in jsObjectKeys(raw)) {
+                out[k] = NodeJsHelpers.fromJsValue(jsGetProp(raw, k))
             }
             return out
         }
     }
 
-    private inner class NativeVmScript(private val raw: JsAny) : KNodeVmScript {
+    private inner class NativeVmScript(private val raw: NodeVmScriptExternal) : KNodeVmScript {
         override fun runInContext(context: KNodeVmContext, options: KNodeVmScriptOptions): Any? {
             val targetCtx = (context as? NativeVmContext)?.raw ?: mapToJsObject(context.snapshot())
-            val res = NodeJsModuleBridge.call2(raw, "runInContext", targetCtx, buildScriptOptions(options))
-            return unwrapValue(res)
+            return NodeJsHelpers.fromJsValue(
+                mapAnyNodeError { raw.runInContext(targetCtx, buildScriptOptions(options)) }
+            )
         }
 
-        override fun runInThisContext(options: KNodeVmScriptOptions): Any? {
-            val res = NodeJsModuleBridge.call1(raw, "runInThisContext", buildScriptOptions(options))
-            return unwrapValue(res)
-        }
+        override fun runInThisContext(options: KNodeVmScriptOptions): Any? =
+            NodeJsHelpers.fromJsValue(
+                mapAnyNodeError { raw.runInThisContext(buildScriptOptions(options)) }
+            )
     }
 }

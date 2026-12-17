@@ -1,10 +1,15 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
+@file:OptIn(
+    kotlinx.cinterop.ExperimentalForeignApi::class,
+    com.nexustools.knode.runtime.KNodeInternalNativeSpi::class
+)
 
 package com.nexustools.knode.desktop.windows
 
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeByteOrder
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.exception.KNodeSystemException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
@@ -124,6 +129,14 @@ val win32BackendSuite = jestSuite("Win32Backend") {
             expect { backend.chdir("") }.toThrow(KNodeSystemException::class)
             expect { backend.kill(-1, "0") }.toThrow(KNodeSystemException::class)
             expect(backend.kill(backend.pid, "0")).toBe(true)
+            var badSigCode: String? = null
+            try {
+                backend.kill(backend.pid, "SIGBOGUS")
+            } catch (err: KNodeException) {
+                badSigCode = err.code
+            }
+            expect(badSigCode).toBe("ERR_UNKNOWN_SIGNAL")
+            expect { backend.kill(backend.pid, "SIGUSR1") }.toThrow(KNodeUnsupportedCapabilityException::class)
 
             // Win32StdReadable & Win32StdWritable non-blocking state/listener/error paths
             val stdIn = Win32StdReadable(STD_INPUT_HANDLE, closeUnderlyingOnDispose = false)

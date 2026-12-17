@@ -26,7 +26,7 @@ class UsbManager(
         get() = currentProvider().isSupported
 
     fun currentProvider(): UsbProvider = lock.withLock {
-        providerOverride ?: defaultProvider ?: UsbProviderFactory.createProvider().also {
+        providerOverride ?: defaultProvider ?: createPlatformUsbProvider().also {
             wireProviderListeners(it)
             defaultProvider = it
         }

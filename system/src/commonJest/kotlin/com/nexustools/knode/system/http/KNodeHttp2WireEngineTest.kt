@@ -267,6 +267,56 @@ val knodeHttp2WireEngineSuite = jestSuite("KNodeHttp2WireEngine") {
             expect { dec.decode(byteArrayOf(0x40, 0x01, 'a'.code.toByte()), offset = -1) }.toThrow(KNodeException::class)
             expect { KNodeHttp2HpackCodec.decodeHuffman(byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte()), 0, 4) }.toThrow(KNodeException::class) // EOS / invalid
             expect { KNodeHttp2HpackCodec.decodeHuffman(byteArrayOf(0x00), 0, 1) }.toThrow(KNodeException::class) // invalid non-1 padding
+
+            // HPACK size increase, static-name sensitive header, multi-byte integer (> 127), and ByteSink growth
+            val defaultCodec = KNodeHttp2HpackCodec()
+            defaultCodec.updateAllowedTableSize(8192)
+            expect(defaultCodec.maxTableSize()).toBe(8192)
+            val longSensitive = listOf(KNodeHttp2Header("authorization", "tok-".repeat(40), sensitive = true))
+            val encodedSens = defaultCodec.encode(longSensitive, useHuffman = false)
+            expect(defaultCodec.decode(encodedSens)).toEqual(longSensitive)
+
+            // Multi-byte integer overflow & truncation
+            expect { defaultCodec.decode(byteArrayOf(0xFF.toByte())) }.toThrow(KNodeException::class)
+            expect { defaultCodec.decode(byteArrayOf(0xFF.toByte(), 0x80.toByte(), 0x80.toByte(), 0x80.toByte(), 0x80.toByte(), 0x80.toByte(), 0x01)) }
+                .toThrow(KNodeException::class)
+
+            // Extra HTTP/2 engine framing & error branches
+            val engine2 = KNodeHttp2WireEngine()
+            // Partial frame wait (incomplete 9-byte header) + compactRx > 4096 bytes
+            expect(engine2.feedFrames(byteArrayOf(0, 0, 4)).isEmpty()).toBe(true)
+            engine2.reset()
+            val bigFrame = KNodeHttp2WireEngine.encodeFrame(KNodeHttp2FrameType.DATA.code, KNodeHttp2FrameFlags.END_STREAM, 1, ByteArray(4100))
+            val splitFrames = engine2.feedFrames(bigFrame + byteArrayOf(0, 0, 1))
+            expect(splitFrames.size).toBe(1)
+            engine2.reset()
+
+            // GoAway without debug data, headers event default args, PushPromise single frame
+            val gaNoDebug = engine2.feedEvents(engine2.encodeGoAway(1, 0L)).single() as KNodeHttp2GoAwayEvent
+            expect(gaNoDebug.debugData.size).toBe(0)
+            val hEvDef = KNodeHttp2HeadersEvent(streamId = 1, headers = emptyList(), endStream = false)
+            expect(hEvDef.weight).toBe(16)
+            val singlePush = KNodeHttp2WireEngine.encodeFrame(
+                KNodeHttp2FrameType.PUSH_PROMISE.code,
+                KNodeHttp2FrameFlags.END_HEADERS,
+                streamId = 3,
+                payload = byteArrayOf(0, 0, 0, 4) + engine2.hpackEncoder.encode(listOf(KNodeHttp2Header(":method", "GET")))
+            )
+            expect((engine2.feedEvents(singlePush).single() as KNodeHttp2PushPromiseEvent).promisedStreamId).toBe(4)
+
+            expect { engine2.encodeData(1, ByteArray(4), offset = -1) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.HEADERS.code, KNodeHttp2FrameFlags.PADDED, 1, byteArrayOf(10, 0))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.HEADERS.code, KNodeHttp2FrameFlags.PRIORITY, 1, byteArrayOf(1, 2))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.PUSH_PROMISE.code, KNodeHttp2FrameFlags.PADDED, 1, ByteArray(0))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.PUSH_PROMISE.code, 0, 1, byteArrayOf(1, 2))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.PRIORITY.code, 0, 1, byteArrayOf(1, 2))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.RST_STREAM.code, 0, 1, byteArrayOf(1, 2))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.SETTINGS.code, 0, 0, byteArrayOf(0, 4, 0x80.toByte(), 0, 0, 0))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.PING.code, 0, 1, ByteArray(8))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.PING.code, 0, 0, ByteArray(4))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.GOAWAY.code, 0, 1, ByteArray(8))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.WINDOW_UPDATE.code, 0, 0, ByteArray(2))) }.toThrow(KNodeException::class)
+            expect { engine2.processFrame(KNodeHttp2Frame(KNodeHttp2FrameType.DATA.code, KNodeHttp2FrameFlags.PADDED, 1, ByteArray(0))) }.toThrow(KNodeException::class)
         }
     }
 }

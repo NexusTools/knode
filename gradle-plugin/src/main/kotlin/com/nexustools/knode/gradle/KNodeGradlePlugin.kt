@@ -147,13 +147,7 @@ open class KNodeGradlePlugin : Plugin<Project> {
 
         if (extension.generateBootstrap) {
             project.tasks.configureEach {
-                if (this is KJestCustomAndroidCompileTask ||
-                    name.startsWith("compileKotlin") ||
-                    name.startsWith("compileTestKotlin") ||
-                    name.startsWith("compileJest") ||
-                    name.startsWith("compileCommon") ||
-                    name.startsWith("compileAndroid")
-                ) {
+                if (isKotlinCompileTask(this)) {
                     dependsOn(bootstrapTaskProvider)
                 }
             }
@@ -267,6 +261,9 @@ open class KNodeGradlePlugin : Plugin<Project> {
         kjestExtension.forbidLegacyJUnit.convention(extension.testing.forbidLegacyJUnit)
         kjestExtension.allowLegacyTestSourceSets.convention(extension.testing.allowLegacyTestSourceSets)
         kjestExtension.enforceAntiCheat.convention(extension.testing.enforceAntiCheat)
+        extension.testing.enforceMainSourceHygiene?.let {
+            kjestExtension.enforceMainSourceHygiene.convention(it)
+        }
         kjestExtension.sourceSetTreeName.convention(extension.testing.sourceSetTreeName)
         kjestExtension.autoAddJestCoreDependency.convention(extension.testing.autoAddJestCoreDependency)
         kjestExtension.coverage.convention(extension.testing.coverage)
@@ -339,10 +336,10 @@ open class KNodeGradlePlugin : Plugin<Project> {
             }
             allowLegacyTestSourceSets.set(
                 project.providers.gradleProperty("kjest.allowLegacyTestSourceSets")
-                    .map { it.toBooleanStrictOrNull() ?: true }
+                    .map { it.toBooleanStrictOrNull() ?: false }
                     .orElse(
                         kjestExt?.allowLegacyTestSourceSets
-                            ?: project.provider { knodeExt?.testing?.allowLegacyTestSourceSets ?: true }
+                            ?: project.provider { knodeExt?.testing?.allowLegacyTestSourceSets ?: false }
                     )
             )
             enforceAntiCheat.set(
@@ -355,6 +352,17 @@ open class KNodeGradlePlugin : Plugin<Project> {
                     project.providers.gradleProperty("kjest.skipAntiCheat")
                         .orNull
                         ?.equals("true", ignoreCase = true) == true
+            )
+            val isKNodeModule = project.rootProject.name == "knode" ||
+                project.group.toString().startsWith("com.nexustools.knode")
+            enforceMainSourceHygiene.set(
+                kjestExt?.enforceMainSourceHygiene
+                    ?: project.provider { knodeExt?.testing?.enforceMainSourceHygiene ?: isKNodeModule }
+            )
+            skipMainSourceHygieneForProject.set(
+                project.providers.gradleProperty("kjest.skipMainSourceHygiene")
+                    .orNull
+                    ?.equals("true", ignoreCase = true) == true
             )
         }
         return project.tasks.named(TASK_CHECK_NO_JUNIT)
@@ -379,5 +387,14 @@ open class KNodeGradlePlugin : Plugin<Project> {
         const val TASK_GROUP = "knode"
         const val TASK_GENERATE_BOOTSTRAP = "generateKNodeBootstrap"
         const val TASK_CHECK_NO_JUNIT = KJestGradlePlugin.TASK_VERIFY_JEST_ONLY_TESTS
+
+        internal fun isKotlinCompileTask(task: Task): Boolean =
+            task is KJestCustomAndroidCompileTask ||
+                task is org.jetbrains.kotlin.gradle.tasks.KotlinCompilationTask<*> ||
+                task.name.startsWith("compileCommon") ||
+                task.name.startsWith("compileAndroid") ||
+                (task.name.startsWith("compile") &&
+                    !task.name.startsWith("compileGenericUi") &&
+                    task.name.contains("Kotlin"))
     }
 }

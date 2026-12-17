@@ -26,14 +26,14 @@ class KNodeTimersInterval<T> internal constructor(
     private var closed: Boolean = false
     private var abortError: Throwable? = null
     private var abortDisposable: KNodeDisposable? = null
-    private val handle: KNodeTimerHandle
+    private val handle: KNodeTimerHandle?
 
     init {
         val signal: KNodeAbortSignal? = options.signal
         if (signal != null && signal.aborted) {
             closed = true
             abortError = signal.reason ?: KNodeAbortError()
-            handle = loop.setTimeout(0L) {}.apply { cancel() }
+            handle = null
         } else {
             val h = loop.setInterval(intervalMs) {
                 onTick()
@@ -43,8 +43,19 @@ class KNodeTimersInterval<T> internal constructor(
             }
             handle = h
             if (signal != null) {
-                abortDisposable = signal.addAbortListener { reason ->
+                val disp = signal.addAbortListener { reason ->
                     abort(reason)
+                }
+                val alreadyClosed = lock.withLock {
+                    if (closed) {
+                        true
+                    } else {
+                        abortDisposable = disp
+                        false
+                    }
+                }
+                if (alreadyClosed) {
+                    disp.dispose()
                 }
             }
         }
@@ -88,20 +99,20 @@ class KNodeTimersInterval<T> internal constructor(
     }
 
     fun close() {
-        val pending = lock.withLock {
+        val (pending, disp) = lock.withLock {
             if (closed) {
-                emptyList()
+                emptyList<KNodePromiseResolvers<KNodeTimersIntervalResult<T>>>() to null
             } else {
                 closed = true
-                handle.cancel()
+                handle?.cancel()
                 val copy = waiters.toList()
                 waiters.clear()
-                copy
+                val d = abortDisposable
+                abortDisposable = null
+                copy to d
             }
         }
-        if (pending.isEmpty() && lock.withLock { closed }) {
-            abortDisposable?.dispose()
-        }
+        disp?.dispose()
         for (waiter in pending) {
             waiter.resolve(KNodeTimersIntervalResult(value = null, done = true))
         }
@@ -126,19 +137,21 @@ class KNodeTimersInterval<T> internal constructor(
     }
 
     private fun abort(reason: Throwable) {
-        val pending = lock.withLock {
+        val (pending, disp) = lock.withLock {
             if (closed) {
-                emptyList()
+                emptyList<KNodePromiseResolvers<KNodeTimersIntervalResult<T>>>() to null
             } else {
                 closed = true
                 abortError = reason
-                handle.cancel()
+                handle?.cancel()
                 val copy = waiters.toList()
                 waiters.clear()
-                copy
+                val d = abortDisposable
+                abortDisposable = null
+                copy to d
             }
         }
-        abortDisposable?.dispose()
+        disp?.dispose()
         for (waiter in pending) {
             waiter.reject(reason)
         }

@@ -12,6 +12,16 @@ import com.nexustools.knode.runtime.KNodeProcess
 val knodeJvmRuntimeSuite = jestSuite("KNodeJvmRuntime") {
     describe("KNodeJvmRuntime") {
         it("runtimeInstallsBackendAndExecutesLoopWithNioWakeup") {
+            val prevLazy = com.nexustools.knode.runtime.KNodeModuleRegistry.lazyDynamicLoadingEnabled
+            try {
+                KNodeJvmRuntime.install(lazyDynamicLoading = true)
+                expect(KNodeJvmRuntime.isInstalled).toBe(true)
+                expect(com.nexustools.knode.runtime.KNodeModuleRegistry.lazyDynamicLoadingEnabled).toBe(true)
+                val dedicated = KNodeJvmRuntime.createEventLoop()
+                expect(dedicated.hook).toBe(KNodeJvmRuntime.eventLoopHook)
+            } finally {
+                com.nexustools.knode.runtime.KNodeModuleRegistry.lazyDynamicLoadingEnabled = prevLazy
+            }
             KNodeJvmRuntime.install()
             expect(KNodeJvmRuntime.isInstalled).toBe(true)
             expect(KNodeProcess.pid).toBeGreaterThan(0)

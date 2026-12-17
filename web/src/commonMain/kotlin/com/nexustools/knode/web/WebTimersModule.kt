@@ -19,7 +19,13 @@ import kotlin.js.JsAny
 class WebTimersModule : KNodeTimersModule {
     private var nextId: Long = 1L
 
+    private fun scopedEventLoopOrNull(): KNodeEventLoop? =
+        KNodeEventLoop.currentOrNull()?.takeIf { it !== KNodeEventLoop.default }
+
     override fun setTimeout(delayMs: Long, callback: () -> Unit): KNodeTimerHandle {
+        scopedEventLoopOrNull()?.let { loop ->
+            return loop.setTimeout(delayMs, callback)
+        }
         val clean = delayMs.coerceAtLeast(0L)
         val handle = BrowserTimerHandle(nextId++, clean, isInterval = false, callback = callback)
         handle.arm()
@@ -31,6 +37,9 @@ class WebTimersModule : KNodeTimersModule {
     }
 
     override fun setInterval(intervalMs: Long, callback: () -> Unit): KNodeTimerHandle {
+        scopedEventLoopOrNull()?.let { loop ->
+            return loop.setInterval(intervalMs, callback)
+        }
         val clean = intervalMs.coerceAtLeast(1L)
         val handle = BrowserTimerHandle(nextId++, clean, isInterval = true, callback = callback)
         handle.arm()
@@ -42,6 +51,9 @@ class WebTimersModule : KNodeTimersModule {
     }
 
     override fun setImmediate(callback: () -> Unit): KNodeImmediateHandle {
+        scopedEventLoopOrNull()?.let { loop ->
+            return loop.setImmediate(callback)
+        }
         val id = nextId++
         val handle = BrowserImmediateHandle(id)
         val cancelFn = WebPlatformBridge.scheduleImmediate {
@@ -61,7 +73,7 @@ class WebTimersModule : KNodeTimersModule {
         if (signal != null && signal.aborted) {
             return KNodePromise.reject(signal.reason ?: KNodeAbortError())
         }
-        val resolvers = KNodePromise.withResolvers<Unit>(WebHelpers.activeEventLoop())
+        val resolvers = KNodePromise.withResolvers<Unit>(WebHelpers.activeEventLoop() ?: scopedEventLoopOrNull())
         var abortDisp: KNodeDisposable? = null
         val timer = setTimeout(delayMs) {
             abortDisp?.dispose()
@@ -80,7 +92,7 @@ class WebTimersModule : KNodeTimersModule {
         if (signal != null && signal.aborted) {
             return KNodePromise.reject(signal.reason ?: KNodeAbortError())
         }
-        val resolvers = KNodePromise.withResolvers<Unit>(WebHelpers.activeEventLoop())
+        val resolvers = KNodePromise.withResolvers<Unit>(WebHelpers.activeEventLoop() ?: scopedEventLoopOrNull())
         var abortDisp: KNodeDisposable? = null
         val imm = setImmediate {
             abortDisp?.dispose()

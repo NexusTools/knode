@@ -2,8 +2,6 @@
 
 package com.nexustools.knode.nodejs
 
-import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 import com.nexustools.knode.api.KNodeCryptoCipher
 import com.nexustools.knode.api.KNodeCryptoDecipher
 import com.nexustools.knode.api.KNodeCryptoHash
@@ -15,35 +13,87 @@ import com.nexustools.knode.model.KNodeCryptoKeyPair
 import com.nexustools.knode.model.KNodeKeyPairOptions
 import com.nexustools.knode.model.KNodeScryptOptions
 import com.nexustools.knode.promise.KNodePromise
+import kotlin.js.ExperimentalWasmJsInterop
+
+internal var cachedNodeCrypto: NodeCryptoExternal? = null
+
+internal inline fun nodeCryptoRaw(): NodeCryptoExternal =
+    cachedNodeCrypto ?: loadNodeBuiltin<NodeCryptoExternal>("node:crypto").also { cachedNodeCrypto = it }
+
+internal class NodeJsNativeHash(private val raw: NodeCryptoHashExternal) : KNodeCryptoHash {
+    override fun update(data: KNodeBuffer): KNodeCryptoHash {
+        mapNodeError { raw.update(kBufferToJsView(data)) }
+        return this
+    }
+
+    override fun update(data: String, encoding: KNodeBufferEncoding): KNodeCryptoHash {
+        if (encoding == KNodeBufferEncoding.UTF8) {
+            mapNodeError { raw.update(data, "utf8") }
+            return this
+        }
+        return update(KNodeBuffer.from(data, encoding))
+    }
+
+    override fun digest(): KNodeBuffer =
+        mapNodeError { jsViewToKBuffer(raw.digest()) }
+
+    override fun digest(encoding: KNodeBufferEncoding): String =
+        if (encoding == KNodeBufferEncoding.HEX ||
+            encoding == KNodeBufferEncoding.BASE64 ||
+            encoding == KNodeBufferEncoding.BASE64URL
+        ) {
+            mapNodeError { raw.digest(encoding.canonicalName) }
+        } else {
+            digest().toString(encoding)
+        }
+
+    override fun copy(): KNodeCryptoHash =
+        NodeJsNativeHash(mapNodeError { raw.copy() })
+}
+
+internal class NodeJsNativeHmac(private val raw: NodeCryptoHmacExternal) : KNodeCryptoHmac {
+    override fun update(data: KNodeBuffer): KNodeCryptoHmac {
+        mapNodeError { raw.update(kBufferToJsView(data)) }
+        return this
+    }
+
+    override fun update(data: String, encoding: KNodeBufferEncoding): KNodeCryptoHmac {
+        if (encoding == KNodeBufferEncoding.UTF8) {
+            mapNodeError { raw.update(data, "utf8") }
+            return this
+        }
+        return update(KNodeBuffer.from(data, encoding))
+    }
+
+    override fun digest(): KNodeBuffer =
+        mapNodeError { jsViewToKBuffer(raw.digest()) }
+
+    override fun digest(encoding: KNodeBufferEncoding): String =
+        if (encoding == KNodeBufferEncoding.HEX ||
+            encoding == KNodeBufferEncoding.BASE64 ||
+            encoding == KNodeBufferEncoding.BASE64URL
+        ) {
+            mapNodeError { raw.digest(encoding.canonicalName) }
+        } else {
+            digest().toString(encoding)
+        }
+}
 
 /**
  * 1:1 lazy wrapper over Node.js `node:crypto`.
  */
 class NodeJsCryptoModule : KNodeCryptoModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:crypto")
-    }
-
     override fun getHashes(): List<String> =
-        NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.call0(rawModule, "getHashes"))
+        NodeJsHelpers.toKotlinStringList(nodeCryptoRaw().getHashes())
 
     override fun getCiphers(): List<String> =
-        NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.call0(rawModule, "getCiphers"))
+        NodeJsHelpers.toKotlinStringList(nodeCryptoRaw().getCiphers())
 
-    override fun createHash(algorithm: String): KNodeCryptoHash {
-        val raw = NodeJsModuleBridge.call1(rawModule, "createHash", NodeJsModuleBridge.fromString(algorithm))!!
-        return NativeHash(raw)
-    }
+    override fun createHash(algorithm: String): KNodeCryptoHash =
+        NodeJsNativeHash(mapNodeError { nodeCryptoRaw().createHash(algorithm) })
 
-    override fun createHmac(algorithm: String, key: KNodeBuffer): KNodeCryptoHmac {
-        val raw = NodeJsModuleBridge.call2(
-            rawModule,
-            "createHmac",
-            NodeJsModuleBridge.fromString(algorithm),
-            NodeJsModuleBridge.toUint8Array(key)
-        )!!
-        return NativeHmac(raw)
-    }
+    override fun createHmac(algorithm: String, key: KNodeBuffer): KNodeCryptoHmac =
+        NodeJsNativeHmac(mapNodeError { nodeCryptoRaw().createHmac(algorithm, kBufferToJsView(key)) })
 
     override fun createCipheriv(
         algorithm: String,
@@ -51,17 +101,12 @@ class NodeJsCryptoModule : KNodeCryptoModule {
         iv: KNodeBuffer,
         authTagLength: Int?
     ): KNodeCryptoCipher {
-        val opts = NodeJsModuleBridge.newObject()
-        authTagLength?.let { NodeJsModuleBridge.setProp(opts, "authTagLength", NodeJsModuleBridge.fromInt(it)) }
-        val raw = NodeJsModuleBridge.call4(
-            rawModule,
-            "createCipheriv",
-            NodeJsModuleBridge.fromString(algorithm),
-            NodeJsModuleBridge.toUint8Array(key),
-            NodeJsModuleBridge.toUint8Array(iv),
-            opts
-        )!!
-        return NativeCipher(raw)
+        val opts = buildCipherOptions(authTagLength)
+        return NativeCipher(
+            mapNodeError {
+                nodeCryptoRaw().createCipheriv(algorithm, kBufferToJsView(key), kBufferToJsView(iv), opts)
+            }
+        )
     }
 
     override fun createDecipheriv(
@@ -70,44 +115,28 @@ class NodeJsCryptoModule : KNodeCryptoModule {
         iv: KNodeBuffer,
         authTagLength: Int?
     ): KNodeCryptoDecipher {
-        val opts = NodeJsModuleBridge.newObject()
-        authTagLength?.let { NodeJsModuleBridge.setProp(opts, "authTagLength", NodeJsModuleBridge.fromInt(it)) }
-        val raw = NodeJsModuleBridge.call4(
-            rawModule,
-            "createDecipheriv",
-            NodeJsModuleBridge.fromString(algorithm),
-            NodeJsModuleBridge.toUint8Array(key),
-            NodeJsModuleBridge.toUint8Array(iv),
-            opts
-        )!!
-        return NativeDecipher(raw)
+        val opts = buildCipherOptions(authTagLength)
+        return NativeDecipher(
+            mapNodeError {
+                nodeCryptoRaw().createDecipheriv(algorithm, kBufferToJsView(key), kBufferToJsView(iv), opts)
+            }
+        )
     }
 
-    override fun randomBytes(size: Int): KNodeBuffer {
-        val raw = NodeJsModuleBridge.call1(rawModule, "randomBytes", NodeJsModuleBridge.fromInt(size))
-        return NodeJsHelpers.toKNodeBufferAny(raw)
-    }
+    override fun randomBytes(size: Int): KNodeBuffer =
+        mapNodeError { jsViewToKBuffer(nodeCryptoRaw().randomBytes(size)) }
 
     override fun randomBytesAsync(size: Int): KNodePromise<KNodeBuffer> =
-        NodeJsModuleBridge.callbackPromise(
-            invoke = { cb ->
-                NodeJsModuleBridge.call2(rawModule, "randomBytes", NodeJsModuleBridge.fromInt(size), cb)
-            },
-            mapper = { NodeJsHelpers.toKNodeBufferAny(it) }
+        jsCallbackPromise(
+            invoke = { cb -> nodeCryptoRaw().randomBytes(size, cb) },
+            mapper = { jsViewToKBuffer(it!!) }
         )
 
     override fun randomInt(min: Int, max: Int): Int =
-        NodeJsModuleBridge.asInt(
-            NodeJsModuleBridge.call2(
-                rawModule,
-                "randomInt",
-                NodeJsModuleBridge.fromInt(min),
-                NodeJsModuleBridge.fromInt(max)
-            )
-        ) ?: min
+        mapNodeError { nodeCryptoRaw().randomInt(min, max) }
 
     override fun randomUUID(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "randomUUID")) ?: ""
+        nodeCryptoRaw().randomUUID()
 
     override fun pbkdf2(
         password: KNodeBuffer,
@@ -116,18 +145,11 @@ class NodeJsCryptoModule : KNodeCryptoModule {
         keylen: Int,
         digest: String
     ): KNodePromise<KNodeBuffer> {
-        val args = NodeJsModuleBridge.newArray()
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.toUint8Array(password))
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.toUint8Array(salt))
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.fromInt(iterations))
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.fromInt(keylen))
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.fromString(digest))
-        return NodeJsModuleBridge.callbackPromise(
-            invoke = { cb ->
-                NodeJsModuleBridge.arrayPush(args, cb)
-                NodeJsModuleBridge.callApply(rawModule, "pbkdf2", args)
-            },
-            mapper = { NodeJsHelpers.toKNodeBufferAny(it) }
+        val pJs = kBufferToJsView(password)
+        val sJs = kBufferToJsView(salt)
+        return jsCallbackPromise(
+            invoke = { cb -> nodeCryptoRaw().pbkdf2(pJs, sJs, iterations, keylen, digest, cb) },
+            mapper = { jsViewToKBuffer(it!!) }
         )
     }
 
@@ -137,17 +159,10 @@ class NodeJsCryptoModule : KNodeCryptoModule {
         iterations: Int,
         keylen: Int,
         digest: String
-    ): KNodeBuffer {
-        val raw = NodeJsModuleBridge.call5(
-            rawModule,
-            "pbkdf2Sync",
-            NodeJsModuleBridge.toUint8Array(password),
-            NodeJsModuleBridge.toUint8Array(salt),
-            NodeJsModuleBridge.fromInt(iterations),
-            NodeJsModuleBridge.fromInt(keylen),
-            NodeJsModuleBridge.fromString(digest)
+    ): KNodeBuffer = mapNodeError {
+        jsViewToKBuffer(
+            nodeCryptoRaw().pbkdf2Sync(kBufferToJsView(password), kBufferToJsView(salt), iterations, keylen, digest)
         )
-        return NodeJsHelpers.toKNodeBufferAny(raw)
     }
 
     override fun scrypt(
@@ -157,19 +172,11 @@ class NodeJsCryptoModule : KNodeCryptoModule {
         options: KNodeScryptOptions
     ): KNodePromise<KNodeBuffer> {
         val opts = buildScryptOptions(options)
-        return NodeJsModuleBridge.callbackPromise(
-            invoke = { cb ->
-                NodeJsModuleBridge.call5(
-                    rawModule,
-                    "scrypt",
-                    NodeJsModuleBridge.toUint8Array(password),
-                    NodeJsModuleBridge.toUint8Array(salt),
-                    NodeJsModuleBridge.fromInt(keylen),
-                    opts,
-                    cb
-                )
-            },
-            mapper = { NodeJsHelpers.toKNodeBufferAny(it) }
+        val pJs = kBufferToJsView(password)
+        val sJs = kBufferToJsView(salt)
+        return jsCallbackPromise(
+            invoke = { cb -> nodeCryptoRaw().scrypt(pJs, sJs, keylen, opts, cb) },
+            mapper = { jsViewToKBuffer(it!!) }
         )
     }
 
@@ -178,17 +185,10 @@ class NodeJsCryptoModule : KNodeCryptoModule {
         salt: KNodeBuffer,
         keylen: Int,
         options: KNodeScryptOptions
-    ): KNodeBuffer {
-        val opts = buildScryptOptions(options)
-        val raw = NodeJsModuleBridge.call4(
-            rawModule,
-            "scryptSync",
-            NodeJsModuleBridge.toUint8Array(password),
-            NodeJsModuleBridge.toUint8Array(salt),
-            NodeJsModuleBridge.fromInt(keylen),
-            opts
+    ): KNodeBuffer = mapNodeError {
+        jsViewToKBuffer(
+            nodeCryptoRaw().scryptSync(kBufferToJsView(password), kBufferToJsView(salt), keylen, buildScryptOptions(options))
         )
-        return NodeJsHelpers.toKNodeBufferAny(raw)
     }
 
     override fun hkdf(
@@ -198,18 +198,12 @@ class NodeJsCryptoModule : KNodeCryptoModule {
         info: KNodeBuffer,
         keylen: Int
     ): KNodePromise<KNodeBuffer> {
-        val args = NodeJsModuleBridge.newArray()
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.fromString(digest))
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.toUint8Array(ikm))
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.toUint8Array(salt))
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.toUint8Array(info))
-        NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.fromInt(keylen))
-        return NodeJsModuleBridge.callbackPromise(
-            invoke = { cb ->
-                NodeJsModuleBridge.arrayPush(args, cb)
-                NodeJsModuleBridge.callApply(rawModule, "hkdf", args)
-            },
-            mapper = { NodeJsHelpers.toKNodeBufferAny(it) }
+        val ikmJs = kBufferToJsView(ikm)
+        val saltJs = kBufferToJsView(salt)
+        val infoJs = kBufferToJsView(info)
+        return jsCallbackPromise(
+            invoke = { cb -> nodeCryptoRaw().hkdf(digest, ikmJs, saltJs, infoJs, keylen, cb) },
+            mapper = { jsViewToKBuffer(it!!) }
         )
     }
 
@@ -219,188 +213,121 @@ class NodeJsCryptoModule : KNodeCryptoModule {
         salt: KNodeBuffer,
         info: KNodeBuffer,
         keylen: Int
-    ): KNodeBuffer {
-        val raw = NodeJsModuleBridge.call5(
-            rawModule,
-            "hkdfSync",
-            NodeJsModuleBridge.fromString(digest),
-            NodeJsModuleBridge.toUint8Array(ikm),
-            NodeJsModuleBridge.toUint8Array(salt),
-            NodeJsModuleBridge.toUint8Array(info),
-            NodeJsModuleBridge.fromInt(keylen)
+    ): KNodeBuffer = mapNodeError {
+        jsViewToKBuffer(
+            nodeCryptoRaw().hkdfSync(
+                digest,
+                kBufferToJsView(ikm),
+                kBufferToJsView(salt),
+                kBufferToJsView(info),
+                keylen
+            )
         )
-        return NodeJsHelpers.toKNodeBufferAny(raw)
     }
 
     override fun timingSafeEqual(a: KNodeBuffer, b: KNodeBuffer): Boolean =
-        NodeJsModuleBridge.asBoolean(
-            NodeJsModuleBridge.call2(
-                rawModule,
-                "timingSafeEqual",
-                NodeJsModuleBridge.toUint8Array(a),
-                NodeJsModuleBridge.toUint8Array(b)
-            )
-        ) ?: false
+        mapNodeError { nodeCryptoRaw().timingSafeEqual(kBufferToJsView(a), kBufferToJsView(b)) }
 
-    override fun sign(algorithm: String?, data: KNodeBuffer, privateKeyPem: String): KNodeBuffer {
-        val raw = NodeJsModuleBridge.call3(
-            rawModule,
-            "sign",
-            algorithm?.let { NodeJsModuleBridge.fromString(it) },
-            NodeJsModuleBridge.toUint8Array(data),
-            NodeJsModuleBridge.fromString(privateKeyPem)
-        )
-        return NodeJsHelpers.toKNodeBufferAny(raw)
-    }
+    override fun sign(algorithm: String?, data: KNodeBuffer, privateKeyPem: String): KNodeBuffer =
+        mapNodeError { jsViewToKBuffer(nodeCryptoRaw().sign(algorithm, kBufferToJsView(data), privateKeyPem)) }
 
     override fun verify(
         algorithm: String?,
         data: KNodeBuffer,
         publicKeyPem: String,
         signature: KNodeBuffer
-    ): Boolean = NodeJsModuleBridge.asBoolean(
-        NodeJsModuleBridge.call4(
-            rawModule,
-            "verify",
-            algorithm?.let { NodeJsModuleBridge.fromString(it) },
-            NodeJsModuleBridge.toUint8Array(data),
-            NodeJsModuleBridge.fromString(publicKeyPem),
-            NodeJsModuleBridge.toUint8Array(signature)
-        )
-    ) ?: false
+    ): Boolean = mapNodeError {
+        nodeCryptoRaw().verify(algorithm, kBufferToJsView(data), publicKeyPem, kBufferToJsView(signature))
+    }
 
     override fun generateKeyPair(type: String, options: KNodeKeyPairOptions): KNodePromise<KNodeCryptoKeyPair> {
-        val opts = NodeJsModuleBridge.newObject()
+        val opts = newJsObjectAs<NodeKeyPairOptionsExternal>()
         if (type.equals("rsa", ignoreCase = true) || type.equals("rsa-pss", ignoreCase = true)) {
-            NodeJsModuleBridge.setProp(opts, "modulusLength", NodeJsModuleBridge.fromInt(options.modulusLength))
-            NodeJsModuleBridge.setProp(opts, "publicExponent", NodeJsModuleBridge.fromInt(options.publicExponent))
+            opts.modulusLength = options.modulusLength
+            opts.publicExponent = options.publicExponent
         }
-        options.namedCurve?.let {
-            NodeJsModuleBridge.setProp(opts, "namedCurve", NodeJsModuleBridge.fromString(it))
+        options.namedCurve?.let { opts.namedCurve = it }
+        opts.publicKeyEncoding = newJsObjectAs<NodeKeyEncodingExternal>().apply {
+            this.type = "spki"
+            this.format = "pem"
         }
-        val pubEnc = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(pubEnc, "type", NodeJsModuleBridge.fromString("spki"))
-        NodeJsModuleBridge.setProp(pubEnc, "format", NodeJsModuleBridge.fromString("pem"))
-        val privEnc = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(privEnc, "type", NodeJsModuleBridge.fromString("pkcs8"))
-        NodeJsModuleBridge.setProp(privEnc, "format", NodeJsModuleBridge.fromString("pem"))
-        NodeJsModuleBridge.setProp(opts, "publicKeyEncoding", pubEnc)
-        NodeJsModuleBridge.setProp(opts, "privateKeyEncoding", privEnc)
+        opts.privateKeyEncoding = newJsObjectAs<NodeKeyEncodingExternal>().apply {
+            this.type = "pkcs8"
+            this.format = "pem"
+        }
 
-        val resolvers = KNodePromise.withResolvers<KNodeCryptoKeyPair>(
-            NodeJsHelpers.activeEventLoop()
-        )
-        val cb = NodeJsModuleBridge.fn3 { err, pubKey, privKey ->
-            if (!NodeJsModuleBridge.isNullOrUndefined(err)) {
-                resolvers.reject(NodeJsModuleBridge.mapJsFailure(err))
+        val resolvers = KNodePromise.withResolvers<KNodeCryptoKeyPair>(NodeJsHelpers.activeEventLoop())
+        val cb = jsFn3 { err, pubKey, privKey ->
+            if (!jsIsNullOrUndefined(err)) {
+                resolvers.reject(mapJsFailure(err))
             } else {
                 resolvers.resolve(
                     KNodeCryptoKeyPair(
-                        publicKeyPem = NodeJsModuleBridge.asString(pubKey) ?: "",
-                        privateKeyPem = NodeJsModuleBridge.asString(privKey) ?: ""
+                        publicKeyPem = jsAsString(pubKey) ?: "",
+                        privateKeyPem = jsAsString(privKey) ?: ""
                     )
                 )
             }
         }
-        NodeJsModuleBridge.call3(
-            rawModule,
-            "generateKeyPair",
-            NodeJsModuleBridge.fromString(type),
-            opts,
-            cb
-        )
+        mapNodeError { nodeCryptoRaw().generateKeyPair(type, opts, cb) }
         return resolvers.promise
     }
 
-    private fun buildScryptOptions(options: KNodeScryptOptions): JsAny {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "N", NodeJsModuleBridge.fromInt(options.cost))
-        NodeJsModuleBridge.setProp(opts, "r", NodeJsModuleBridge.fromInt(options.blockSize))
-        NodeJsModuleBridge.setProp(opts, "p", NodeJsModuleBridge.fromInt(options.parallelization))
-        NodeJsModuleBridge.setProp(opts, "maxmem", NodeJsModuleBridge.fromDouble(options.maxmem.toDouble()))
+    private fun buildCipherOptions(authTagLength: Int?): NodeCryptoCipherOptionsExternal {
+        val opts = newJsObjectAs<NodeCryptoCipherOptionsExternal>()
+        authTagLength?.let { opts.authTagLength = it }
         return opts
     }
 
-    private class NativeHash(private val raw: JsAny) : KNodeCryptoHash {
-        override fun update(data: KNodeBuffer): KNodeCryptoHash {
-            NodeJsModuleBridge.call1(raw, "update", NodeJsModuleBridge.toUint8Array(data))
-            return this
+    private fun buildScryptOptions(options: KNodeScryptOptions): NodeScryptOptionsExternal =
+        newJsObjectAs<NodeScryptOptionsExternal>().apply {
+            N = options.cost
+            r = options.blockSize
+            p = options.parallelization
+            maxmem = options.maxmem.toDouble()
         }
 
-        override fun update(data: String, encoding: KNodeBufferEncoding): KNodeCryptoHash =
-            update(KNodeBuffer.from(data, encoding))
-
-        override fun digest(): KNodeBuffer =
-            NodeJsHelpers.toKNodeBufferAny(NodeJsModuleBridge.call0(raw, "digest"))
-
-        override fun digest(encoding: KNodeBufferEncoding): String =
-            digest().toString(encoding)
-
-        override fun copy(): KNodeCryptoHash =
-            NativeHash(NodeJsModuleBridge.call0(raw, "copy")!!)
-    }
-
-    private class NativeHmac(private val raw: JsAny) : KNodeCryptoHmac {
-        override fun update(data: KNodeBuffer): KNodeCryptoHmac {
-            NodeJsModuleBridge.call1(raw, "update", NodeJsModuleBridge.toUint8Array(data))
-            return this
-        }
-
-        override fun update(data: String, encoding: KNodeBufferEncoding): KNodeCryptoHmac =
-            update(KNodeBuffer.from(data, encoding))
-
-        override fun digest(): KNodeBuffer =
-            NodeJsHelpers.toKNodeBufferAny(NodeJsModuleBridge.call0(raw, "digest"))
-
-        override fun digest(encoding: KNodeBufferEncoding): String =
-            digest().toString(encoding)
-    }
-
-    private class NativeCipher(private val raw: JsAny) : KNodeCryptoCipher {
+    private class NativeCipher(private val raw: NodeCryptoCipherExternal) : KNodeCryptoCipher {
         override fun setAAD(buffer: KNodeBuffer): KNodeCryptoCipher {
-            NodeJsModuleBridge.call1(raw, "setAAD", NodeJsModuleBridge.toUint8Array(buffer))
+            mapNodeError { raw.setAAD(kBufferToJsView(buffer)) }
             return this
         }
 
         override fun setAutoPadding(autoPadding: Boolean): KNodeCryptoCipher {
-            NodeJsModuleBridge.call1(raw, "setAutoPadding", NodeJsModuleBridge.fromBoolean(autoPadding))
+            raw.setAutoPadding(autoPadding)
             return this
         }
 
         override fun update(data: KNodeBuffer): KNodeBuffer =
-            NodeJsHelpers.toKNodeBufferAny(
-                NodeJsModuleBridge.call1(raw, "update", NodeJsModuleBridge.toUint8Array(data))
-            )
+            mapNodeError { jsViewToKBuffer(raw.update(kBufferToJsView(data))) }
 
         override fun final(): KNodeBuffer =
-            NodeJsHelpers.toKNodeBufferAny(NodeJsModuleBridge.call0(raw, "final"))
+            mapNodeError { jsViewToKBuffer(raw.final()) }
 
         override fun getAuthTag(): KNodeBuffer =
-            NodeJsHelpers.toKNodeBufferAny(NodeJsModuleBridge.call0(raw, "getAuthTag"))
+            mapNodeError { jsViewToKBuffer(raw.getAuthTag()) }
     }
 
-    private class NativeDecipher(private val raw: JsAny) : KNodeCryptoDecipher {
+    private class NativeDecipher(private val raw: NodeCryptoDecipherExternal) : KNodeCryptoDecipher {
         override fun setAAD(buffer: KNodeBuffer): KNodeCryptoDecipher {
-            NodeJsModuleBridge.call1(raw, "setAAD", NodeJsModuleBridge.toUint8Array(buffer))
+            mapNodeError { raw.setAAD(kBufferToJsView(buffer)) }
             return this
         }
 
         override fun setAuthTag(tag: KNodeBuffer): KNodeCryptoDecipher {
-            NodeJsModuleBridge.call1(raw, "setAuthTag", NodeJsModuleBridge.toUint8Array(tag))
+            mapNodeError { raw.setAuthTag(kBufferToJsView(tag)) }
             return this
         }
 
         override fun setAutoPadding(autoPadding: Boolean): KNodeCryptoDecipher {
-            NodeJsModuleBridge.call1(raw, "setAutoPadding", NodeJsModuleBridge.fromBoolean(autoPadding))
+            raw.setAutoPadding(autoPadding)
             return this
         }
 
         override fun update(data: KNodeBuffer): KNodeBuffer =
-            NodeJsHelpers.toKNodeBufferAny(
-                NodeJsModuleBridge.call1(raw, "update", NodeJsModuleBridge.toUint8Array(data))
-            )
+            mapNodeError { jsViewToKBuffer(raw.update(kBufferToJsView(data))) }
 
         override fun final(): KNodeBuffer =
-            NodeJsHelpers.toKNodeBufferAny(NodeJsModuleBridge.call0(raw, "final"))
+            mapNodeError { jsViewToKBuffer(raw.final()) }
     }
 }

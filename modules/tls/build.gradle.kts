@@ -36,10 +36,20 @@ kotlin {
         }
     }
 
-    iosArm64()
-    iosSimulatorArm64()
-
-    macosArm64()
+    listOf(
+        iosArm64(),
+        iosSimulatorArm64(),
+        macosArm64()
+    ).forEach { appleTarget ->
+        appleTarget.compilations.getByName("main") {
+            cinterops {
+                create("applenw") {
+                    defFile(project.file("src/nativeInterop/cinterop/applenw.def"))
+                    packageName("com.nexustools.knode.modules.tls.applenw")
+                }
+            }
+        }
+    }
 
     mingwX64 {
         binaries.all {
@@ -76,15 +86,17 @@ kotlin {
     @OptIn(ExperimentalKotlinGradlePluginApi::class)
     applyDefaultHierarchyTemplate {
         common {
-            group("jvmAndAndroid") {
-                withJvm()
-                withCompilations { it.target.name == "android" }
-            }
-            group("native") {
-                group("nativeDesktop") {
-                    withMingw()
-                    withLinux()
-                    withMacos()
+            group("systemBacked") {
+                group("jvmAndAndroid") {
+                    withJvm()
+                    withCompilations { it.target.name == "android" }
+                }
+                group("native") {
+                    group("nativeDesktop") {
+                        withMingw()
+                        withLinux()
+                        withMacos()
+                    }
                 }
             }
             group("jsAndWasm") {

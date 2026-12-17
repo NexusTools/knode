@@ -388,12 +388,12 @@ open class KNodeAssertEngine(
     private fun isTruthy(value: Any?): Boolean = when (value) {
         null, Unit -> false
         is Boolean -> value
-        is Byte -> value != 0.toByte()
-        is Short -> value != 0.toShort()
-        is Int -> value != 0
-        is Long -> value != 0L
-        is Float -> value != 0.0f && !value.isNaN()
         is Double -> value != 0.0 && !value.isNaN()
+        is Float -> value != 0.0f && !value.isNaN()
+        is Long -> value != 0L
+        is Int -> value != 0
+        is Short -> value != 0.toShort()
+        is Byte -> value != 0.toByte()
         is String -> value.isNotEmpty()
         else -> true
     }
@@ -417,11 +417,11 @@ open class KNodeAssertEngine(
 
     private fun isLooseEqual(a: Any?, b: Any?): Boolean {
         if (a == null || b == null) return a == null && b == null
-        if (a === b) return true
         if (a is Double && a.isNaN()) return false
         if (b is Double && b.isNaN()) return false
         if (a is Float && a.isNaN()) return false
         if (b is Float && b.isNaN()) return false
+        if (a === b) return true
         if (a is Number && b is Number) {
             if (a is Long && b is Long) return a == b
             if ((a is Int || a is Short || a is Byte) && (b is Int || b is Short || b is Byte)) {

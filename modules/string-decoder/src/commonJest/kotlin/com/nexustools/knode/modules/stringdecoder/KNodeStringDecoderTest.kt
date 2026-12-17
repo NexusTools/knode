@@ -59,11 +59,11 @@ val knodeStringDecoderSuite = jestSuite("KNodeStringDecoder") {
 
             // Lone high surrogate flushed at end()
             expect(utf16.write(KNodeBuffer.from(listOf(0x3D, 0xD8)))).toBe("")
-            expect(utf16.end()).toBe("\uD83D")
+            expect(utf16.end()).toBe(charArrayOf(0xD83D.toChar()).concatToString())
 
             // High surrogate followed by non-low-surrogate emits both
             expect(utf16.write(KNodeBuffer.from(listOf(0x3D, 0xD8)))).toBe("")
-            expect(utf16.write(KNodeBuffer.from(listOf(0x42, 0x00)))).toBe("\uD83DB")
+            expect(utf16.write(KNodeBuffer.from(listOf(0x42, 0x00)))).toBe(charArrayOf(0xD83D.toChar(), 'B').concatToString())
 
             val b64 = StringDecoder(KNodeBufferEncoding.BASE64)
             expect(b64.write(KNodeBuffer.from(listOf(0x4D)))).toBe("") // 'M'

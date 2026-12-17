@@ -11,7 +11,7 @@ import com.nexustools.knode.socketio.common.SioException
 import com.nexustools.knode.socketio.common.SioPacket
 import com.nexustools.knode.socketio.common.SioPacketType
 import com.nexustools.knode.socketio.common.SioParser
-import kotlinx.coroutines.delay
+import com.nexustools.knode.socketio.common.SioPromiseSupport
 
 /**
  * Namespace-scoped Socket.IO v4 client socket supporting event subscriptions, buffered/volatile
@@ -73,7 +73,7 @@ open class SocketIoClientSocket internal constructor(
     }
 
     suspend fun connectAwait(): SocketIoClientSocket =
-        awaitPromise(connectAsync())
+        SioPromiseSupport.await(connectAsync())
 
     fun disconnect(): SocketIoClientSocket {
         manualDisconnect = true
@@ -121,7 +121,7 @@ open class SocketIoClientSocket internal constructor(
         vararg args: Any?,
         timeoutMs: Long? = null
     ): List<Any?> =
-        awaitPromise(emitWithAckPromise(event, *args, timeoutMs = timeoutMs))
+        SioPromiseSupport.await(emitWithAckPromise(event, *args, timeoutMs = timeoutMs))
 
     fun on(event: String, listener: (List<Any?>) -> Unit): KNodeDisposable =
         emitter.subscribe("sio:$event", KNodeEventListener { args ->
@@ -375,33 +375,6 @@ open class SocketIoClientSocket internal constructor(
         connectResolvers = null
         res?.reject(error)
         emitter.emit("connect_error", error)
-    }
-
-    internal suspend fun <T> awaitPromise(promise: KNodePromise<T>): T {
-        if (eventLoop.isRunning) {
-            return promise.await()
-        }
-        var settled = false
-        var value: T? = null
-        var failure: Throwable? = null
-        promise.then(
-            onFulfilled = { v ->
-                value = v
-                settled = true
-            },
-            onRejected = { err ->
-                failure = err
-                settled = true
-            }
-        )
-        while (!settled) {
-            if (!eventLoop.runOnce()) {
-                delay(2)
-            }
-        }
-        failure?.let { throw it }
-        @Suppress("UNCHECKED_CAST")
-        return value as T
     }
 
     private fun sendConnectPacket() {

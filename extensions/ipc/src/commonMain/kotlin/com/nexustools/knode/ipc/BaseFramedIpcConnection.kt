@@ -9,6 +9,7 @@ import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeStreamOptions
 import com.nexustools.knode.modules.stream.Duplex
 import com.nexustools.knode.promise.KNodePromise
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 
@@ -28,9 +29,9 @@ abstract class BaseFramedIpcConnection(
     }
 
     private val stateRef = AtomicReference(initialState)
-    private val readMutex = IpcMutex()
-    private val writeMutex = IpcMutex()
-    private val listenerMutex = IpcMutex()
+    private val readMutex = KNodePlatformLock()
+    private val writeMutex = KNodePlatformLock()
+    private val listenerMutex = KNodePlatformLock()
     private val bufferedFrames = ArrayDeque<ByteArray>()
     private val packetListeners = mutableListOf<(IpcPacket) -> Unit>()
     private val closeListeners = mutableListOf<() -> Unit>()

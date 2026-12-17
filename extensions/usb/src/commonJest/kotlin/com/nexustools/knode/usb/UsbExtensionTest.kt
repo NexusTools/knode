@@ -1,5 +1,6 @@
 package com.nexustools.knode.usb
 
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.expect
@@ -278,5 +279,98 @@ val usbExtensionSuite: JestSuiteNode = jestSuite("UsbExtensionTest") {
             err = e
         }
         expect(err?.errorName).toEqual(UsbException.NOT_SUPPORTED_ERROR)
+
+        val unsupported = UsbUnsupportedException("Unsupported test")
+        expect(unsupported is KNodeUnsupportedCapabilityException).toBe(true)
+        expect(unsupported.code).toEqual(UsbException.NOT_SUPPORTED_ERROR)
+
+        val defaultProvider = createPlatformUsbProvider()
+        if (!defaultProvider.isSupported) {
+            var directErr: Throwable? = null
+            try {
+                defaultProvider.open("non-existent-usb-device")
+            } catch (e: Throwable) {
+                directErr = e
+            }
+            expect(directErr is UsbUnsupportedException).toBe(true)
+            expect(directErr is KNodeUnsupportedCapabilityException).toBe(true)
+        }
+    }
+
+    it("covers UsbControlTransferParams, UsbTransferResult, UsbTransferStatus, UsbDeviceFilter, UsbExtension, and UsbManager validations", timeoutMs = 15_000L) {
+        // UsbControlTransferParams
+        val vendorInterface = UsbControlTransferParams("vendor", "interface", 1, 2, 3)
+        vendorInterface.validate()
+        expect(vendorInterface.toBmRequestType(directionIn = true)).toBe(0x80 or 0x40 or 0x01)
+        expect(UsbControlTransferParams("class", "endpoint", 0, 0, 0).toBmRequestType(false)).toBe(0x20 or 0x02)
+        expect(UsbControlTransferParams("standard", "other", 0, 0, 0).toBmRequestType(true)).toBe(0x80 or 0x03)
+        expect(UsbControlTransferParams("standard", "device", 0, 0, 0).toBmRequestType(false)).toBe(0x00)
+        expect { UsbControlTransferParams("bad", "device", 0, 0, 0).validate() }.toThrow(UsbException::class)
+        expect { UsbControlTransferParams("vendor", "bad", 0, 0, 0).validate() }.toThrow(UsbException::class)
+
+        // UsbTransferStatus & UsbTransferResult
+        expect(UsbTransferStatus.fromWireValue("stall")).toBe(UsbTransferStatus.STALL)
+        expect(UsbTransferStatus.fromWireValue("BABBLE")).toBe(UsbTransferStatus.BABBLE)
+        expect(UsbTransferStatus.fromWireValue("unknown")).toBe(UsbTransferStatus.OK)
+        expect(UsbTransferStatus.fromWireValue(null)).toBe(UsbTransferStatus.OK)
+
+        val r1 = UsbTransferResult(UsbTransferStatus.OK, byteArrayOf(1, 2), 2)
+        val r2 = UsbTransferResult(UsbTransferStatus.OK, byteArrayOf(1, 2), 2)
+        val rNull = UsbTransferResult(UsbTransferStatus.STALL, null, 0)
+        expect(r1 == r1).toBe(true)
+        expect(r1.equals("bad")).toBe(false)
+        expect(r1 == r2).toBe(true)
+        expect(r1 == rNull).toBe(false)
+        expect(r1 == r1.copy(data = byteArrayOf(1, 3))).toBe(false)
+        expect(r1.hashCode()).toBe(r2.hashCode())
+        expect(rNull.hashCode() != 0).toBe(true)
+
+        // UsbDeviceFilter matching
+        val alt = UsbAlternateInterfaceInfo(0, interfaceClass = 0xFF, interfaceSubclass = 0x02, interfaceProtocol = 0x03)
+        val dev = UsbDeviceInfo(
+            id = "u1",
+            vendorId = 0x1234,
+            productId = 0x5678,
+            deviceClass = 0,
+            deviceSubclass = 0,
+            deviceProtocol = 0,
+            serialNumber = "SN1",
+            configurations = listOf(UsbConfigurationInfo(1, interfaces = listOf(UsbInterfaceInfo(0, alt, listOf(alt)))))
+        )
+        expect(UsbDeviceFilter(vendorId = 0x9999).matches(dev)).toBe(false)
+        expect(UsbDeviceFilter(productId = 0x9999).matches(dev)).toBe(false)
+        expect(UsbDeviceFilter(serialNumber = "OTHER").matches(dev)).toBe(false)
+        expect(UsbDeviceFilter(classCode = 0xFF, subclassCode = 0x02, protocolCode = 0x03).matches(dev)).toBe(true)
+        expect(UsbDeviceFilter(classCode = 0x08).matches(dev)).toBe(false)
+        expect(UsbDeviceFilter(classCode = 0, subclassCode = 0, protocolCode = 0).matches(dev)).toBe(true)
+
+        // UsbManager validations & error paths
+        val prov = TestUsbProvider()
+        val mgr = UsbExtension.install(UsbManager(prov))
+        expect(UsbExtension.manager() === mgr).toBe(true)
+        expect.suspending { mgr.controlTransferIn("d", UsbControlTransferParams("vendor", "device", 0, 0, 0), -1) }
+            .rejects.toThrow(UsbException::class)
+        expect.suspending { mgr.transferIn("d", 0, 8) }.rejects.toThrow(UsbException::class)
+        expect.suspending { mgr.transferIn("d", 1, -1) }.rejects.toThrow(UsbException::class)
+        expect.suspending { mgr.transferOut("d", 0, byteArrayOf(1)) }.rejects.toThrow(UsbException::class)
+        expect.suspending { mgr.clearHalt("d", "sideways", 1) }.rejects.toThrow(UsbException::class)
+        expect.suspending { mgr.requestDevice() }.rejects.toThrow(UsbException::class)
+        prov.registerDevice(dev)
+        expect.suspending { mgr.requestDevice() }.rejects.toThrow(UsbException::class)
+        mgr.setDeviceChooser(UsbDeviceChooser { _, _ -> null })
+        expect.suspending { mgr.requestDevice() }.rejects.toThrow(UsbException::class)
+
+        var ev = ""
+        mgr.addConnectionListener(onConnect = { ev += "C" }, onDisconnect = { ev += "D" })
+        mgr.emitDeviceConnected(dev)
+        mgr.emitDeviceDisconnected(dev)
+        expect(ev).toBe("CD")
+        mgr.removeConnectionListeners()
+        mgr.emitDeviceConnected(dev)
+        expect(ev).toBe("CD")
+
+        val unsupportedMgr = UsbManager(TestUsbProvider(isSupported = false))
+        expect.suspending { unsupportedMgr.open("d") }.rejects.toThrow(UsbException::class)
+        UsbExtension.resetForTesting()
     }
 }

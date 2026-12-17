@@ -42,8 +42,12 @@ internal actual object WebLocationBridge {
                 status.onchange = {
                     cachedPermission = mapPermString(status?.state as? String)
                 }
-            }, { _: dynamic -> })
-        } catch (_: Throwable) {
+            }, { _: dynamic ->
+                cachedPermission = LocationPermissionStatus.PROMPT
+            })
+        } catch (t: Throwable) {
+            if (t is Error) throw t
+            cachedPermission = LocationPermissionStatus.PROMPT
         }
     }
 
@@ -114,7 +118,8 @@ internal actual object WebLocationBridge {
             }, { _: dynamic ->
                 onComplete(queryPermissionStatus())
             })
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is Error) throw t
             onComplete(queryPermissionStatus())
         }
     }
@@ -192,6 +197,7 @@ internal actual object WebLocationBridge {
             activeSensors[kind] = sensor
             null
         } catch (t: Throwable) {
+            if (t is Error) throw t
             GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, t.message ?: "Failed starting ${sensorClassName(kind)}")
         }
     }
@@ -200,7 +206,12 @@ internal actual object WebLocationBridge {
         val sensor = activeSensors.remove(kind) ?: return
         try {
             sensor.stop()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is Error) throw t
+            sensorErrors[kind] = GeolocationError(
+                GeolocationErrorCode.POSITION_UNAVAILABLE,
+                t.message ?: "Failed stopping ${sensorClassName(kind)}"
+            )
         }
     }
 

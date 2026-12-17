@@ -1,17 +1,46 @@
 package com.nexustools.knode.buffer
 
 import com.nexustools.knode.exception.KNodeException
+import com.nexustools.knode.runtime.KNodeInternalNativeSpi
 
 /**
  * Node.js-compatible binary buffer supporting zero-copy views (`subarray`/`slice`),
- * all LE/BE signed/unsigned integers, floats, doubles, 64-bit integers, and
- * `utf8`, `ascii`, `latin1`, `utf16le`, `hex`, `base64`, and `base64url` codecs.
+ * unrolled LE/BE signed/unsigned integers, floats, doubles, 64-bit integers,
+ * `utf8`, `ascii`, `latin1`, `utf16le`, `hex`, `base64`, and `base64url` codecs,
+ * and lazy JS-handle backing for zero-copy WasmJs/JS interop.
  */
 class KNodeBuffer private constructor(
-    internal val backing: ByteArray,
+    private var backingBytes: ByteArray?,
     val byteOffset: Int,
-    val length: Int
+    val length: Int,
+    private var jsRawHandle: Any? = null,
+    private var jsRawLength: Int = 0,
+    private var jsMaterializer: ((Any) -> ByteArray)? = null
 ) {
+    internal val backing: ByteArray
+        get() = backingBytes ?: materializeJsBacking()
+
+    private fun materializeJsBacking(): ByteArray {
+        backingBytes?.let { return it }
+        val handle = jsRawHandle
+        val mat = jsMaterializer
+        val bytes = if (handle != null && mat != null) mat(handle) else ByteArray(0)
+        backingBytes = bytes
+        return bytes
+    }
+
+    private fun mutableBacking(): ByteArray {
+        val bytes = backing
+        jsRawHandle = null
+        jsRawLength = 0
+        jsMaterializer = null
+        return bytes
+    }
+
+    @KNodeInternalNativeSpi
+    fun rawJsHandleOrNull(): Any? =
+        if (jsRawHandle != null && byteOffset == 0 && length == jsRawLength) jsRawHandle else null
+
     operator fun get(index: Int): Byte {
         checkIndexRange(index, 1)
         return backing[byteOffset + index]
@@ -19,12 +48,12 @@ class KNodeBuffer private constructor(
 
     operator fun set(index: Int, value: Byte) {
         checkIndexRange(index, 1)
-        backing[byteOffset + index] = value
+        mutableBacking()[byteOffset + index] = value
     }
 
     operator fun set(index: Int, value: Int) {
         checkIndexRange(index, 1)
-        backing[byteOffset + index] = value.toByte()
+        mutableBacking()[byteOffset + index] = value.toByte()
     }
 
     fun readInt8(offset: Int = 0): Int {
@@ -40,87 +69,123 @@ class KNodeBuffer private constructor(
     fun writeInt8(value: Int, offset: Int = 0): Int {
         checkSignedRange(value.toLong(), -128L, 127L, "value")
         checkIndexRange(offset, 1)
-        backing[byteOffset + offset] = value.toByte()
+        mutableBacking()[byteOffset + offset] = value.toByte()
         return offset + 1
     }
 
     fun writeUInt8(value: Int, offset: Int = 0): Int {
         checkSignedRange(value.toLong(), 0L, 255L, "value")
         checkIndexRange(offset, 1)
-        backing[byteOffset + offset] = value.toByte()
+        mutableBacking()[byteOffset + offset] = value.toByte()
         return offset + 1
     }
 
-    fun readInt16LE(offset: Int = 0): Int = readSignedOrder(offset, 2, KNodeByteOrder.LITTLE_ENDIAN).toInt()
+    fun readInt16LE(offset: Int = 0): Int {
+        checkIndexRange(offset, 2)
+        val b = backing
+        val p = byteOffset + offset
+        return (b[p + 1].toInt() shl 8) or (b[p].toInt() and 0xFF)
+    }
 
-    fun readInt16BE(offset: Int = 0): Int = readSignedOrder(offset, 2, KNodeByteOrder.BIG_ENDIAN).toInt()
+    fun readInt16BE(offset: Int = 0): Int {
+        checkIndexRange(offset, 2)
+        val b = backing
+        val p = byteOffset + offset
+        return (b[p].toInt() shl 8) or (b[p + 1].toInt() and 0xFF)
+    }
 
-    fun readUInt16LE(offset: Int = 0): Int = readUnsignedOrder(offset, 2, KNodeByteOrder.LITTLE_ENDIAN).toInt()
+    fun readUInt16LE(offset: Int = 0): Int {
+        checkIndexRange(offset, 2)
+        val b = backing
+        val p = byteOffset + offset
+        return (b[p].toInt() and 0xFF) or ((b[p + 1].toInt() and 0xFF) shl 8)
+    }
 
-    fun readUInt16BE(offset: Int = 0): Int = readUnsignedOrder(offset, 2, KNodeByteOrder.BIG_ENDIAN).toInt()
+    fun readUInt16BE(offset: Int = 0): Int {
+        checkIndexRange(offset, 2)
+        val b = backing
+        val p = byteOffset + offset
+        return ((b[p].toInt() and 0xFF) shl 8) or (b[p + 1].toInt() and 0xFF)
+    }
 
     fun writeInt16LE(value: Int, offset: Int = 0): Int {
         checkSignedRange(value.toLong(), -32768L, 32767L, "value")
-        return writeOrder(value.toLong(), offset, 2, KNodeByteOrder.LITTLE_ENDIAN)
+        return writeRaw16LE(value, offset)
     }
 
     fun writeInt16BE(value: Int, offset: Int = 0): Int {
         checkSignedRange(value.toLong(), -32768L, 32767L, "value")
-        return writeOrder(value.toLong(), offset, 2, KNodeByteOrder.BIG_ENDIAN)
+        return writeRaw16BE(value, offset)
     }
 
     fun writeUInt16LE(value: Int, offset: Int = 0): Int {
         checkSignedRange(value.toLong(), 0L, 65535L, "value")
-        return writeOrder(value.toLong(), offset, 2, KNodeByteOrder.LITTLE_ENDIAN)
+        return writeRaw16LE(value, offset)
     }
 
     fun writeUInt16BE(value: Int, offset: Int = 0): Int {
         checkSignedRange(value.toLong(), 0L, 65535L, "value")
-        return writeOrder(value.toLong(), offset, 2, KNodeByteOrder.BIG_ENDIAN)
+        return writeRaw16BE(value, offset)
     }
 
-    fun readInt32LE(offset: Int = 0): Int = readSignedOrder(offset, 4, KNodeByteOrder.LITTLE_ENDIAN).toInt()
+    fun readInt32LE(offset: Int = 0): Int {
+        checkIndexRange(offset, 4)
+        val b = backing
+        val p = byteOffset + offset
+        return (b[p].toInt() and 0xFF) or
+            ((b[p + 1].toInt() and 0xFF) shl 8) or
+            ((b[p + 2].toInt() and 0xFF) shl 16) or
+            ((b[p + 3].toInt() and 0xFF) shl 24)
+    }
 
-    fun readInt32BE(offset: Int = 0): Int = readSignedOrder(offset, 4, KNodeByteOrder.BIG_ENDIAN).toInt()
+    fun readInt32BE(offset: Int = 0): Int {
+        checkIndexRange(offset, 4)
+        val b = backing
+        val p = byteOffset + offset
+        return ((b[p].toInt() and 0xFF) shl 24) or
+            ((b[p + 1].toInt() and 0xFF) shl 16) or
+            ((b[p + 2].toInt() and 0xFF) shl 8) or
+            (b[p + 3].toInt() and 0xFF)
+    }
 
-    fun readUInt32LE(offset: Int = 0): Long = readUnsignedOrder(offset, 4, KNodeByteOrder.LITTLE_ENDIAN)
+    fun readUInt32LE(offset: Int = 0): Long =
+        readInt32LE(offset).toLong() and 0xFFFF_FFFFL
 
-    fun readUInt32BE(offset: Int = 0): Long = readUnsignedOrder(offset, 4, KNodeByteOrder.BIG_ENDIAN)
+    fun readUInt32BE(offset: Int = 0): Long =
+        readInt32BE(offset).toLong() and 0xFFFF_FFFFL
 
-    fun writeInt32LE(value: Int, offset: Int = 0): Int =
-        writeOrder(value.toLong(), offset, 4, KNodeByteOrder.LITTLE_ENDIAN)
+    fun writeInt32LE(value: Int, offset: Int = 0): Int = writeRaw32LE(value, offset)
 
-    fun writeInt32BE(value: Int, offset: Int = 0): Int =
-        writeOrder(value.toLong(), offset, 4, KNodeByteOrder.BIG_ENDIAN)
+    fun writeInt32BE(value: Int, offset: Int = 0): Int = writeRaw32BE(value, offset)
 
     fun writeUInt32LE(value: Long, offset: Int = 0): Int {
         checkSignedRange(value, 0L, 0xFFFF_FFFFL, "value")
-        return writeOrder(value, offset, 4, KNodeByteOrder.LITTLE_ENDIAN)
+        return writeRaw32LE(value.toInt(), offset)
     }
 
     fun writeUInt32BE(value: Long, offset: Int = 0): Int {
         checkSignedRange(value, 0L, 0xFFFF_FFFFL, "value")
-        return writeOrder(value, offset, 4, KNodeByteOrder.BIG_ENDIAN)
+        return writeRaw32BE(value.toInt(), offset)
     }
 
     fun readIntLE(offset: Int, byteLength: Int): Long {
         checkByteLengthRange(byteLength)
-        return readSignedOrder(offset, byteLength, KNodeByteOrder.LITTLE_ENDIAN)
+        return readVariableSigned(offset, byteLength, KNodeByteOrder.LITTLE_ENDIAN)
     }
 
     fun readIntBE(offset: Int, byteLength: Int): Long {
         checkByteLengthRange(byteLength)
-        return readSignedOrder(offset, byteLength, KNodeByteOrder.BIG_ENDIAN)
+        return readVariableSigned(offset, byteLength, KNodeByteOrder.BIG_ENDIAN)
     }
 
     fun readUIntLE(offset: Int, byteLength: Int): Long {
         checkByteLengthRange(byteLength)
-        return readUnsignedOrder(offset, byteLength, KNodeByteOrder.LITTLE_ENDIAN)
+        return readVariableUnsigned(offset, byteLength, KNodeByteOrder.LITTLE_ENDIAN)
     }
 
     fun readUIntBE(offset: Int, byteLength: Int): Long {
         checkByteLengthRange(byteLength)
-        return readUnsignedOrder(offset, byteLength, KNodeByteOrder.BIG_ENDIAN)
+        return readVariableUnsigned(offset, byteLength, KNodeByteOrder.BIG_ENDIAN)
     }
 
     fun writeIntLE(value: Long, offset: Int, byteLength: Int): Int {
@@ -129,7 +194,7 @@ class KNodeBuffer private constructor(
         val min = -(1L shl (bits - 1))
         val max = (1L shl (bits - 1)) - 1L
         checkSignedRange(value, min, max, "value")
-        return writeOrder(value, offset, byteLength, KNodeByteOrder.LITTLE_ENDIAN)
+        return writeVariableOrder(value, offset, byteLength, KNodeByteOrder.LITTLE_ENDIAN)
     }
 
     fun writeIntBE(value: Long, offset: Int, byteLength: Int): Int {
@@ -138,76 +203,66 @@ class KNodeBuffer private constructor(
         val min = -(1L shl (bits - 1))
         val max = (1L shl (bits - 1)) - 1L
         checkSignedRange(value, min, max, "value")
-        return writeOrder(value, offset, byteLength, KNodeByteOrder.BIG_ENDIAN)
+        return writeVariableOrder(value, offset, byteLength, KNodeByteOrder.BIG_ENDIAN)
     }
 
     fun writeUIntLE(value: Long, offset: Int, byteLength: Int): Int {
         checkByteLengthRange(byteLength)
         val max = (1L shl (byteLength * 8)) - 1L
         checkSignedRange(value, 0L, max, "value")
-        return writeOrder(value, offset, byteLength, KNodeByteOrder.LITTLE_ENDIAN)
+        return writeVariableOrder(value, offset, byteLength, KNodeByteOrder.LITTLE_ENDIAN)
     }
 
     fun writeUIntBE(value: Long, offset: Int, byteLength: Int): Int {
         checkByteLengthRange(byteLength)
         val max = (1L shl (byteLength * 8)) - 1L
         checkSignedRange(value, 0L, max, "value")
-        return writeOrder(value, offset, byteLength, KNodeByteOrder.BIG_ENDIAN)
+        return writeVariableOrder(value, offset, byteLength, KNodeByteOrder.BIG_ENDIAN)
     }
 
-    fun readBigInt64LE(offset: Int = 0): Long = readRaw64(offset, KNodeByteOrder.LITTLE_ENDIAN)
+    fun readBigInt64LE(offset: Int = 0): Long = readRaw64LE(offset)
 
-    fun readBigInt64BE(offset: Int = 0): Long = readRaw64(offset, KNodeByteOrder.BIG_ENDIAN)
+    fun readBigInt64BE(offset: Int = 0): Long = readRaw64BE(offset)
 
-    fun readBigUInt64LE(offset: Int = 0): ULong = readRaw64(offset, KNodeByteOrder.LITTLE_ENDIAN).toULong()
+    fun readBigUInt64LE(offset: Int = 0): ULong = readRaw64LE(offset).toULong()
 
-    fun readBigUInt64BE(offset: Int = 0): ULong = readRaw64(offset, KNodeByteOrder.BIG_ENDIAN).toULong()
+    fun readBigUInt64BE(offset: Int = 0): ULong = readRaw64BE(offset).toULong()
 
-    fun writeBigInt64LE(value: Long, offset: Int = 0): Int =
-        writeOrder(value, offset, 8, KNodeByteOrder.LITTLE_ENDIAN)
+    fun writeBigInt64LE(value: Long, offset: Int = 0): Int = writeRaw64LE(value, offset)
 
-    fun writeBigInt64BE(value: Long, offset: Int = 0): Int =
-        writeOrder(value, offset, 8, KNodeByteOrder.BIG_ENDIAN)
+    fun writeBigInt64BE(value: Long, offset: Int = 0): Int = writeRaw64BE(value, offset)
 
-    fun writeBigUInt64LE(value: ULong, offset: Int = 0): Int =
-        writeOrder(value.toLong(), offset, 8, KNodeByteOrder.LITTLE_ENDIAN)
+    fun writeBigUInt64LE(value: ULong, offset: Int = 0): Int = writeRaw64LE(value.toLong(), offset)
 
-    fun writeBigUInt64BE(value: ULong, offset: Int = 0): Int =
-        writeOrder(value.toLong(), offset, 8, KNodeByteOrder.BIG_ENDIAN)
+    fun writeBigUInt64BE(value: ULong, offset: Int = 0): Int = writeRaw64BE(value.toLong(), offset)
 
-    fun readFloatLE(offset: Int = 0): Float =
-        Float.fromBits(readUnsignedOrder(offset, 4, KNodeByteOrder.LITTLE_ENDIAN).toInt())
+    fun readFloatLE(offset: Int = 0): Float = Float.fromBits(readInt32LE(offset))
 
-    fun readFloatBE(offset: Int = 0): Float =
-        Float.fromBits(readUnsignedOrder(offset, 4, KNodeByteOrder.BIG_ENDIAN).toInt())
+    fun readFloatBE(offset: Int = 0): Float = Float.fromBits(readInt32BE(offset))
 
-    fun writeFloatLE(value: Float, offset: Int = 0): Int =
-        writeOrder(value.toRawBits().toLong(), offset, 4, KNodeByteOrder.LITTLE_ENDIAN)
+    fun writeFloatLE(value: Float, offset: Int = 0): Int = writeRaw32LE(value.toRawBits(), offset)
 
-    fun writeFloatBE(value: Float, offset: Int = 0): Int =
-        writeOrder(value.toRawBits().toLong(), offset, 4, KNodeByteOrder.BIG_ENDIAN)
+    fun writeFloatBE(value: Float, offset: Int = 0): Int = writeRaw32BE(value.toRawBits(), offset)
 
-    fun readDoubleLE(offset: Int = 0): Double =
-        Double.fromBits(readRaw64(offset, KNodeByteOrder.LITTLE_ENDIAN))
+    fun readDoubleLE(offset: Int = 0): Double = Double.fromBits(readRaw64LE(offset))
 
-    fun readDoubleBE(offset: Int = 0): Double =
-        Double.fromBits(readRaw64(offset, KNodeByteOrder.BIG_ENDIAN))
+    fun readDoubleBE(offset: Int = 0): Double = Double.fromBits(readRaw64BE(offset))
 
-    fun writeDoubleLE(value: Double, offset: Int = 0): Int =
-        writeOrder(value.toRawBits(), offset, 8, KNodeByteOrder.LITTLE_ENDIAN)
+    fun writeDoubleLE(value: Double, offset: Int = 0): Int = writeRaw64LE(value.toRawBits(), offset)
 
-    fun writeDoubleBE(value: Double, offset: Int = 0): Int =
-        writeOrder(value.toRawBits(), offset, 8, KNodeByteOrder.BIG_ENDIAN)
+    fun writeDoubleBE(value: Double, offset: Int = 0): Int = writeRaw64BE(value.toRawBits(), offset)
 
     fun readInt(offset: Int, byteLength: Int, order: KNodeByteOrder): Long {
-        if (byteLength == 8) return readRaw64(offset, order)
+        if (byteLength == 8) {
+            return if (order == KNodeByteOrder.LITTLE_ENDIAN) readRaw64LE(offset) else readRaw64BE(offset)
+        }
         checkByteLengthRange(byteLength)
-        return readSignedOrder(offset, byteLength, order)
+        return readVariableSigned(offset, byteLength, order)
     }
 
     fun readUInt(offset: Int, byteLength: Int, order: KNodeByteOrder): Long {
         checkByteLengthRange(byteLength)
-        return readUnsignedOrder(offset, byteLength, order)
+        return readVariableUnsigned(offset, byteLength, order)
     }
 
     fun subarray(start: Int = 0, end: Int = length): KNodeBuffer = viewRange(start, end)
@@ -232,7 +287,7 @@ class KNodeBuffer private constructor(
         val count = minOf(clampedSrcEnd - clampedSrcStart, target.length - clampedTargetStart)
         if (count <= 0) return 0
         backing.copyInto(
-            destination = target.backing,
+            destination = target.mutableBacking(),
             destinationOffset = target.byteOffset + clampedTargetStart,
             startIndex = byteOffset + clampedSrcStart,
             endIndex = byteOffset + clampedSrcStart + count
@@ -241,11 +296,9 @@ class KNodeBuffer private constructor(
     }
 
     fun fill(value: Int, offset: Int = 0, end: Int = length): KNodeBuffer {
-        val (s, e) = normalizeFillBounds(offset, end)
-        val b = value.toByte()
-        for (i in s until e) {
-            backing[byteOffset + i] = b
-        }
+        checkFillBounds(offset, end)
+        if (end <= offset) return this
+        mutableBacking().fill(value.toByte(), byteOffset + offset, byteOffset + end)
         return this
     }
 
@@ -279,19 +332,20 @@ class KNodeBuffer private constructor(
         }
         val available = minOf(maxLength, length - offset)
         if (available == 0 || string.isEmpty()) return 0
+        val dest = mutableBacking()
         return when (encoding) {
-            KNodeBufferEncoding.UTF8 -> writeUtf8Prefix(string, offset, available)
+            KNodeBufferEncoding.UTF8 -> writeUtf8Prefix(dest, string, offset, available)
             KNodeBufferEncoding.ASCII -> {
                 val count = minOf(string.length, available)
                 for (i in 0 until count) {
-                    backing[byteOffset + offset + i] = (string[i].code and 0x7F).toByte()
+                    dest[byteOffset + offset + i] = (string[i].code and 0x7F).toByte()
                 }
                 count
             }
             KNodeBufferEncoding.LATIN1 -> {
                 val count = minOf(string.length, available)
                 for (i in 0 until count) {
-                    backing[byteOffset + offset + i] = (string[i].code and 0xFF).toByte()
+                    dest[byteOffset + offset + i] = (string[i].code and 0xFF).toByte()
                 }
                 count
             }
@@ -300,8 +354,8 @@ class KNodeBuffer private constructor(
                 for (i in 0 until codeUnits) {
                     val code = string[i].code
                     val pos = byteOffset + offset + i * 2
-                    backing[pos] = (code and 0xFF).toByte()
-                    backing[pos + 1] = ((code ushr 8) and 0xFF).toByte()
+                    dest[pos] = (code and 0xFF).toByte()
+                    dest[pos + 1] = ((code ushr 8) and 0xFF).toByte()
                 }
                 codeUnits * 2
             }
@@ -311,7 +365,7 @@ class KNodeBuffer private constructor(
                 val encoded = encodeBytes(string, encoding)
                 val count = minOf(encoded.size, available)
                 encoded.copyInto(
-                    destination = backing,
+                    destination = dest,
                     destinationOffset = byteOffset + offset,
                     startIndex = 0,
                     endIndex = count
@@ -323,8 +377,9 @@ class KNodeBuffer private constructor(
 
     fun indexOf(value: Byte, byteOffset: Int = 0): Int {
         val start = normalizeSearchStart(byteOffset)
+        val b = backing
         for (i in start until length) {
-            if (backing[this.byteOffset + i] == value) return i
+            if (b[this.byteOffset + i] == value) return i
         }
         return -1
     }
@@ -347,8 +402,9 @@ class KNodeBuffer private constructor(
         if (length == 0) return -1
         val start = normalizeLastSearchStart(byteOffset)
         if (start < 0) return -1
+        val b = backing
         for (i in start downTo 0) {
-            if (backing[this.byteOffset + i] == value) return i
+            if (b[this.byteOffset + i] == value) return i
         }
         return -1
     }
@@ -403,9 +459,11 @@ class KNodeBuffer private constructor(
         val srcLen = sourceEnd - sourceStart
         val dstLen = targetEnd - targetStart
         val minLen = minOf(srcLen, dstLen)
+        val srcBytes = backing
+        val dstBytes = target.backing
         for (i in 0 until minLen) {
-            val a = backing[byteOffset + sourceStart + i].toInt() and 0xFF
-            val b = target.backing[target.byteOffset + targetStart + i].toInt() and 0xFF
+            val a = srcBytes[byteOffset + sourceStart + i].toInt() and 0xFF
+            val b = dstBytes[target.byteOffset + targetStart + i].toInt() and 0xFF
             if (a != b) return if (a < b) -1 else 1
         }
         return when {
@@ -428,36 +486,37 @@ class KNodeBuffer private constructor(
         if (s >= e) return ""
         val absStart = byteOffset + s
         val absEnd = byteOffset + e
+        val b = backing
         return when (encoding) {
-            KNodeBufferEncoding.UTF8 -> backing.decodeToString(startIndex = absStart, endIndex = absEnd)
+            KNodeBufferEncoding.UTF8 -> b.decodeToString(startIndex = absStart, endIndex = absEnd)
             KNodeBufferEncoding.ASCII -> buildString(e - s) {
                 for (i in absStart until absEnd) {
-                    append((backing[i].toInt() and 0x7F).toChar())
+                    append((b[i].toInt() and 0x7F).toChar())
                 }
             }
             KNodeBufferEncoding.LATIN1 -> buildString(e - s) {
                 for (i in absStart until absEnd) {
-                    append((backing[i].toInt() and 0xFF).toChar())
+                    append((b[i].toInt() and 0xFF).toChar())
                 }
             }
             KNodeBufferEncoding.UTF16LE -> buildString((e - s) / 2) {
                 var i = absStart
                 while (i + 1 < absEnd) {
-                    val lo = backing[i].toInt() and 0xFF
-                    val hi = backing[i + 1].toInt() and 0xFF
+                    val lo = b[i].toInt() and 0xFF
+                    val hi = b[i + 1].toInt() and 0xFF
                     append(((hi shl 8) or lo).toChar())
                     i += 2
                 }
             }
             KNodeBufferEncoding.HEX -> buildString((e - s) * 2) {
                 for (i in absStart until absEnd) {
-                    val v = backing[i].toInt() and 0xFF
+                    val v = b[i].toInt() and 0xFF
                     append(HEX_DIGITS[v ushr 4])
                     append(HEX_DIGITS[v and 0x0F])
                 }
             }
-            KNodeBufferEncoding.BASE64 -> encodeBase64(backing, absStart, absEnd, urlSafe = false)
-            KNodeBufferEncoding.BASE64URL -> encodeBase64(backing, absStart, absEnd, urlSafe = true)
+            KNodeBufferEncoding.BASE64 -> encodeBase64(b, absStart, absEnd, urlSafe = false)
+            KNodeBufferEncoding.BASE64URL -> encodeBase64(b, absStart, absEnd, urlSafe = true)
         }
     }
 
@@ -470,62 +529,147 @@ class KNodeBuffer private constructor(
     }
 
     override fun hashCode(): Int {
+        val b = backing
         var result = 1
         for (i in 0 until length) {
-            result = 31 * result + backing[byteOffset + i]
+            result = 31 * result + b[byteOffset + i]
         }
         return result
     }
 
-    private fun readSignedOrder(offset: Int, byteCount: Int, order: KNodeByteOrder): Long {
-        val unsigned = readUnsignedOrder(offset, byteCount, order)
+    private fun writeRaw16LE(value: Int, offset: Int): Int {
+        checkIndexRange(offset, 2)
+        val b = mutableBacking()
+        val p = byteOffset + offset
+        b[p] = (value and 0xFF).toByte()
+        b[p + 1] = ((value ushr 8) and 0xFF).toByte()
+        return offset + 2
+    }
+
+    private fun writeRaw16BE(value: Int, offset: Int): Int {
+        checkIndexRange(offset, 2)
+        val b = mutableBacking()
+        val p = byteOffset + offset
+        b[p] = ((value ushr 8) and 0xFF).toByte()
+        b[p + 1] = (value and 0xFF).toByte()
+        return offset + 2
+    }
+
+    private fun writeRaw32LE(value: Int, offset: Int): Int {
+        checkIndexRange(offset, 4)
+        val b = mutableBacking()
+        val p = byteOffset + offset
+        b[p] = (value and 0xFF).toByte()
+        b[p + 1] = ((value ushr 8) and 0xFF).toByte()
+        b[p + 2] = ((value ushr 16) and 0xFF).toByte()
+        b[p + 3] = ((value ushr 24) and 0xFF).toByte()
+        return offset + 4
+    }
+
+    private fun writeRaw32BE(value: Int, offset: Int): Int {
+        checkIndexRange(offset, 4)
+        val b = mutableBacking()
+        val p = byteOffset + offset
+        b[p] = ((value ushr 24) and 0xFF).toByte()
+        b[p + 1] = ((value ushr 16) and 0xFF).toByte()
+        b[p + 2] = ((value ushr 8) and 0xFF).toByte()
+        b[p + 3] = (value and 0xFF).toByte()
+        return offset + 4
+    }
+
+    private fun readRaw64LE(offset: Int): Long {
+        checkIndexRange(offset, 8)
+        val b = backing
+        val p = byteOffset + offset
+        return (b[p].toLong() and 0xFFL) or
+            ((b[p + 1].toLong() and 0xFFL) shl 8) or
+            ((b[p + 2].toLong() and 0xFFL) shl 16) or
+            ((b[p + 3].toLong() and 0xFFL) shl 24) or
+            ((b[p + 4].toLong() and 0xFFL) shl 32) or
+            ((b[p + 5].toLong() and 0xFFL) shl 40) or
+            ((b[p + 6].toLong() and 0xFFL) shl 48) or
+            ((b[p + 7].toLong() and 0xFFL) shl 56)
+    }
+
+    private fun readRaw64BE(offset: Int): Long {
+        checkIndexRange(offset, 8)
+        val b = backing
+        val p = byteOffset + offset
+        return ((b[p].toLong() and 0xFFL) shl 56) or
+            ((b[p + 1].toLong() and 0xFFL) shl 48) or
+            ((b[p + 2].toLong() and 0xFFL) shl 40) or
+            ((b[p + 3].toLong() and 0xFFL) shl 32) or
+            ((b[p + 4].toLong() and 0xFFL) shl 24) or
+            ((b[p + 5].toLong() and 0xFFL) shl 16) or
+            ((b[p + 6].toLong() and 0xFFL) shl 8) or
+            (b[p + 7].toLong() and 0xFFL)
+    }
+
+    private fun writeRaw64LE(value: Long, offset: Int): Int {
+        checkIndexRange(offset, 8)
+        val b = mutableBacking()
+        val p = byteOffset + offset
+        b[p] = (value and 0xFFL).toByte()
+        b[p + 1] = ((value ushr 8) and 0xFFL).toByte()
+        b[p + 2] = ((value ushr 16) and 0xFFL).toByte()
+        b[p + 3] = ((value ushr 24) and 0xFFL).toByte()
+        b[p + 4] = ((value ushr 32) and 0xFFL).toByte()
+        b[p + 5] = ((value ushr 40) and 0xFFL).toByte()
+        b[p + 6] = ((value ushr 48) and 0xFFL).toByte()
+        b[p + 7] = ((value ushr 56) and 0xFFL).toByte()
+        return offset + 8
+    }
+
+    private fun writeRaw64BE(value: Long, offset: Int): Int {
+        checkIndexRange(offset, 8)
+        val b = mutableBacking()
+        val p = byteOffset + offset
+        b[p] = ((value ushr 56) and 0xFFL).toByte()
+        b[p + 1] = ((value ushr 48) and 0xFFL).toByte()
+        b[p + 2] = ((value ushr 40) and 0xFFL).toByte()
+        b[p + 3] = ((value ushr 32) and 0xFFL).toByte()
+        b[p + 4] = ((value ushr 24) and 0xFFL).toByte()
+        b[p + 5] = ((value ushr 16) and 0xFFL).toByte()
+        b[p + 6] = ((value ushr 8) and 0xFFL).toByte()
+        b[p + 7] = (value and 0xFFL).toByte()
+        return offset + 8
+    }
+
+    private fun readVariableSigned(offset: Int, byteCount: Int, order: KNodeByteOrder): Long {
+        val unsigned = readVariableUnsigned(offset, byteCount, order)
         val shift = 64 - byteCount * 8
         return (unsigned shl shift) shr shift
     }
 
-    private fun readUnsignedOrder(offset: Int, byteCount: Int, order: KNodeByteOrder): Long {
+    private fun readVariableUnsigned(offset: Int, byteCount: Int, order: KNodeByteOrder): Long {
         checkIndexRange(offset, byteCount)
+        val b = backing
         val base = byteOffset + offset
         var result = 0L
         if (order == KNodeByteOrder.BIG_ENDIAN) {
             for (i in 0 until byteCount) {
-                result = (result shl 8) or (backing[base + i].toLong() and 0xFFL)
+                result = (result shl 8) or (b[base + i].toLong() and 0xFFL)
             }
         } else {
             for (i in byteCount - 1 downTo 0) {
-                result = (result shl 8) or (backing[base + i].toLong() and 0xFFL)
+                result = (result shl 8) or (b[base + i].toLong() and 0xFFL)
             }
         }
         return result
     }
 
-    private fun readRaw64(offset: Int, order: KNodeByteOrder): Long {
-        checkIndexRange(offset, 8)
-        val base = byteOffset + offset
-        var result = 0L
-        if (order == KNodeByteOrder.BIG_ENDIAN) {
-            for (i in 0 until 8) {
-                result = (result shl 8) or (backing[base + i].toLong() and 0xFFL)
-            }
-        } else {
-            for (i in 7 downTo 0) {
-                result = (result shl 8) or (backing[base + i].toLong() and 0xFFL)
-            }
-        }
-        return result
-    }
-
-    private fun writeOrder(value: Long, offset: Int, byteCount: Int, order: KNodeByteOrder): Int {
+    private fun writeVariableOrder(value: Long, offset: Int, byteCount: Int, order: KNodeByteOrder): Int {
         checkIndexRange(offset, byteCount)
+        val b = mutableBacking()
         val base = byteOffset + offset
         if (order == KNodeByteOrder.BIG_ENDIAN) {
             for (i in 0 until byteCount) {
                 val shift = (byteCount - 1 - i) * 8
-                backing[base + i] = ((value ushr shift) and 0xFFL).toByte()
+                b[base + i] = ((value ushr shift) and 0xFFL).toByte()
             }
         } else {
             for (i in 0 until byteCount) {
-                backing[base + i] = ((value ushr (i * 8)) and 0xFFL).toByte()
+                b[base + i] = ((value ushr (i * 8)) and 0xFFL).toByte()
             }
         }
         return offset + byteCount
@@ -534,21 +678,20 @@ class KNodeBuffer private constructor(
     private fun viewRange(start: Int, end: Int): KNodeBuffer {
         val s = normalizeBound(start)
         val e = normalizeBound(end)
-        if (e <= s) return KNodeBuffer(backing, byteOffset + s, 0)
-        return KNodeBuffer(backing, byteOffset + s, e - s)
+        if (e <= s) return KNodeBuffer(ByteArray(0), 0, 0)
+        return KNodeBuffer(mutableBacking(), byteOffset + s, e - s)
     }
 
     private fun normalizeBound(index: Int): Int =
         if (index < 0) maxOf(0, length + index) else minOf(index, length)
 
-    private fun normalizeFillBounds(offset: Int, end: Int): Pair<Int, Int> {
+    private fun checkFillBounds(offset: Int, end: Int) {
         if (offset < 0 || end < 0 || offset > length || end > length) {
             throw KNodeException(
                 message = "Fill bounds out of range: offset=$offset, end=$end, length=$length",
                 code = "ERR_OUT_OF_RANGE"
             )
         }
-        return if (end <= offset) offset to offset else offset to end
     }
 
     private fun fillPattern(
@@ -558,24 +701,23 @@ class KNodeBuffer private constructor(
         offset: Int,
         end: Int
     ): KNodeBuffer {
-        val (s, e) = normalizeFillBounds(offset, end)
-        if (s >= e) return this
+        checkFillBounds(offset, end)
+        if (end <= offset) return this
+        val dest = mutableBacking()
         if (patternLen == 0) {
-            for (i in s until e) {
-                backing[byteOffset + i] = 0
-            }
+            dest.fill(0, byteOffset + offset, byteOffset + end)
             return this
         }
         var pIdx = 0
-        for (i in s until e) {
-            backing[byteOffset + i] = pattern[patternOffset + pIdx]
+        for (i in offset until end) {
+            dest[byteOffset + i] = pattern[patternOffset + pIdx]
             pIdx++
             if (pIdx == patternLen) pIdx = 0
         }
         return this
     }
 
-    private fun writeUtf8Prefix(text: String, offset: Int, maxBytes: Int): Int {
+    private fun writeUtf8Prefix(dest: ByteArray, text: String, offset: Int, maxBytes: Int): Int {
         var pos = 0
         var idx = 0
         while (idx < text.length) {
@@ -603,21 +745,21 @@ class KNodeBuffer private constructor(
             if (pos + needed > maxBytes) break
             val abs = byteOffset + offset + pos
             when (needed) {
-                1 -> backing[abs] = codePoint.toByte()
+                1 -> dest[abs] = codePoint.toByte()
                 2 -> {
-                    backing[abs] = (0xC0 or (codePoint ushr 6)).toByte()
-                    backing[abs + 1] = (0x80 or (codePoint and 0x3F)).toByte()
+                    dest[abs] = (0xC0 or (codePoint ushr 6)).toByte()
+                    dest[abs + 1] = (0x80 or (codePoint and 0x3F)).toByte()
                 }
                 3 -> {
-                    backing[abs] = (0xE0 or (codePoint ushr 12)).toByte()
-                    backing[abs + 1] = (0x80 or ((codePoint ushr 6) and 0x3F)).toByte()
-                    backing[abs + 2] = (0x80 or (codePoint and 0x3F)).toByte()
+                    dest[abs] = (0xE0 or (codePoint ushr 12)).toByte()
+                    dest[abs + 1] = (0x80 or ((codePoint ushr 6) and 0x3F)).toByte()
+                    dest[abs + 2] = (0x80 or (codePoint and 0x3F)).toByte()
                 }
                 else -> {
-                    backing[abs] = (0xF0 or (codePoint ushr 18)).toByte()
-                    backing[abs + 1] = (0x80 or ((codePoint ushr 12) and 0x3F)).toByte()
-                    backing[abs + 2] = (0x80 or ((codePoint ushr 6) and 0x3F)).toByte()
-                    backing[abs + 3] = (0x80 or (codePoint and 0x3F)).toByte()
+                    dest[abs] = (0xF0 or (codePoint ushr 18)).toByte()
+                    dest[abs + 1] = (0x80 or ((codePoint ushr 12) and 0x3F)).toByte()
+                    dest[abs + 2] = (0x80 or ((codePoint ushr 6) and 0x3F)).toByte()
+                    dest[abs + 3] = (0x80 or (codePoint and 0x3F)).toByte()
                 }
             }
             pos += needed
@@ -641,9 +783,10 @@ class KNodeBuffer private constructor(
         val start = normalizeSearchStart(startOffset)
         if (needleLen == 0) return start
         if (needleLen > length - start) return -1
+        val b = backing
         val limit = length - needleLen
         for (i in start..limit) {
-            if (matchesAt(i, needle, needleOffset, needleLen)) return i
+            if (matchesAt(b, i, needle, needleOffset, needleLen)) return i
         }
         return -1
     }
@@ -659,17 +802,19 @@ class KNodeBuffer private constructor(
             return if (raw < 0) -1 else raw
         }
         if (needleLen > length) return -1
+        val b = backing
         val maxStart = length - needleLen
         val raw = if (startOffset < 0) length + startOffset else minOf(startOffset, maxStart)
         val start = minOf(raw, maxStart)
         if (start < 0) return -1
         for (i in start downTo 0) {
-            if (matchesAt(i, needle, needleOffset, needleLen)) return i
+            if (matchesAt(b, i, needle, needleOffset, needleLen)) return i
         }
         return -1
     }
 
     private fun matchesAt(
+        haystack: ByteArray,
         offset: Int,
         needle: ByteArray,
         needleOffset: Int,
@@ -677,7 +822,7 @@ class KNodeBuffer private constructor(
     ): Boolean {
         val base = byteOffset + offset
         for (j in 0 until needleLen) {
-            if (backing[base + j] != needle[needleOffset + j]) return false
+            if (haystack[base + j] != needle[needleOffset + j]) return false
         }
         return true
     }
@@ -689,15 +834,16 @@ class KNodeBuffer private constructor(
                 code = "ERR_INVALID_BUFFER_SIZE"
             )
         }
+        val b = mutableBacking()
         var i = 0
         while (i < length) {
             val base = byteOffset + i
             for (k in 0 until stride / 2) {
                 val left = base + k
                 val right = base + stride - 1 - k
-                val tmp = backing[left]
-                backing[left] = backing[right]
-                backing[right] = tmp
+                val tmp = b[left]
+                b[left] = b[right]
+                b[right] = tmp
             }
             i += stride
         }
@@ -796,6 +942,23 @@ class KNodeBuffer private constructor(
             return KNodeBuffer(backing, byteOffset, length)
         }
 
+        @KNodeInternalNativeSpi
+        fun wrapJsHandle(
+            handle: Any,
+            byteLength: Int,
+            materializer: (Any) -> ByteArray
+        ): KNodeBuffer {
+            checkAllocSize(byteLength)
+            return KNodeBuffer(
+                backingBytes = null,
+                byteOffset = 0,
+                length = byteLength,
+                jsRawHandle = handle,
+                jsRawLength = byteLength,
+                jsMaterializer = materializer
+            )
+        }
+
         fun concat(list: List<KNodeBuffer>, totalLength: Int? = null): KNodeBuffer {
             if (list.isEmpty()) {
                 val targetLen = totalLength ?: 0
@@ -843,7 +1006,7 @@ class KNodeBuffer private constructor(
             text: String,
             encoding: KNodeBufferEncoding = KNodeBufferEncoding.UTF8
         ): Int = when (encoding) {
-            KNodeBufferEncoding.UTF8 -> text.encodeToByteArray().size
+            KNodeBufferEncoding.UTF8 -> utf8ByteLength(text)
             KNodeBufferEncoding.ASCII, KNodeBufferEncoding.LATIN1 -> text.length
             KNodeBufferEncoding.UTF16LE -> text.length * 2
             KNodeBufferEncoding.HEX -> text.length ushr 1
@@ -855,6 +1018,30 @@ class KNodeBuffer private constructor(
         fun isBuffer(value: Any?): Boolean = value is KNodeBuffer
 
         fun isEncoding(encoding: String): Boolean = KNodeBufferEncoding.parseOrNull(encoding) != null
+
+        private fun utf8ByteLength(text: String): Int {
+            var bytes = 0
+            var idx = 0
+            val len = text.length
+            while (idx < len) {
+                val ch = text[idx]
+                val code = ch.code
+                if (code <= 0x7F) {
+                    bytes += 1
+                    idx += 1
+                } else if (code <= 0x7FF) {
+                    bytes += 2
+                    idx += 1
+                } else if (ch.isHighSurrogate() && idx + 1 < len && text[idx + 1].isLowSurrogate()) {
+                    bytes += 4
+                    idx += 2
+                } else {
+                    bytes += 3
+                    idx += 1
+                }
+            }
+            return bytes
+        }
 
         private fun checkAllocSize(size: Int) {
             if (size < 0) {
@@ -886,16 +1073,19 @@ class KNodeBuffer private constructor(
         }
 
         private fun decodeHex(hex: String): ByteArray {
-            val out = ArrayList<Byte>(hex.length / 2)
+            val maxBytes = hex.length ushr 1
+            if (maxBytes == 0) return ByteArray(0)
+            val out = ByteArray(maxBytes)
+            var count = 0
             var i = 0
             while (i + 1 < hex.length) {
                 val hi = hexDigitValue(hex[i])
                 val lo = hexDigitValue(hex[i + 1])
                 if (hi < 0 || lo < 0) break
-                out.add(((hi shl 4) or lo).toByte())
+                out[count++] = ((hi shl 4) or lo).toByte()
                 i += 2
             }
-            return out.toByteArray()
+            return if (count == out.size) out else out.copyOf(count)
         }
 
         private fun hexDigitValue(ch: Char): Int = when (ch) {

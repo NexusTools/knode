@@ -6,13 +6,18 @@ package com.nexustools.knode.gamepad
  * and triggering `vibrationActuator.playEffect("dual-rumble", ...)` or paired WebHID output reports.
  */
 actual object PlatformGamepadBackend {
-    actual val isHardwarePollingSupported: Boolean = true
+    actual val isHardwarePollingSupported: Boolean
+        get() = js("typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'") as Boolean
+
+    private var trackedHidDevices: Array<dynamic> = emptyArray()
+    private var hidListenersAttached: Boolean = false
 
     actual fun pollControllers(
         maxPlayers: Int,
         previousSnapshots: List<GamepadFrameSnapshot>
     ): List<GamepadFrameSnapshot> {
-        val hasApi = js("typeof navigator !== 'undefined' && typeof navigator.getGamepads === 'function'") as Boolean
+        refreshTrackedHidDevices()
+        val hasApi = isHardwarePollingSupported
         if (!hasApi) return emptyList()
 
         val list: dynamic = js("navigator.getGamepads()")
@@ -81,7 +86,10 @@ actual object PlatformGamepadBackend {
         params.startDelay = 0
         params.strongMagnitude = clamped.lowFrequency.toDouble()
         params.weakMagnitude = clamped.highFrequency.toDouble()
-        actuator.playEffect("dual-rumble", params)
+        val promise: dynamic = actuator.playEffect("dual-rumble", params)
+        if (promise != null && js("typeof promise.catch === 'function'") == true) {
+            promise.catch { _: dynamic -> }
+        }
         return true
     }
 
@@ -128,21 +136,11 @@ actual object PlatformGamepadBackend {
         var flags0 = 0
         if (side == AdaptiveTriggerSide.RIGHT || side == AdaptiveTriggerSide.BOTH) {
             flags0 = flags0 or 0x04
-            packet[11] = when (effect) {
-                AdaptiveTriggerEffect.Off -> 0x05
-                is AdaptiveTriggerEffect.ContinuousResistance -> 0x01
-                is AdaptiveTriggerEffect.SectionResistance -> 0x02
-                is AdaptiveTriggerEffect.VibrationPulse -> 0x06
-            }
+            encodeDualSenseTriggerBlock(packet, 11, effect)
         }
         if (side == AdaptiveTriggerSide.LEFT || side == AdaptiveTriggerSide.BOTH) {
             flags0 = flags0 or 0x08
-            packet[22] = when (effect) {
-                AdaptiveTriggerEffect.Off -> 0x05
-                is AdaptiveTriggerEffect.ContinuousResistance -> 0x01
-                is AdaptiveTriggerEffect.SectionResistance -> 0x02
-                is AdaptiveTriggerEffect.VibrationPulse -> 0x06
-            }
+            encodeDualSenseTriggerBlock(packet, 22, effect)
         }
         packet[1] = flags0.toByte()
         return sendPairedWebHidReport(GamepadLayoutMapper.VENDOR_SONY, packet)
@@ -152,13 +150,17 @@ actual object PlatformGamepadBackend {
         val c = command.clamped()
         val packet = ByteArray(49).apply {
             this[0] = 0x10
-            this[2] = ((c.leftHighFreqHz - 40f) / 10f).toInt().coerceIn(0, 127).toByte()
-            this[3] = (c.leftHighAmp * 100f).toInt().coerceIn(0, 100).toByte()
+            encodeSwitchRumbleHalf(this, 2, c.leftHighFreqHz, c.leftHighAmp, c.leftLowFreqHz, c.leftLowAmp)
+            encodeSwitchRumbleHalf(this, 6, c.rightHighFreqHz, c.rightHighAmp, c.rightLowFreqHz, c.rightLowAmp)
         }
         if (sendPairedWebHidReport(GamepadLayoutMapper.VENDOR_NINTENDO, packet)) return true
         return setRumble(
             playerIndex,
-            GamepadRumbleRequest(c.leftLowAmp, c.rightHighAmp, durationMs = c.durationMs)
+            GamepadRumbleRequest(
+                lowFrequency = maxOf(c.leftLowAmp, c.rightLowAmp),
+                highFrequency = maxOf(c.leftHighAmp, c.rightHighAmp),
+                durationMs = c.durationMs
+            )
         )
     }
 
@@ -173,30 +175,103 @@ actual object PlatformGamepadBackend {
 
     actual fun setSwitchHomeLedPattern(playerIndex: Int, pattern: SwitchHomeLedPattern): Boolean {
         val p = pattern.clamped()
+        val miniDur = ((1f / p.pulseRateHz.coerceAtLeast(0.5f)) * 4f).toInt().coerceIn(0, 15)
         val packet = ByteArray(49).apply {
             this[0] = 0x01
             this[10] = 0x38
-            this[11] = 0x12
-            this[12] = (((p.baseIntensity * 15f).toInt() shl 4) or p.cycleCount).toByte()
-            this[13] = (((p.maxIntensity * 15f).toInt() shl 4) or 0x04).toByte()
+            this[11] = ((1 shl 4) or miniDur).toByte()
+            this[12] = (((p.baseIntensity * 15f).toInt().coerceIn(0, 15) shl 4) or p.cycleCount).toByte()
+            this[13] = (((p.maxIntensity * 15f).toInt().coerceIn(0, 15) shl 4) or 0x04).toByte()
         }
         return sendPairedWebHidReport(GamepadLayoutMapper.VENDOR_NINTENDO, packet)
     }
 
-    private fun sendPairedWebHidReport(vendorId: Int, report: ByteArray): Boolean {
+    private fun encodeDualSenseTriggerBlock(buf: ByteArray, offset: Int, effect: AdaptiveTriggerEffect) {
+        when (effect) {
+            AdaptiveTriggerEffect.Off -> buf[offset] = 0x05
+            is AdaptiveTriggerEffect.ContinuousResistance -> {
+                buf[offset] = 0x01
+                buf[offset + 1] = (effect.startPosition.coerceIn(0f, 1f) * 255f).toInt().toByte()
+                buf[offset + 2] = (effect.force.coerceIn(0f, 1f) * 255f).toInt().toByte()
+            }
+            is AdaptiveTriggerEffect.SectionResistance -> {
+                buf[offset] = 0x02
+                buf[offset + 1] = (effect.startPosition.coerceIn(0f, 1f) * 255f).toInt().toByte()
+                buf[offset + 2] = (effect.endPosition.coerceIn(0f, 1f) * 255f).toInt().toByte()
+                buf[offset + 3] = (effect.force.coerceIn(0f, 1f) * 255f).toInt().toByte()
+            }
+            is AdaptiveTriggerEffect.VibrationPulse -> {
+                buf[offset] = 0x06
+                buf[offset + 1] = effect.frequencyHz.toInt().coerceIn(1, 255).toByte()
+                buf[offset + 2] = (effect.amplitude.coerceIn(0f, 1f) * 255f).toInt().toByte()
+                buf[offset + 3] = (effect.startPosition.coerceIn(0f, 1f) * 255f).toInt().toByte()
+            }
+        }
+    }
+
+    private fun encodeSwitchRumbleHalf(
+        buf: ByteArray,
+        offset: Int,
+        highFreqHz: Float,
+        highAmp: Float,
+        lowFreqHz: Float,
+        lowAmp: Float
+    ) {
+        buf[offset] = ((highFreqHz.coerceIn(40f, 1252f) - 40f) / 10f).toInt().coerceIn(0, 127).toByte()
+        buf[offset + 1] = (highAmp.coerceIn(0f, 1f) * 100f).toInt().coerceIn(0, 100).toByte()
+        buf[offset + 2] = ((lowFreqHz.coerceIn(40f, 626f) - 40f) / 5f).toInt().coerceIn(0, 127).toByte()
+        buf[offset + 3] = (lowAmp.coerceIn(0f, 1f) * 100f).toInt().coerceIn(0, 100).toByte()
+    }
+
+    private fun refreshTrackedHidDevices() {
         val hasHid = js("!!(typeof navigator !== 'undefined' && navigator.hid && typeof navigator.hid.getDevices === 'function')") as Boolean
-        if (!hasHid) return false
+        if (!hasHid) {
+            trackedHidDevices = emptyArray()
+            return
+        }
+        if (!hidListenersAttached) {
+            hidListenersAttached = true
+            val hid: dynamic = js("navigator.hid")
+            if (js("typeof navigator.hid.addEventListener === 'function'") == true) {
+                hid.addEventListener("connect", { ev: dynamic ->
+                    val dev: dynamic = ev?.device
+                    if (dev != null) {
+                        val next = trackedHidDevices.filter { it !== dev }.toTypedArray() + arrayOf(dev)
+                        trackedHidDevices = next
+                    }
+                })
+                hid.addEventListener("disconnect", { ev: dynamic ->
+                    val dev: dynamic = ev?.device
+                    if (dev != null) {
+                        trackedHidDevices = trackedHidDevices.filter { it !== dev }.toTypedArray()
+                    }
+                })
+            }
+        }
+        val promise: dynamic = js("navigator.hid.getDevices()")
+        promise.then { devs: Array<dynamic> ->
+            trackedHidDevices = devs
+        }.catch { _: dynamic ->
+            trackedHidDevices = emptyArray()
+        }
+    }
+
+    private fun sendPairedWebHidReport(vendorId: Int, report: ByteArray): Boolean {
+        refreshTrackedHidDevices()
+        val device = trackedHidDevices.firstOrNull { d ->
+            (d.vendorId as? Number)?.toInt() == vendorId && (d.opened as? Boolean) == true
+        } ?: return false
         val reportId = report[0].toInt() and 0xFF
-        val payloadArr = IntArray(report.size - 1) { i -> report[i + 1].toInt() and 0xFF }
-        val vid = vendorId
-        js(
-            "navigator.hid.getDevices().then(function(devs) { " +
-                "for (var i = 0; i < devs.length; i++) { " +
-                "var d = devs[i]; " +
-                "if (d.vendorId === vid && d.opened) { " +
-                "d.sendReport(reportId, new Uint8Array(payloadArr)); break; " +
-                "} } })"
-        )
+        val payloadLen = report.size - 1
+        val createUint8: (Int) -> dynamic = js("(function(n) { return new Uint8Array(n); })")
+        val uint8 = createUint8(payloadLen)
+        for (i in 0 until payloadLen) {
+            uint8[i] = report[i + 1].toInt() and 0xFF
+        }
+        val sendPromise: dynamic = device.sendReport(reportId, uint8)
+        if (sendPromise != null && js("typeof sendPromise.catch === 'function'") == true) {
+            sendPromise.catch { _: dynamic -> }
+        }
         return true
     }
 }

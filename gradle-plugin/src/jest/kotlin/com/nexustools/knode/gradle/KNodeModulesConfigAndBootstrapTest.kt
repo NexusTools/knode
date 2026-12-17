@@ -95,5 +95,41 @@ val kNodeModulesConfigAndBootstrapSuite = jestSuite("KNodeModulesConfigAndBootst
             }
             expect(error).toBeNotNull()
         }
+
+        it("renders bootstrap sources cleanly across all target scopes for flattened modules") {
+            val modules = listOf(
+                KNodeBuiltinModuleDescriptor.DGRAM,
+                KNodeBuiltinModuleDescriptor.HTTP,
+                KNodeBuiltinModuleDescriptor.TTY
+            )
+            val androidEager = KNodeGeneratedBootstrapTask.renderBootstrapSource(
+                targetScope = KNodeTargetScope.ANDROID,
+                generatedPackageName = "com.example.android.generated",
+                lazyLoadModules = false,
+                effectiveModules = modules
+            )
+            expect(androidEager).toContain("import android.content.Context")
+            expect(androidEager).toContain("KNodeModuleRegistry.registerProvider(com.nexustools.knode.modules.dgram.KNodeDgramModuleProvider)")
+            expect(androidEager).toContain("KNodeModuleRegistry.registerProvider(com.nexustools.knode.modules.http.KNodeHttpModuleProvider)")
+            expect(androidEager).toContain("KNodeModuleRegistry.registerProvider(com.nexustools.knode.modules.tty.KNodeTtyModuleProvider)")
+
+            val appleLazy = KNodeGeneratedBootstrapTask.renderBootstrapSource(
+                targetScope = KNodeTargetScope.APPLE_COMMON,
+                generatedPackageName = "com.example.apple.generated",
+                lazyLoadModules = true,
+                effectiveModules = modules
+            )
+            expect(appleLazy).toContain("AppleRuntime.install(eventLoop = eventLoop, lazyDynamicLoading = true)")
+            expect(appleLazy).not.toContain("registerProvider(")
+
+            val webBootstrap = KNodeGeneratedBootstrapTask.renderBootstrapSource(
+                targetScope = KNodeTargetScope.WEB,
+                generatedPackageName = "com.example.web.generated",
+                lazyLoadModules = false,
+                effectiveModules = modules
+            )
+            expect(webBootstrap).toContain("KNodeWebRuntime.install(eventLoop)")
+            expect(webBootstrap).not.toContain("registerProvider(")
+        }
     }
 }

@@ -274,10 +274,7 @@ class AndroidServiceIpcClient(
             unlinkDeathSafe(binder)
         }
         if (shouldUnbindService) {
-            try {
-                context.unbindService(serviceConnection)
-            } catch (_: IllegalArgumentException) {
-            }
+            unbindServiceSafely()
         }
         inboundAssembler.clear()
         if (wasConnected) {
@@ -421,19 +418,28 @@ class AndroidServiceIpcClient(
         }
     }
 
-    private fun unregisterCallbackOnRemote(binder: IBinder) {
+    private fun unregisterCallbackOnRemote(binder: IBinder): Boolean {
         val data = Parcel.obtain()
         val reply = Parcel.obtain()
-        try {
+        return try {
             data.writeInterfaceToken(AndroidServiceIpcProtocol.INTERFACE_DESCRIPTOR)
             data.writeStrongBinder(callbackBinder)
             data.setDataPosition(0)
             binder.transact(AndroidServiceIpcProtocol.TRANSACT_UNREGISTER_CALLBACK, data, reply, 0)
+            true
         } catch (_: RemoteException) {
+            false
         } finally {
             data.recycle()
             reply.recycle()
         }
+    }
+
+    private fun unbindServiceSafely(): Boolean = try {
+        context.unbindService(serviceConnection)
+        true
+    } catch (_: IllegalArgumentException) {
+        false
     }
 
     private fun handleRemoteLost() {
@@ -449,11 +455,10 @@ class AndroidServiceIpcClient(
         }
     }
 
-    private fun unlinkDeathSafe(binder: IBinder) {
-        try {
-            binder.unlinkToDeath(deathRecipient, 0)
-        } catch (_: NoSuchElementException) {
-        }
+    private fun unlinkDeathSafe(binder: IBinder): Boolean = try {
+        binder.unlinkToDeath(deathRecipient, 0)
+    } catch (_: NoSuchElementException) {
+        false
     }
 
     private fun decodeBoundedPacket(bytes: ByteArray?): IpcPacket? {

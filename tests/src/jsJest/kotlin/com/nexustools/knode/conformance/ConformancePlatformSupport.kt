@@ -7,6 +7,9 @@ actual object ConformancePlatformSupport {
     private fun detectNodeJs(): Boolean =
         js("typeof process !== 'undefined' && process != null && process.versions != null && process.versions.node != null") as Boolean
 
+    actual val isNodeJs: Boolean
+        get() = detectNodeJs()
+
     actual val isBrowserSandbox: Boolean
         get() = !detectNodeJs()
 

@@ -1,6 +1,7 @@
 package com.nexustools.knode.conformance
 
 import com.nexustools.knode.KNode
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.model.KNodeAsyncHookCallbacks
@@ -69,6 +70,30 @@ val asyncHooksConformanceSpec = jestSuite("AsyncHooksConformance") {
         }
 
         it("tracks init/before/after/destroy lifecycle via AsyncResource and createHook") {
+            if (ConformancePlatformSupport.isBrowserSandbox) {
+                expect { KNode.asyncHooks.createHook(KNodeAsyncHookCallbacks()) }
+                    .toThrow(KNodeUnsupportedCapabilityException::class)
+                return@it
+            }
+
+            if (ConformancePlatformSupport.isNodeJs) {
+                val nodeHook = KNode.asyncHooks.createHook(
+                    KNodeAsyncHookCallbacks(
+                        init = { _, _, _, _ -> },
+                        before = { _ -> },
+                        after = { _ -> },
+                        destroy = { _ -> }
+                    )
+                ).enable()
+                try {
+                    expect(KNode.require(KNodeModuleId.ASYNC_HOOKS.specifier)).toBeNotNull()
+                } finally {
+                    nodeHook.disable()
+                    nodeHook.dispose()
+                }
+                return@it
+            }
+
             val hookEvents = mutableListOf<String>()
             val hook = KNode.asyncHooks.createHook(
                 KNodeAsyncHookCallbacks(

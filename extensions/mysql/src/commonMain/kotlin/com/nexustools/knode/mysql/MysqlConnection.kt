@@ -11,11 +11,13 @@ import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.loop.KNodeTimerHandle
 import com.nexustools.knode.model.KNodeNetConnectOptions
 import com.nexustools.knode.modules.net.KNodeNet
+import com.nexustools.knode.modules.tls.KNodeTlsUpgrade
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.promise.KNodePromiseResolvers
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
 import com.nexustools.knode.runtime.KNodePlatformLock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
@@ -57,6 +59,7 @@ open class MysqlConnection(
 
     private var connectedFlag = false
     private var authenticatedFlag = false
+    private var closeEmitted = false
     private var tlsActiveFlag = false
     private var compressionActiveFlag = false
     private var serverVersionValue = ""
@@ -350,7 +353,13 @@ open class MysqlConnection(
             if (tx.isActive) {
                 try {
                     tx.rollbackAwait()
-                } catch (_: Throwable) {
+                } catch (rollbackErr: Exception) {
+                    if (rollbackErr is CancellationException && err !is CancellationException) {
+                        throw rollbackErr
+                    }
+                    if (listenerCount("error") > 0) {
+                        emit("error", rollbackErr)
+                    }
                 }
             }
             throw err
@@ -480,8 +489,11 @@ open class MysqlConnection(
             sendPacket(byteArrayOf(0x01), 0)
             try {
                 lock.withLock { transport }?.flush()?.await()
-            } catch (_: Throwable) {
-                // Peer may close immediately upon receiving COM_QUIT
+            } catch (err: Exception) {
+                if (err is CancellationException) throw err
+                if (!isBenignPeerCloseError(err) && listenerCount("error") > 0) {
+                    emit("error", err)
+                }
             }
             closeInternal(destroy = false)
         }.catchCompose {
@@ -538,7 +550,7 @@ open class MysqlConnection(
             detachTransport()
             val leftover = combineLeftoverBytes()
             val tlsOpts = buildTlsConnectOptions(options)
-            val upgraded = MysqlTlsUpgrader.upgradeClient(rawSock, leftover, tlsOpts, eventLoop).await()
+            val upgraded = KNodeTlsUpgrade.upgradeClient(rawSock, leftover, tlsOpts, eventLoop).await()
             pausedWireForTls = false
             tlsLeftover = ByteArray(0)
             frameAssembler = MysqlWireCodec.FrameAssembler()
@@ -847,6 +859,7 @@ open class MysqlConnection(
         lock.withLock {
             transport = sock
             connectedFlag = true
+            closeEmitted = false
         }
         val d1 = sock.onData { buf -> onWireBytes(buf.toByteArray()) }
         val d2 = sock.onError { err ->
@@ -866,7 +879,7 @@ open class MysqlConnection(
                 authenticatedFlag = false
             }
             failPacketWaiter(MysqlException("MySQL connection closed"))
-            emit("close")
+            emitCloseOnce()
         }
         lock.withLock { disposables.addAll(listOf(d1, d2, d3, d4)) }
     }
@@ -914,6 +927,14 @@ open class MysqlConnection(
         for (pkt in assembled) {
             deliverPacket(pkt)
         }
+    }
+
+    private fun isBenignPeerCloseError(err: Throwable): Boolean {
+        val msg = err.message.orEmpty()
+        return msg.contains("closed", ignoreCase = true) ||
+            msg.contains("ECONNRESET", ignoreCase = true) ||
+            msg.contains("EPIPE", ignoreCase = true) ||
+            msg.contains("EOF", ignoreCase = true)
     }
 
     private fun deliverPacket(pkt: MysqlWirePacket) {
@@ -1082,6 +1103,19 @@ open class MysqlConnection(
         }
         failPacketWaiter(MysqlException("MySQL connection closed"))
         if (destroy) sock?.dispose() else sock?.close()
+        emitCloseOnce()
         connScope.cancel()
+    }
+
+    private fun emitCloseOnce() {
+        val shouldEmit = lock.withLock {
+            if (closeEmitted) false else {
+                closeEmitted = true
+                true
+            }
+        }
+        if (shouldEmit) {
+            emit("close")
+        }
     }
 }

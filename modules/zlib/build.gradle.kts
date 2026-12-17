@@ -36,10 +36,20 @@ kotlin {
         }
     }
 
-    iosArm64()
-    iosSimulatorArm64()
-
-    macosArm64()
+    listOf(
+        iosArm64(),
+        iosSimulatorArm64(),
+        macosArm64()
+    ).forEach { appleTarget ->
+        appleTarget.compilations.getByName("main") {
+            cinterops {
+                create("applecompression") {
+                    defFile(project.file("src/nativeInterop/cinterop/applecompression.def"))
+                    packageName("com.nexustools.knode.modules.zlib.applecompression")
+                }
+            }
+        }
+    }
 
     mingwX64()
     linuxX64()
@@ -59,15 +69,17 @@ kotlin {
     @OptIn(ExperimentalKotlinGradlePluginApi::class)
     applyDefaultHierarchyTemplate {
         common {
-            group("jvmAndAndroid") {
-                withJvm()
-                withCompilations { it.target.name == "android" }
-            }
-            group("native") {
-                group("nativeDesktop") {
-                    withMingw()
-                    withLinux()
-                    withMacos()
+            group("systemBacked") {
+                group("jvmAndAndroid") {
+                    withJvm()
+                    withCompilations { it.target.name == "android" }
+                }
+                group("native") {
+                    group("nativeDesktop") {
+                        withMingw()
+                        withLinux()
+                        withMacos()
+                    }
                 }
             }
             group("jsAndWasm") {
@@ -85,6 +97,9 @@ kotlin {
             dependencies {
                 implementation(project(":jest:core"))
             }
+        }
+        named("systemBackedMain").dependencies {
+            implementation(project(":system"))
         }
         named("jvmAndAndroidMain").dependencies {
             implementation(project(":system"))

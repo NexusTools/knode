@@ -9,6 +9,7 @@ import com.nexustools.knode.model.KNodeUtilInspectOptions
 import com.nexustools.knode.modules.util.KNodeUtil
 import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.runtime.KNodeProcess
+import kotlinx.coroutines.CancellationException
 
 /**
  * Node.js-compatible `Console` class bound to [KNodeWritable] `stdout` / `stderr` streams.
@@ -44,6 +45,11 @@ open class Console(
     private val timers = linkedMapOf<String, Long>()
     private val counters = linkedMapOf<String, Int>()
     private var groupDepth: Int = 0
+    private var ignoredErrorCountValue: Int = 0
+    private var lastIgnoredWriteError: Exception? = null
+
+    internal fun ignoredErrorCount(): Int = lock.withLock { ignoredErrorCountValue }
+    internal fun lastIgnoredError(): Exception? = lock.withLock { lastIgnoredWriteError }
 
     override fun log(vararg args: Any?) {
         writeFormatted(isErr = false, args = args)
@@ -222,8 +228,12 @@ open class Console(
             if (stream.isWritable) {
                 try {
                     stream.write(payload)
-                } catch (_: Throwable) {
-                    // Explicit opt-in ignoreErrors mode mirrors Node.js Console({ ignoreErrors: true }).
+                } catch (err: Exception) {
+                    if (err is CancellationException) throw err
+                    lock.withLock {
+                        ignoredErrorCountValue++
+                        lastIgnoredWriteError = err
+                    }
                 }
             }
         } else {

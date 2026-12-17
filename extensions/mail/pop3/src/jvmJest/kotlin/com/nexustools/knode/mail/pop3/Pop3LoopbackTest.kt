@@ -2,19 +2,24 @@ package com.nexustools.knode.mail.pop3
 
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.mail.common.MailAuthMechanism
 import com.nexustools.knode.mail.common.MailAuthProvider
+import com.nexustools.knode.mail.common.MailException
 import com.nexustools.knode.mail.common.MailMessage
 import com.nexustools.knode.mail.common.MailSecurityMode
 import com.nexustools.knode.model.KNodeKeyPairOptions
+import com.nexustools.knode.model.KNodeNetConnectOptions
 import com.nexustools.knode.model.KNodeTlsConnectOptions
 import com.nexustools.knode.model.KNodeTlsOptions
 import com.nexustools.knode.modules.crypto.KNodeCrypto
+import com.nexustools.knode.modules.net.KNodeNet
 import com.nexustools.knode.promise.KNodePromise
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeout
 
 private suspend fun runPop3Loop(block: suspend (KNodeEventLoop) -> Unit) {
     block(KNodeEventLoop.current())
@@ -385,6 +390,61 @@ val pop3LoopbackSuite: JestSuiteNode = jestSuite("Pop3Loopback") {
                     c.closeAwait()
                 } finally {
                     rawSrv.close().await()
+                }
+            }
+        }
+
+        it("emits MailException on malformed AUTH PLAIN/XOAUTH2 tokens and handles QUIT flush errors cleanly") {
+            runPop3Loop { loop ->
+                val store = InMemoryPop3MailboxStore()
+                val emittedErrors = mutableListOf<Throwable>()
+                val server = Pop3Server(
+                    options = Pop3ServerOptions(
+                        host = "127.0.0.1",
+                        port = 0,
+                        security = MailSecurityMode.PLAIN,
+                        allowedAuthMechanisms = setOf(
+                            MailAuthMechanism.PLAIN,
+                            MailAuthMechanism.XOAUTH2
+                        )
+                    ),
+                    authProvider = MailAuthProvider.inMemory(mapOf("bob" to "pw")),
+                    mailboxStore = store,
+                    eventLoop = loop
+                )
+                server.on("error") { args ->
+                    val err = args.firstOrNull() as? Throwable
+                    if (err != null) emittedErrors.add(err)
+                }
+
+                val addr = server.listenAwait()
+                val sock = KNodeNet.connect(KNodeNetConnectOptions(port = addr.port, host = "127.0.0.1"))
+                try {
+                    val connected = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    val transcript = StringBuilder()
+                    val allClosed = kotlinx.coroutines.CompletableDeferred<Unit>()
+                    sock.onConnect { if (!connected.isCompleted) connected.complete(Unit) }
+                    sock.onError { err ->
+                        if (!connected.isCompleted) connected.completeExceptionally(err)
+                        if (!allClosed.isCompleted) allClosed.completeExceptionally(err)
+                    }
+                    sock.onData { buf -> transcript.append(buf.toString(KNodeBufferEncoding.UTF8)) }
+                    sock.onEnd { if (!allClosed.isCompleted) allClosed.complete(Unit) }
+                    withTimeout(5_000L) { connected.await() }
+
+                    sock.write(KNodeBuffer.from("AUTH PLAIN invalid-b64\r\n", KNodeBufferEncoding.UTF8))
+                    sock.write(KNodeBuffer.from("AUTH XOAUTH2 invalid-b64\r\n", KNodeBufferEncoding.UTF8))
+                    sock.write(KNodeBuffer.from("QUIT\r\n", KNodeBufferEncoding.UTF8))
+                    withTimeout(5_000L) { allClosed.await() }
+
+                    val text = transcript.toString()
+                    expect(text).toContain("-ERR malformed PLAIN credentials")
+                    expect(text).toContain("-ERR malformed XOAUTH2 credentials")
+                    expect(text).toContain("+OK")
+                    expect(emittedErrors.count { it is MailException }).toBe(2)
+                } finally {
+                    sock.destroy()
+                    server.closeAwait()
                 }
             }
         }

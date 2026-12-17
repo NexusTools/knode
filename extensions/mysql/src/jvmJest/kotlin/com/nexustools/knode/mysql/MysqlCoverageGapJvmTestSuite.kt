@@ -4,6 +4,7 @@ import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeDuplex
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
@@ -223,7 +224,8 @@ private class GapMockMysqlServer(
     private val keyPem: String?,
     private val advertiseSsl: Boolean = true,
     private val closeDuringTlsHandshake: Boolean = false,
-    private val stallQueries: Boolean = false
+    private val stallQueries: Boolean = false,
+    private val failRollback: Boolean = false
 ) {
     private val server = KNodeNet.createServer { sock -> handleClient(sock) }
     val activeClientSockets = mutableListOf<KNodeDuplex>()
@@ -345,6 +347,18 @@ private class GapMockMysqlServer(
                             val sql = pkt.payload.decodeToString(1, pkt.payload.size)
                             if (sql == "PING_NO_BS") {
                                 sendOk(1, MysqlCapabilities.SERVER_STATUS_NO_BACKSLASH_ESCAPES)
+                            } else if (failRollback && sql.equals("ROLLBACK", ignoreCase = true)) {
+                                val errBody = mutableListOf<Byte>(0xFF.toByte())
+                                MysqlWireCodec.appendInt16LE(errBody, 1234)
+                                errBody.add('#'.code.toByte())
+                                "HY000".encodeToByteArray().forEach { errBody.add(it) }
+                                "rollback failed".encodeToByteArray().forEach { errBody.add(it) }
+                                sendPayload(errBody.toByteArray(), 1)
+                            } else if (sql.equals("BEGIN", ignoreCase = true) ||
+                                sql.equals("START TRANSACTION", ignoreCase = true) ||
+                                sql.equals("COMMIT", ignoreCase = true)
+                            ) {
+                                sendOk(1)
                             } else {
                                 // Echo SQL length back in a single column row (works for >65KB TLS writes)
                                 sendPayload(byteArrayOf(1), 1)
@@ -417,7 +431,7 @@ private class GapMockMysqlServer(
 
 @JestSuite
 val mysqlCoverageGapJvmSuite: JestSuiteNode = jestSuite("MysqlCoverageGapJvm") {
-    describe("MysqlTlsUpgrader modes, client PKCS1/PKCS8 certs, large TLS writes, and handshake failures") {
+    describe("KNodeTlsUpgrade modes, client PKCS1/PKCS8 certs, large TLS writes, and handshake failures") {
         it("supports VERIFY_CA with PKCS1 client key, REQUIRED rejectUnauthorized=false, large >80KB TLS query, and version bounds", timeoutMs = 30_000L) {
             val loop = KNodeEventLoop.current()
             val (certPem, keyPem, pubPem) = generateGapCert("localhost")
@@ -658,6 +672,44 @@ val mysqlCoverageGapJvmSuite: JestSuiteNode = jestSuite("MysqlCoverageGapJvm") {
             expect(p1).rejects.toThrow()
             expect(p2).rejects.toThrow()
             deadPool.endAwait()
+        }
+
+        it("MysqlConnection.transaction reports rollback failures on error listeners while rethrowing the primary failure") {
+            val loop = KNodeEventLoop.current()
+            val mock = GapMockMysqlServer(loop, null, null, advertiseSsl = false, failRollback = true)
+            val port = mock.listen()
+            val conn = MysqlConnection(
+                MysqlConnectOptions(
+                    host = "127.0.0.1",
+                    port = port,
+                    user = "root",
+                    password = "",
+                    database = "test",
+                    security = MysqlSecurityMode.DISABLED
+                ),
+                eventLoop = loop
+            )
+            val emittedErrors = mutableListOf<Throwable>()
+            conn.on("error") { args ->
+                val err = args.firstOrNull() as? Throwable
+                if (err != null) emittedErrors.add(err)
+            }
+            try {
+                conn.connectAwait()
+                var caught: Throwable? = null
+                try {
+                    conn.transaction {
+                        throw IllegalArgumentException("primary-tx-failure")
+                    }
+                } catch (err: IllegalArgumentException) {
+                    caught = err
+                }
+                expect(caught?.message).toBe("primary-tx-failure")
+                expect(emittedErrors.any { it.message?.contains("rollback failed") == true }).toBe(true)
+                conn.endAwait()
+            } finally {
+                mock.close()
+            }
         }
     }
 }

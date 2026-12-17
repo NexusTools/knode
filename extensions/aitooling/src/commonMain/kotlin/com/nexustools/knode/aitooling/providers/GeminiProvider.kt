@@ -10,6 +10,7 @@ import com.nexustools.knode.codecs.BinaryObjectCodec
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.model.KNodeFetchRequestInit
 import com.nexustools.knode.runtime.KNodePlatformLock
+import kotlinx.coroutines.CancellationException
 
 /**
  * Direct completion provider for Google Gemini supporting API key auth, Google One OAuth,
@@ -46,6 +47,7 @@ class GeminiProvider(
                 val accessToken = oauthManager.getValidAccessToken(config.oauthTokens)
                 return executePromptRequest(actualModel, bodyJson, apiKey = null, oauthToken = accessToken)
             } catch (oauthErr: Throwable) {
+                if (oauthErr is CancellationException) throw oauthErr
                 if (isQuotaError(oauthErr)) {
                     setQuotaResetTime(actualModel, KNodeModuleAccess.nowMillis() + 3_600_000L)
                 }
@@ -84,6 +86,7 @@ class GeminiProvider(
                 val accessToken = oauthManager.getValidAccessToken(config.oauthTokens)
                 return executeStreamRequest(actualModel, bodyJson, apiKey = null, oauthToken = accessToken, onToken = onToken, options = options)
             } catch (oauthErr: Throwable) {
+                if (oauthErr is CancellationException) throw oauthErr
                 if (isQuotaError(oauthErr)) {
                     setQuotaResetTime(actualModel, KNodeModuleAccess.nowMillis() + 3_600_000L)
                 }
@@ -187,6 +190,7 @@ class GeminiProvider(
             val parsed = try {
                 GeminiWire.parseSseJson(dataStr, toolIdx)
             } catch (err: Throwable) {
+                if (err is CancellationException) throw err
                 throw KNodeException("Malformed Gemini SSE JSON line: ${err.message}", err, "ERR_SSE_PARSE")
             }
             toolIdx = parsed.nextToolIndex

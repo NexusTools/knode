@@ -1,14 +1,13 @@
 package com.nexustools.knode.webrtc
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.webrtc.internal.DtlsCertificateGenerator
 import com.nexustools.knode.webrtc.internal.ensureWebRtcKNodeModulesRegistered
-import com.nexustools.knode.runtime.KNodePlatformLock
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import com.nexustools.knode.webrtc.internal.webRtcGenerateBrowserCertificate
 
 /**
  * Thread-safe manager tracking active [RtcPeerConnection] instances and generating DTLS X.509
- * certificates via `knode:crypto`.
+ * certificates via `knode:crypto` or browser WebRTC APIs.
  */
 class WebRtcPeerManager {
     private val lock = KNodePlatformLock()
@@ -59,8 +58,10 @@ class WebRtcPeerManager {
     suspend fun generateCertificate(
         algorithm: String = "ECDSA",
         namedCurve: String = "P-256"
-    ): RtcCertificate = withContext(Dispatchers.Default) {
-        DtlsCertificateGenerator.generateSync(algorithm, namedCurve)
+    ): RtcCertificate {
+        ensureWebRtcKNodeModulesRegistered()
+        return webRtcGenerateBrowserCertificate(algorithm, namedCurve)
+            ?: DtlsCertificateGenerator.generate(algorithm, namedCurve)
     }
 
     companion object {

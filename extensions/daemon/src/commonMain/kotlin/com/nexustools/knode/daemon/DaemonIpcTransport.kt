@@ -47,6 +47,8 @@ interface DaemonIpcTransport {
 
     fun onEvent(listener: (DaemonIpcEvent) -> Unit): () -> Unit
 
+    fun onResponseFlushed(listener: (DaemonIpcRequest, DaemonIpcResponse) -> Unit): () -> Unit = {}
+
     fun close() {
         disconnectClient()
         stopServer()

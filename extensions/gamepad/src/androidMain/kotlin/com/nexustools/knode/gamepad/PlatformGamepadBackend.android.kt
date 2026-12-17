@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.CombinedVibration
 import android.os.VibrationEffect
 import android.view.InputDevice
+import com.nexustools.knode.runtime.KNodePlatformLock
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -17,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap
 actual object PlatformGamepadBackend {
     actual val isHardwarePollingSupported: Boolean = true
 
+    private val stateLock = KNodePlatformLock()
     private val slotDeviceIds = IntArray(GamepadManager.MAX_PLAYERS) { -1 }
     private val lightSessions = ConcurrentHashMap<Int, LightsManager.LightsSession>()
 
@@ -24,8 +26,9 @@ actual object PlatformGamepadBackend {
         maxPlayers: Int,
         previousSnapshots: List<GamepadFrameSnapshot>
     ): List<GamepadFrameSnapshot> {
-        val deviceIds = InputDevice.getDeviceIds()
+        val deviceIds = InputDevice.getDeviceIds() ?: IntArray(0)
         val result = mutableListOf<GamepadFrameSnapshot>()
+        val activeDeviceIds = HashSet<Int>()
         var slot = 0
 
         for (id in deviceIds) {
@@ -36,7 +39,10 @@ actual object PlatformGamepadBackend {
                 (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
             if (!isGamepad || dev.isVirtual) continue
 
-            slotDeviceIds[slot] = id
+            stateLock.withLock {
+                slotDeviceIds[slot] = id
+            }
+            activeDeviceIds.add(id)
             AndroidGamepadInputBridge.ensureSensorsRegistered(dev)
             val cap = AndroidGamepadInputBridge.captureForDevice(id)
             val hatMask = GamepadLayoutMapper.hatAxesToMask(cap.axes[6], cap.axes[7])
@@ -68,18 +74,26 @@ actual object PlatformGamepadBackend {
             )
             slot++
         }
-        for (clearSlot in slot until GamepadManager.MAX_PLAYERS) {
-            slotDeviceIds[clearSlot] = -1
+        stateLock.withLock {
+            for (clearSlot in slot until GamepadManager.MAX_PLAYERS) {
+                slotDeviceIds[clearSlot] = -1
+            }
         }
+        cleanupDisconnectedLightSessions(activeDeviceIds)
         return result
+    }
+
+    private fun cleanupDisconnectedLightSessions(activeDeviceIds: Set<Int>) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        val staleIds = lightSessions.keys.filter { it !in activeDeviceIds }
+        for (staleId in staleIds) {
+            lightSessions.remove(staleId)?.close()
+        }
     }
 
     @Suppress("DEPRECATION")
     actual fun setRumble(playerIndex: Int, request: GamepadRumbleRequest): Boolean {
-        if (playerIndex !in slotDeviceIds.indices) return false
-        val deviceId = slotDeviceIds[playerIndex]
-        if (deviceId < 0) return false
-        val dev = InputDevice.getDevice(deviceId) ?: return false
+        val dev = deviceForSlot(playerIndex) ?: return false
         val clamped = request.clamped()
         val duration = clamped.durationMs.toLong().coerceAtLeast(1L)
 
@@ -124,7 +138,7 @@ actual object PlatformGamepadBackend {
         for (light in rgbLights) {
             reqBuilder.addLight(light, LightState.Builder().setColor(argb).build())
         }
-        sessionFor(deviceForSlot(playerIndex)?.id ?: return false, lm).requestLights(reqBuilder.build())
+        sessionFor(dev.id, lm).requestLights(reqBuilder.build())
         return true
     }
 
@@ -163,7 +177,7 @@ actual object PlatformGamepadBackend {
         effect: AdaptiveTriggerEffect
     ): Boolean {
         // Android public SDK exposes LightsManager/VibratorManager/SensorManager without HID adaptive trigger APIs.
-        return deviceForSlot(playerIndex) != null
+        return false
     }
 
     actual fun setSwitchHdRumble(playerIndex: Int, command: SwitchHdRumbleCommand): Boolean {
@@ -187,8 +201,9 @@ actual object PlatformGamepadBackend {
     }
 
     private fun deviceForSlot(playerIndex: Int): InputDevice? {
-        if (playerIndex !in slotDeviceIds.indices) return null
-        val id = slotDeviceIds[playerIndex]
+        val id = stateLock.withLock {
+            if (playerIndex !in slotDeviceIds.indices) -1 else slotDeviceIds[playerIndex]
+        }
         return if (id >= 0) InputDevice.getDevice(id) else null
     }
 

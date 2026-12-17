@@ -166,6 +166,58 @@ val knodeHttp1WireCodecSuite = jestSuite("KNodeHttp1WireCodec") {
                     "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\naXY".encodeToByteArray()
                 )
             }.toThrow(KNodeException::class)
+
+            // Additional HTTP/1.1 edge cases: 304/HEAD bodyless, Content-Length: 0, empty start line, bad status, trailers, compaction
+            val headReqCodec = KNodeHttp1WireCodec(KNodeHttp1Mode.RESPONSE)
+            val res304 = headReqCodec.feed("HTTP/1.1 304 Not Modified\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".encodeToByteArray())
+            expect(res304.filterIsInstance<KNodeHttp1MessageCompleteEvent>().size).toBe(2)
+
+            val chunkLfCodec = KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST)
+            val bigTarget = "/x".repeat(2500) // > 4096 bytes so compactBuffer slides partial buffer
+            val chunkLfEvents = chunkLfCodec.feed(
+                ("POST $bigTarget HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\na\n0\n\nPOST /after HTTP/1.1\r\n\r\n").encodeToByteArray()
+            )
+            expect(chunkLfEvents.filterIsInstance<KNodeHttp1MessageCompleteEvent>().size).toBe(2)
+
+            // finishOnEof on empty BODY_UNTIL_EOF and on incomplete headers
+            val eofEmpty = KNodeHttp1WireCodec(KNodeHttp1Mode.RESPONSE)
+            eofEmpty.feed("HTTP/1.1 200 OK\r\n\r\n".encodeToByteArray())
+            expect(eofEmpty.finishOnEof().single() is KNodeHttp1MessageCompleteEvent).toBe(true)
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST).apply {
+                    feed("GET / HTTP/1.1\r\n".encodeToByteArray())
+                    finishOnEof()
+                }
+            }.toThrow(KNodeException::class)
+
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST, maxHeaderBytes = 8)
+                    .feed("GET /long HTTP/1.1\r\n\r\n".encodeToByteArray())
+            }.toThrow(KNodeException::class)
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST).feed("\r\n\r\n".encodeToByteArray())
+            }.toThrow(KNodeException::class)
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST).feed("GET / HTTP/1.1\r\nNoColon\r\n\r\n".encodeToByteArray())
+            }.toThrow(KNodeException::class)
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST).feed("POST / HTTP/1.1\r\nContent-Length: abc\r\n\r\n".encodeToByteArray())
+            }.toThrow(KNodeException::class)
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.RESPONSE).feed("HTTP/1.1 XYZ OK\r\n\r\n".encodeToByteArray())
+            }.toThrow(KNodeException::class)
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST).feed("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\r\n".encodeToByteArray())
+            }.toThrow(KNodeException::class)
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST).feed("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nfffffffff\r\n".encodeToByteArray())
+            }.toThrow(KNodeException::class)
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST).feed("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\rX".encodeToByteArray())
+            }.toThrow(KNodeException::class)
+            expect {
+                KNodeHttp1WireCodec(KNodeHttp1Mode.REQUEST).feed("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBadTrailer\r\n\r\n".encodeToByteArray())
+            }.toThrow(KNodeException::class)
         }
     }
 }

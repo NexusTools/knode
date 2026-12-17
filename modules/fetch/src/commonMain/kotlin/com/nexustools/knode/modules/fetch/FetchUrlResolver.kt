@@ -44,11 +44,17 @@ internal object FetchUrlResolver {
             return loc
         }
         val base = parse(baseUrl)
+        if (loc.isEmpty()) {
+            return "${base.scheme}://${base.authority}${base.path}"
+        }
+        if (loc.startsWith("#")) {
+            return "${base.scheme}://${base.authority}${base.path}$loc"
+        }
         if (loc.startsWith("//")) {
             return "${base.scheme}:$loc"
         }
         if (loc.startsWith("/")) {
-            return "${base.scheme}://${base.authority}$loc"
+            return "${base.scheme}://${base.authority}${normalizeRedirectTarget(loc)}"
         }
         if (loc.startsWith("?")) {
             val baseNoQuery = base.path.substringBefore('?')
@@ -56,6 +62,42 @@ internal object FetchUrlResolver {
         }
         val dir = base.path.substringBefore('?').substringBeforeLast('/', "")
         val prefix = if (dir.isEmpty()) "/" else "$dir/"
-        return "${base.scheme}://${base.authority}$prefix$loc"
+        return "${base.scheme}://${base.authority}${normalizeRedirectTarget("$prefix$loc")}"
+    }
+
+    private fun normalizeRedirectTarget(pathAndRest: String): String {
+        val qIdx = pathAndRest.indexOf('?')
+        val hIdx = pathAndRest.indexOf('#')
+        val splitIdx = listOf(qIdx, hIdx).filter { it >= 0 }.minOrNull() ?: pathAndRest.length
+        val rawPath = pathAndRest.substring(0, splitIdx)
+        val suffix = pathAndRest.substring(splitIdx)
+
+        val parts = rawPath.split('/')
+        val out = mutableListOf<String>()
+        var trailingSlash = rawPath.endsWith("/")
+        for (i in parts.indices) {
+            val part = parts[i]
+            when (part) {
+                "", "." -> {
+                    if (i == parts.lastIndex && part == ".") trailingSlash = true
+                }
+                ".." -> {
+                    if (out.isNotEmpty()) out.removeAt(out.size - 1)
+                    if (i == parts.lastIndex) trailingSlash = true
+                }
+                else -> {
+                    out.add(part)
+                    if (i == parts.lastIndex && !rawPath.endsWith("/")) trailingSlash = false
+                }
+            }
+        }
+        val joined = if (out.isEmpty()) {
+            "/"
+        } else if (trailingSlash) {
+            "/${out.joinToString("/")}/"
+        } else {
+            "/${out.joinToString("/")}"
+        }
+        return "$joined$suffix"
     }
 }

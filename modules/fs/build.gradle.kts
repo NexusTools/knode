@@ -39,7 +39,14 @@ kotlin {
     iosArm64()
     iosSimulatorArm64()
 
-    macosArm64()
+    macosArm64().compilations.getByName("main") {
+        cinterops {
+            create("fsevents") {
+                defFile(project.file("src/nativeInterop/cinterop/fsevents.def"))
+                packageName("com.nexustools.knode.modules.fs.fsevents")
+            }
+        }
+    }
 
     mingwX64()
     linuxX64()
@@ -59,15 +66,17 @@ kotlin {
     @OptIn(ExperimentalKotlinGradlePluginApi::class)
     applyDefaultHierarchyTemplate {
         common {
-            group("jvmAndAndroid") {
-                withJvm()
-                withCompilations { it.target.name == "android" }
-            }
-            group("native") {
-                group("nativeDesktop") {
-                    withMingw()
-                    withLinux()
-                    withMacos()
+            group("systemBacked") {
+                group("jvmAndAndroid") {
+                    withJvm()
+                    withCompilations { it.target.name == "android" }
+                }
+                group("native") {
+                    group("nativeDesktop") {
+                        withMingw()
+                        withLinux()
+                        withMacos()
+                    }
                 }
             }
             group("jsAndWasm") {
@@ -88,6 +97,9 @@ kotlin {
                 implementation(project(":modules:os"))
                 implementation(project(":modules:path"))
             }
+        }
+        named("systemBackedMain").dependencies {
+            implementation(project(":system"))
         }
         named("jvmAndAndroidMain").dependencies {
             implementation(project(":system"))

@@ -3,6 +3,7 @@ package com.nexustools.knode.schema.dsl
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
+import com.nexustools.knode.schema.BooleanFieldSpec
 import com.nexustools.knode.schema.CompoundNumberFieldSpec
 import com.nexustools.knode.schema.ObjectListFieldSpec
 import com.nexustools.knode.schema.PolymorphicRowListFieldSpec
@@ -118,11 +119,28 @@ val schemaDslSuite: JestSuiteNode = jestSuite("SchemaDslTest") {
         expect(builtSchema.nodesByKey["keyframes"] is ObjectListFieldSpec).toBe(true)
         expect(builtSchema.nodesByKey["sub"] is SchemaGroupSpec).toBe(true)
         expect(builtSchema.nodesByKey["slots"] is SchemaIndexedGroupSpec).toBe(true)
+        expect(builtSchema.nodesByKey.containsKey("sep1")).toBe(false)
+        expect(builtSchema.nodesByKey["verbose"] is BooleanFieldSpec).toBe(true)
+
+        expect(builtSchema.fieldsByKey["size"] is CompoundNumberFieldSpec).toBe(true)
+        expect(builtSchema.fieldsByKey["verbose"] is BooleanFieldSpec).toBe(true)
+        expect(builtSchema.fieldsByKey.containsKey("sub")).toBe(false)
+        expect(builtSchema.fieldsByKey.containsKey("sep1")).toBe(false)
+        expect(builtSchema.fieldsByKey.containsKey("slots")).toBe(false)
         expect(builtSchema.reactiveRules.size).toEqual(1)
 
         val alt = buildObjectSchema("alt_schema", "Alt") {
             booleanField("flag", defaultValue = true)
         }
         expect(alt.resolveDefaults()["flag"]).toBe(true)
+
+        val dupSchema = buildObjectSchema("dup_schema", "Dup") {
+            booleanField("flag", defaultValue = true)
+            group("nested", "Nested") {
+                booleanField("flag", defaultValue = false)
+            }
+        }
+        expect((dupSchema.nodesByKey["flag"] as BooleanFieldSpec).defaultValue).toBe(true)
+        expect((dupSchema.fieldsByKey["flag"] as BooleanFieldSpec).defaultValue).toBe(true)
     }
 }

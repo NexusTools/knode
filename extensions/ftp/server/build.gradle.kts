@@ -97,5 +97,17 @@ kotlin {
                 implementation(project(":extensions:ftp:client"))
             }
         }
+        val systemJest = maybeCreate("systemJest").apply { dependsOn(commonJest) }
+        maybeCreate("jvmJest").apply { dependsOn(systemJest) }
+        maybeCreate("androidJest").apply { dependsOn(systemJest) }
+        maybeCreate("nativeJest").apply { dependsOn(systemJest) }
+        val jsAndWasmJest = maybeCreate("jsAndWasmJest").apply {
+            dependsOn(commonJest)
+            dependencies {
+                implementation(project(":nodejs"))
+            }
+        }
+        maybeCreate("jsJest").apply { dependsOn(jsAndWasmJest) }
+        maybeCreate("wasmJsJest").apply { dependsOn(jsAndWasmJest) }
     }
 }

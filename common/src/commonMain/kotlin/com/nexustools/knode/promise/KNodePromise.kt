@@ -1,18 +1,23 @@
+@file:OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+
 package com.nexustools.knode.promise
 
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.loop.KNodeEventLoop
-import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /**
  * Promises/A+ compliant asynchronous value container integrated with [KNodeEventLoop] microtasks
- * and Kotlin coroutines ([await]).
+ * and Kotlin coroutines ([await]), backed by a lock-free atomic state machine.
  */
 class KNodePromise<out T> private constructor(
     private val boundLoop: KNodeEventLoop?,
@@ -20,18 +25,37 @@ class KNodePromise<out T> private constructor(
     initialValue: Any?,
     initialReason: Throwable?
 ) {
-    private class Reaction<T>(
-        val onSettled: (KNodePromiseState, Any?, Throwable?) -> Unit
+    private object PendingUnobserved
+
+    private class PendingNode(
+        val handler: (KNodePromiseState, Any?, Throwable?) -> Unit,
+        var next: PendingNode?
     )
 
-    private val lock = KNodePlatformLock()
-    private var currentState: KNodePromiseState = initialState
-    private var fulfilledValue: Any? = initialValue
-    private var rejectedReason: Throwable? = initialReason
-    private val reactions = mutableListOf<Reaction<T>>()
-    private var hasReactionAttached: Boolean = false
-    private var unhandledNotified: Boolean = false
-    private var rejectionHandled: Boolean = false
+    private class FulfilledState(
+        val value: Any?,
+        val hasReaction: Boolean
+    )
+
+    private class RejectedState(
+        val reason: Throwable,
+        val hasReaction: Boolean,
+        val unhandledNotified: Boolean,
+        val rejectionHandled: Boolean
+    )
+
+    private val stateRef = AtomicReference<Any?>(
+        when (initialState) {
+            KNodePromiseState.PENDING -> PendingUnobserved
+            KNodePromiseState.FULFILLED -> FulfilledState(initialValue, hasReaction = false)
+            KNodePromiseState.REJECTED -> RejectedState(
+                reason = initialReason ?: KNodeException("Promise rejected without reason"),
+                hasReaction = false,
+                unhandledNotified = false,
+                rejectionHandled = false
+            )
+        }
+    )
 
     constructor(
         eventLoop: KNodeEventLoop? = null,
@@ -56,10 +80,19 @@ class KNodePromise<out T> private constructor(
     }
 
     val state: KNodePromiseState
-        get() = lock.withLock { currentState }
+        get() = when (stateRef.load()) {
+            is FulfilledState -> KNodePromiseState.FULFILLED
+            is RejectedState -> KNodePromiseState.REJECTED
+            else -> KNodePromiseState.PENDING
+        }
 
     val isRejectionHandled: Boolean
-        get() = lock.withLock { hasReactionAttached || rejectionHandled }
+        get() = when (val cur = stateRef.load()) {
+            is PendingNode -> true
+            is FulfilledState -> cur.hasReaction
+            is RejectedState -> cur.hasReaction || cur.rejectionHandled
+            else -> false
+        }
 
     fun <R> then(onFulfilled: (T) -> R): KNodePromise<R> =
         then(onFulfilled = onFulfilled, onRejected = null)
@@ -164,70 +197,108 @@ class KNodePromise<out T> private constructor(
         )
 
     suspend fun await(): T {
-        var notifyHandledFast = false
-        val fast = lock.withLock {
-            when (currentState) {
-                KNodePromiseState.FULFILLED -> 1 to fulfilledValue
-                KNodePromiseState.REJECTED -> {
-                    hasReactionAttached = true
-                    notifyHandledFast = markRejectionHandledLocked()
-                    2 to rejectedReason
-                }
-                KNodePromiseState.PENDING -> null
-            }
-        }
-        if (notifyHandledFast) {
-            scheduleMicrotask {
-                notifyRejectionHandled(this)
-            }
-        }
-        if (fast != null) {
-            if (fast.first == 1) {
-                @Suppress("UNCHECKED_CAST")
-                return fast.second as T
-            }
-            throw (fast.second as Throwable)
-        }
-        return suspendCancellableCoroutine { cont ->
-            attachReaction { settledState, value, reason ->
-                if (!cont.isActive) return@attachReaction
-                if (settledState == KNodePromiseState.FULFILLED) {
+        var cur = stateRef.load()
+        while (true) {
+            when (cur) {
+                is FulfilledState -> {
+                    if (!cur.hasReaction) {
+                        val witness = stateRef.compareAndExchange(cur, FulfilledState(cur.value, hasReaction = true))
+                        if (witness !== cur) {
+                            cur = witness
+                            continue
+                        }
+                    }
                     @Suppress("UNCHECKED_CAST")
-                    cont.resume(value as T)
-                } else {
-                    cont.resumeWithException(reason ?: KNodeException("Promise rejected without reason"))
+                    return cur.value as T
+                }
+                is RejectedState -> {
+                    if (!cur.hasReaction || !cur.rejectionHandled) {
+                        val next = RejectedState(
+                            reason = cur.reason,
+                            hasReaction = true,
+                            unhandledNotified = cur.unhandledNotified,
+                            rejectionHandled = true
+                        )
+                        val witness = stateRef.compareAndExchange(cur, next)
+                        if (witness !== cur) {
+                            cur = witness
+                            continue
+                        }
+                        if (cur.unhandledNotified && !cur.rejectionHandled) {
+                            scheduleMicrotask {
+                                notifyRejectionHandled(this)
+                            }
+                        }
+                    }
+                    throw cur.reason
+                }
+                else -> {
+                    return suspendCancellableCoroutine { cont ->
+                        attachReaction { settledState, value, reason ->
+                            if (!cont.isActive) return@attachReaction
+                            if (settledState == KNodePromiseState.FULFILLED) {
+                                @Suppress("UNCHECKED_CAST")
+                                cont.resume(value as T)
+                            } else {
+                                cont.resumeWithException(reason ?: KNodeException("Promise rejected without reason"))
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     private fun attachReaction(handler: (KNodePromiseState, Any?, Throwable?) -> Unit) {
-        var immediateState: KNodePromiseState? = null
-        var immediateValue: Any? = null
-        var immediateReason: Throwable? = null
-        var notifyHandled = false
-        lock.withLock {
-            hasReactionAttached = true
-            if (currentState == KNodePromiseState.PENDING) {
-                reactions.add(Reaction(handler))
-            } else {
-                immediateState = currentState
-                immediateValue = fulfilledValue
-                immediateReason = rejectedReason
-                if (currentState == KNodePromiseState.REJECTED) {
-                    notifyHandled = markRejectionHandledLocked()
+        var cur = stateRef.load()
+        while (true) {
+            when (cur) {
+                is FulfilledState -> {
+                    if (!cur.hasReaction) {
+                        val witness = stateRef.compareAndExchange(cur, FulfilledState(cur.value, hasReaction = true))
+                        if (witness !== cur) {
+                            cur = witness
+                            continue
+                        }
+                    }
+                    val resolvedValue = cur.value
+                    scheduleMicrotask {
+                        handler(KNodePromiseState.FULFILLED, resolvedValue, null)
+                    }
+                    return
                 }
-            }
-        }
-        if (notifyHandled) {
-            scheduleMicrotask {
-                notifyRejectionHandled(this)
-            }
-        }
-        val st = immediateState
-        if (st != null) {
-            scheduleMicrotask {
-                handler(st, immediateValue, immediateReason)
+                is RejectedState -> {
+                    if (!cur.hasReaction || !cur.rejectionHandled) {
+                        val next = RejectedState(
+                            reason = cur.reason,
+                            hasReaction = true,
+                            unhandledNotified = cur.unhandledNotified,
+                            rejectionHandled = true
+                        )
+                        val witness = stateRef.compareAndExchange(cur, next)
+                        if (witness !== cur) {
+                            cur = witness
+                            continue
+                        }
+                        if (cur.unhandledNotified && !cur.rejectionHandled) {
+                            scheduleMicrotask {
+                                notifyRejectionHandled(this)
+                            }
+                        }
+                    }
+                    val rejectedReason = cur.reason
+                    scheduleMicrotask {
+                        handler(KNodePromiseState.REJECTED, null, rejectedReason)
+                    }
+                    return
+                }
+                else -> {
+                    val prevNode = cur as? PendingNode
+                    val node = PendingNode(handler, prevNode)
+                    val witness = stateRef.compareAndExchange(cur, node)
+                    if (witness === cur) return
+                    cur = witness
+                }
             }
         }
     }
@@ -237,40 +308,69 @@ class KNodePromise<out T> private constructor(
             rejectInternal(KNodeException("Chaining cycle detected for promise", code = "ERR_PROMISE_CYCLE"))
             return
         }
-        val toRun = lock.withLock {
-            if (currentState != KNodePromiseState.PENDING) return@withLock null
-            currentState = KNodePromiseState.FULFILLED
-            fulfilledValue = value
-            val copy = reactions.toList()
-            reactions.clear()
-            copy
-        } ?: return
-        for (reaction in toRun) {
-            scheduleMicrotask {
-                reaction.onSettled(KNodePromiseState.FULFILLED, value, null)
+        var cur = stateRef.load()
+        while (true) {
+            if (cur is FulfilledState || cur is RejectedState) return
+            val next = FulfilledState(value, hasReaction = cur is PendingNode)
+            val witness = stateRef.compareAndExchange(cur, next)
+            if (witness === cur) {
+                if (cur is PendingNode) {
+                    var head = reverseReactions(cur)
+                    while (head != null) {
+                        val fn = head.handler
+                        head = head.next
+                        scheduleMicrotask {
+                            fn(KNodePromiseState.FULFILLED, value, null)
+                        }
+                    }
+                }
+                return
             }
+            cur = witness
         }
     }
 
     internal fun rejectInternal(reason: Throwable) {
-        var shouldCheckUnhandled = false
-        val toRun = lock.withLock {
-            if (currentState != KNodePromiseState.PENDING) return@withLock null
-            currentState = KNodePromiseState.REJECTED
-            rejectedReason = reason
-            shouldCheckUnhandled = !hasReactionAttached
-            val copy = reactions.toList()
-            reactions.clear()
-            copy
-        } ?: return
-        for (reaction in toRun) {
-            scheduleMicrotask {
-                reaction.onSettled(KNodePromiseState.REJECTED, null, reason)
+        var cur = stateRef.load()
+        while (true) {
+            if (cur is FulfilledState || cur is RejectedState) return
+            val hasReaction = cur is PendingNode
+            val next = RejectedState(
+                reason = reason,
+                hasReaction = hasReaction,
+                unhandledNotified = false,
+                rejectionHandled = false
+            )
+            val witness = stateRef.compareAndExchange(cur, next)
+            if (witness === cur) {
+                if (cur is PendingNode) {
+                    var head = reverseReactions(cur)
+                    while (head != null) {
+                        val fn = head.handler
+                        head = head.next
+                        scheduleMicrotask {
+                            fn(KNodePromiseState.REJECTED, null, reason)
+                        }
+                    }
+                } else {
+                    scheduleUnhandledRejectionCheck()
+                }
+                return
             }
+            cur = witness
         }
-        if (shouldCheckUnhandled) {
-            scheduleUnhandledRejectionCheck()
+    }
+
+    private fun reverseReactions(tail: PendingNode): PendingNode? {
+        var prev: PendingNode? = null
+        var current: PendingNode? = tail
+        while (current != null) {
+            val next = current.next
+            current.next = prev
+            prev = current
+            current = next
         }
+        return prev
     }
 
     private fun activeTargetLoop(): KNodeEventLoop? {
@@ -302,23 +402,21 @@ class KNodePromise<out T> private constructor(
     }
 
     private fun checkAndNotifyUnhandledRejection() {
-        val reasonToNotify = lock.withLock {
-            if (currentState == KNodePromiseState.REJECTED && !hasReactionAttached && !rejectionHandled && !unhandledNotified) {
-                unhandledNotified = true
-                rejectedReason
-            } else {
-                null
+        var cur = stateRef.load()
+        while (cur is RejectedState && !cur.hasReaction && !cur.rejectionHandled && !cur.unhandledNotified) {
+            val next = RejectedState(
+                reason = cur.reason,
+                hasReaction = false,
+                unhandledNotified = true,
+                rejectionHandled = false
+            )
+            val witness = stateRef.compareAndExchange(cur, next)
+            if (witness === cur) {
+                notifyUnhandledRejection(cur.reason, this)
+                return
             }
+            cur = witness
         }
-        if (reasonToNotify != null) {
-            notifyUnhandledRejection(reasonToNotify, this)
-        }
-    }
-
-    private fun markRejectionHandledLocked(): Boolean {
-        val shouldNotify = unhandledNotified && !rejectionHandled
-        rejectionHandled = true
-        return shouldNotify
     }
 
     private fun scheduleMicrotask(task: () -> Unit) {
@@ -331,53 +429,79 @@ class KNodePromise<out T> private constructor(
     }
 
     companion object {
-        private val callbackLock = KNodePlatformLock()
-        private val unhandledRejectionListeners = mutableListOf<(Throwable, KNodePromise<*>) -> Unit>()
-        private val rejectionHandledListeners = mutableListOf<(KNodePromise<*>) -> Unit>()
+        private val unhandledRejectionListenersRef =
+            AtomicReference<List<(Throwable, KNodePromise<*>) -> Unit>>(emptyList())
+        private val rejectionHandledListenersRef =
+            AtomicReference<List<(KNodePromise<*>) -> Unit>>(emptyList())
 
         fun addUnhandledRejectionListener(
             listener: (reason: Throwable, promise: KNodePromise<*>) -> Unit
-        ): KNodeDisposable = callbackLock.withLock {
-            unhandledRejectionListeners.add(listener)
-            object : KNodeDisposable {
-                override var isDisposed: Boolean = false
-                override fun dispose() {
-                    callbackLock.withLock {
-                        if (!isDisposed) {
-                            isDisposed = true
-                            unhandledRejectionListeners.remove(listener)
-                        }
-                    }
-                }
-            }
+        ): KNodeDisposable {
+            appendListener(unhandledRejectionListenersRef, listener)
+            return ListenerDisposable(unhandledRejectionListenersRef, listener)
         }
 
         fun addRejectionHandledListener(
             listener: (promise: KNodePromise<*>) -> Unit
-        ): KNodeDisposable = callbackLock.withLock {
-            rejectionHandledListeners.add(listener)
-            object : KNodeDisposable {
-                override var isDisposed: Boolean = false
-                override fun dispose() {
-                    callbackLock.withLock {
-                        if (!isDisposed) {
-                            isDisposed = true
-                            rejectionHandledListeners.remove(listener)
-                        }
-                    }
+        ): KNodeDisposable {
+            appendListener(rejectionHandledListenersRef, listener)
+            return ListenerDisposable(rejectionHandledListenersRef, listener)
+        }
+
+        private class ListenerDisposable<L>(
+            private val ref: AtomicReference<List<L>>,
+            private val listener: L
+        ) : KNodeDisposable {
+            private val disposed = AtomicBoolean(false)
+
+            override val isDisposed: Boolean
+                get() = disposed.load()
+
+            override fun dispose() {
+                if (disposed.compareAndSet(false, true)) {
+                    removeListener(ref, listener)
                 }
             }
         }
 
+        private fun <L> appendListener(ref: AtomicReference<List<L>>, listener: L) {
+            var cur = ref.load()
+            while (true) {
+                val next = ArrayList<L>(cur.size + 1).apply {
+                    addAll(cur)
+                    add(listener)
+                }
+                val witness = ref.compareAndExchange(cur, next)
+                if (witness === cur) return
+                cur = witness
+            }
+        }
+
+        private fun <L> removeListener(ref: AtomicReference<List<L>>, listener: L) {
+            var cur = ref.load()
+            while (true) {
+                val idx = cur.indexOf(listener)
+                if (idx < 0) return
+                val next = ArrayList<L>(cur.size - 1).apply {
+                    for (i in cur.indices) {
+                        if (i != idx) add(cur[i])
+                    }
+                }
+                val witness = ref.compareAndExchange(cur, next)
+                if (witness === cur) return
+                cur = witness
+            }
+        }
+
         private fun notifyUnhandledRejection(reason: Throwable, promise: KNodePromise<*>) {
-            val listeners = callbackLock.withLock { unhandledRejectionListeners.toList() }
+            val listeners = unhandledRejectionListenersRef.load()
             for (listener in listeners) {
                 listener(reason, promise)
             }
         }
 
         private fun notifyRejectionHandled(promise: KNodePromise<*>) {
-            val listeners = callbackLock.withLock { rejectionHandledListeners.toList() }
+            val listeners = rejectionHandledListenersRef.load()
             for (listener in listeners) {
                 listener(promise)
             }
@@ -441,37 +565,20 @@ class KNodePromise<out T> private constructor(
             if (items.isEmpty()) return resolve(emptyList(), eventLoop)
             val resolvers = withResolvers<List<T>>(eventLoop)
             val results = arrayOfNulls<Any?>(items.size)
-            val stateLock = KNodePlatformLock()
-            var remaining = items.size
-            var settled = false
+            val remaining = AtomicInt(items.size)
+            val settled = AtomicBoolean(false)
             items.forEachIndexed { index, promise ->
                 promise.attachReaction { settledState, value, reason ->
                     if (settledState == KNodePromiseState.FULFILLED) {
-                        var completed: List<T>? = null
-                        stateLock.withLock {
-                            if (!settled) {
-                                results[index] = value
-                                remaining--
-                                if (remaining == 0) {
-                                    settled = true
-                                    @Suppress("UNCHECKED_CAST")
-                                    completed = List(items.size) { i -> results[i] as T }
-                                }
-                            }
+                        if (settled.load()) return@attachReaction
+                        results[index] = value
+                        if (remaining.decrementAndFetch() == 0 && settled.compareAndSet(false, true)) {
+                            @Suppress("UNCHECKED_CAST")
+                            val completed = List(items.size) { i -> results[i] as T }
+                            resolvers.resolve(completed)
                         }
-                        val out = completed
-                        if (out != null) resolvers.resolve(out)
-                    } else {
-                        val shouldReject = stateLock.withLock {
-                            if (settled) false
-                            else {
-                                settled = true
-                                true
-                            }
-                        }
-                        if (shouldReject) {
-                            resolvers.reject(reason ?: KNodeException("Promise rejected without reason"))
-                        }
+                    } else if (settled.compareAndSet(false, true)) {
+                        resolvers.reject(reason ?: KNodeException("Promise rejected without reason"))
                     }
                 }
             }
@@ -486,25 +593,18 @@ class KNodePromise<out T> private constructor(
             if (items.isEmpty()) return resolve(emptyList(), eventLoop)
             val resolvers = withResolvers<List<KNodeSettledResult<T>>>(eventLoop)
             val results = arrayOfNulls<KNodeSettledResult<T>>(items.size)
-            val stateLock = KNodePlatformLock()
-            var remaining = items.size
+            val remaining = AtomicInt(items.size)
             items.forEachIndexed { index, promise ->
                 promise.attachReaction { settledState, value, reason ->
-                    var completed: List<KNodeSettledResult<T>>? = null
-                    stateLock.withLock {
-                        @Suppress("UNCHECKED_CAST")
-                        results[index] = if (settledState == KNodePromiseState.FULFILLED) {
-                            KNodeSettledFulfilled(value as T)
-                        } else {
-                            KNodeSettledRejected(reason ?: KNodeException("Promise rejected without reason"))
-                        }
-                        remaining--
-                        if (remaining == 0) {
-                            completed = List(items.size) { i -> results[i]!! }
-                        }
+                    @Suppress("UNCHECKED_CAST")
+                    results[index] = if (settledState == KNodePromiseState.FULFILLED) {
+                        KNodeSettledFulfilled(value as T)
+                    } else {
+                        KNodeSettledRejected(reason ?: KNodeException("Promise rejected without reason"))
                     }
-                    val out = completed
-                    if (out != null) resolvers.resolve(out)
+                    if (remaining.decrementAndFetch() == 0) {
+                        resolvers.resolve(List(items.size) { i -> results[i]!! })
+                    }
                 }
             }
             return resolvers.promise
@@ -517,18 +617,10 @@ class KNodePromise<out T> private constructor(
             val items = promises.toList()
             val resolvers = withResolvers<T>(eventLoop)
             if (items.isEmpty()) return resolvers.promise
-            val stateLock = KNodePlatformLock()
-            var settled = false
+            val settled = AtomicBoolean(false)
             for (promise in items) {
                 promise.attachReaction { settledState, value, reason ->
-                    val won = stateLock.withLock {
-                        if (settled) false
-                        else {
-                            settled = true
-                            true
-                        }
-                    }
-                    if (won) {
+                    if (settled.compareAndSet(false, true)) {
                         if (settledState == KNodePromiseState.FULFILLED) {
                             @Suppress("UNCHECKED_CAST")
                             resolvers.resolve(value as T)
@@ -554,48 +646,30 @@ class KNodePromise<out T> private constructor(
             }
             val resolvers = withResolvers<T>(eventLoop)
             val errors = arrayOfNulls<Throwable>(items.size)
-            val stateLock = KNodePlatformLock()
-            var remaining = items.size
-            var settled = false
+            val remaining = AtomicInt(items.size)
+            val settled = AtomicBoolean(false)
             items.forEachIndexed { index, promise ->
                 promise.attachReaction { settledState, value, reason ->
                     if (settledState == KNodePromiseState.FULFILLED) {
-                        val won = stateLock.withLock {
-                            if (settled) false
-                            else {
-                                settled = true
-                                true
-                            }
-                        }
-                        if (won) {
+                        if (settled.compareAndSet(false, true)) {
                             @Suppress("UNCHECKED_CAST")
                             resolvers.resolve(value as T)
                         }
                     } else {
-                        var aggregate: KNodeException? = null
-                        stateLock.withLock {
-                            if (!settled) {
-                                errors[index] = reason ?: KNodeException("Promise rejected without reason")
-                                remaining--
-                                if (remaining == 0) {
-                                    settled = true
-                                    val err = KNodeException(
-                                        message = "All promises were rejected",
-                                        cause = errors.firstOrNull(),
-                                        code = "ERR_AGGREGATE_ERROR"
-                                    )
-                                    for (e in errors) {
-                                        if (e != null && e !== err.cause) {
-                                            err.addSuppressed(e)
-                                        }
-                                    }
-                                    aggregate = err
+                        if (settled.load()) return@attachReaction
+                        errors[index] = reason ?: KNodeException("Promise rejected without reason")
+                        if (remaining.decrementAndFetch() == 0 && settled.compareAndSet(false, true)) {
+                            val err = KNodeException(
+                                message = "All promises were rejected",
+                                cause = errors.firstOrNull(),
+                                code = "ERR_AGGREGATE_ERROR"
+                            )
+                            for (e in errors) {
+                                if (e != null && e !== err.cause) {
+                                    err.addSuppressed(e)
                                 }
                             }
-                        }
-                        val toReject = aggregate
-                        if (toReject != null) {
-                            resolvers.reject(toReject)
+                            resolvers.reject(err)
                         }
                     }
                 }

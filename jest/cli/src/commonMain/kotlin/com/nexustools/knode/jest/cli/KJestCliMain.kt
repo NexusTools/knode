@@ -1,10 +1,17 @@
 package com.nexustools.knode.jest.cli
 
+import com.nexustools.knode.KNode
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.JestSuiteRegistry
 import com.nexustools.knode.jest.runner.JestPlatformRuntime
 import com.nexustools.knode.jest.runner.JestRunReport
 import com.nexustools.knode.jest.runner.JestRunnerEngine
+import com.nexustools.knode.model.KNodeFsWatchOptions
+import com.nexustools.knode.runtime.KNodeModuleId
+import com.nexustools.knode.runtime.KNodeModuleRegistry
+import com.nexustools.knode.runtime.KNodeProcess
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 
 /**
@@ -51,17 +58,7 @@ object KJestCliMain {
         JestPlatformRuntime.runMainSuspend(
             block = {
                 if (options.watch && !options.showHelp && !options.showVersion && !options.listTests) {
-                    var lastCode = 0
-                    val first = execute(options, suites)
-                    if (first != null) {
-                        lastCode = resolveExitCode(first, options)
-                    }
-                    // Watch loop checks for interrupt/cancellation until external termination.
-                    while (true) {
-                        delay(1000L)
-                    }
-                    @Suppress("UNREACHABLE_CODE")
-                    lastCode
+                    runWatchLoop(options, suites)
                 } else {
                     val report = execute(options, suites)
                     if (report == null) 0 else resolveExitCode(report, options)
@@ -69,6 +66,51 @@ object KJestCliMain {
             },
             exitOnComplete = exitOnComplete
         )
+    }
+
+    internal suspend fun runWatchLoop(
+        options: KJestCliOptions,
+        suites: List<JestSuiteNode> = JestSuiteRegistry.all()
+    ): Int {
+        if (!KNodeModuleRegistry.isRegistered(KNodeModuleId.FS)) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "kjest --watch",
+                message = "kjest --watch requires an installed KNode filesystem runtime (use Gradle continuous build '-t' for source recompilation)"
+            )
+        }
+        val watchRoot = KNodeProcess.cwd().ifBlank { "." }
+        val changeSignals = Channel<Unit>(Channel.CONFLATED)
+        val watcher = KNode.fs.watch(
+            filename = watchRoot,
+            options = KNodeFsWatchOptions(recursive = true)
+        ) {
+            changeSignals.trySend(Unit)
+        }
+        val errorDisp = watcher.onError { err ->
+            JestPlatformRuntime.writeStderr("kjest watch error: ${err.message ?: err}\n")
+        }
+        var lastCode = 0
+        try {
+            val first = execute(options, suites)
+            if (first != null) {
+                lastCode = resolveExitCode(first, options)
+            }
+            for (signal in changeSignals) {
+                delay(150L)
+                while (changeSignals.tryReceive().isSuccess) {
+                    // Coalesce burst filesystem notifications within the debounce window.
+                }
+                val report = execute(options, suites)
+                if (report != null) {
+                    lastCode = resolveExitCode(report, options)
+                }
+            }
+        } finally {
+            errorDisp.dispose()
+            watcher.dispose()
+            changeSignals.close()
+        }
+        return lastCode
     }
 
     internal fun resolveExitCode(report: JestRunReport, options: KJestCliOptions): Int {

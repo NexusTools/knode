@@ -8,8 +8,8 @@ import com.nexustools.knode.api.KNodeHttp2Server
 import com.nexustools.knode.api.KNodeHttp2ServerStream
 import com.nexustools.knode.api.KNodeHttp2Session
 import com.nexustools.knode.api.KNodeHttp2Stream
+import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.io.KNodeDisposable
-import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeHttp2Constants
 import com.nexustools.knode.model.KNodeHttp2ServerOptions
 import com.nexustools.knode.model.KNodeHttp2SessionOptions
@@ -24,9 +24,10 @@ import kotlin.js.JsAny
  * 1:1 lazy wrapper over Node.js `node:http2`.
  */
 class NodeJsHttp2Module : KNodeHttp2Module {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:http2")
-    }
+    private var cached: NodeHttp2External? = null
+
+    private inline fun raw(): NodeHttp2External =
+        cached ?: loadNodeBuiltin<NodeHttp2External>("node:http2").also { cached = it }
 
     override val constants: KNodeHttp2Constants
         get() = KNodeHttp2Constants
@@ -36,30 +37,23 @@ class NodeJsHttp2Module : KNodeHttp2Module {
         options: KNodeHttp2SessionOptions,
         listener: ((KNodeHttp2ClientSession) -> Unit)?
     ): KNodeHttp2ClientSession {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "settings", toJsSettings(options.settings))
-        NodeJsModuleBridge.setProp(opts, "maxDeflateDynamicTableSize", NodeJsModuleBridge.fromInt(options.maxDeflateDynamicTableSize))
-        NodeJsModuleBridge.setProp(opts, "maxSessionMemory", NodeJsModuleBridge.fromInt(options.maxSessionMemory))
-        options.tls?.let { tls ->
-            if (tls.ca.isNotEmpty()) {
-                val arr = NodeJsModuleBridge.newArray()
-                for (c in tls.ca) NodeJsModuleBridge.arrayPush(arr, NodeJsModuleBridge.toUint8Array(c))
-                NodeJsModuleBridge.setProp(opts, "ca", arr)
+        val opts = newJsObjectAs<NodeHttp2SessionOptionsExternal>().apply {
+            settings = toJsSettings(options.settings, includeEnablePush = true)
+            maxDeflateDynamicTableSize = options.maxDeflateDynamicTableSize
+            maxSessionMemory = options.maxSessionMemory
+            options.tls?.let { tls ->
+                if (tls.ca.isNotEmpty()) ca = toJsBufferArray(tls.ca)
+                rejectUnauthorized = tls.rejectUnauthorized
+                tls.servername?.let { servername = it }
             }
-            NodeJsModuleBridge.setProp(opts, "rejectUnauthorized", NodeJsModuleBridge.fromBoolean(tls.rejectUnauthorized))
-            tls.servername?.let { NodeJsModuleBridge.setProp(opts, "servername", NodeJsModuleBridge.fromString(it)) }
         }
         lateinit var wrapper: NativeHttp2ClientSession
-        val rawSession = if (listener != null) {
-            NodeJsModuleBridge.call3(
-                rawModule,
-                "connect",
-                NodeJsModuleBridge.fromString(authority),
-                opts,
-                NodeJsModuleBridge.fn0 { listener(wrapper) }
-            )!!
-        } else {
-            NodeJsModuleBridge.call2(rawModule, "connect", NodeJsModuleBridge.fromString(authority), opts)!!
+        val rawSession = mapNodeError {
+            if (listener != null) {
+                raw().connect(authority, opts, jsFn0 { listener(wrapper) })
+            } else {
+                raw().connect(authority, opts)
+            }
         }
         wrapper = NativeHttp2ClientSession(rawSession)
         return wrapper
@@ -70,19 +64,10 @@ class NodeJsHttp2Module : KNodeHttp2Module {
         onRequestHandler: ((KNodeHttp2ServerStream, Map<String, String>) -> Unit)?
     ): KNodeHttp2Server {
         val opts = buildServerOptions(options)
-        val rawServer = if (onRequestHandler != null) {
-            NodeJsModuleBridge.call2(
-                rawModule,
-                "createServer",
-                opts,
-                NodeJsModuleBridge.fn2 { stream, headers ->
-                    onRequestHandler(NativeHttp2ServerStream(stream!!), NodeJsHelpers.toKotlinStringMap(headers))
-                }
-            )!!
-        } else {
-            NodeJsModuleBridge.call1(rawModule, "createServer", opts)!!
-        }
-        return NativeHttp2Server(rawServer)
+        val rawServer = mapNodeError { raw().createServer(opts) }
+        val server = NativeHttp2Server(rawServer)
+        if (onRequestHandler != null) server.onStream(onRequestHandler)
+        return server
     }
 
     override fun createSecureServer(
@@ -90,154 +75,138 @@ class NodeJsHttp2Module : KNodeHttp2Module {
         onRequestHandler: ((KNodeHttp2ServerStream, Map<String, String>) -> Unit)?
     ): KNodeHttp2Server {
         val opts = buildServerOptions(options)
-        val rawServer = if (onRequestHandler != null) {
-            NodeJsModuleBridge.call2(
-                rawModule,
-                "createSecureServer",
-                opts,
-                NodeJsModuleBridge.fn2 { stream, headers ->
-                    onRequestHandler(NativeHttp2ServerStream(stream!!), NodeJsHelpers.toKotlinStringMap(headers))
-                }
-            )!!
-        } else {
-            NodeJsModuleBridge.call1(rawModule, "createSecureServer", opts)!!
-        }
-        return NativeHttp2Server(rawServer)
+        val rawServer = mapNodeError { raw().createSecureServer(opts) }
+        val server = NativeHttp2Server(rawServer)
+        if (onRequestHandler != null) server.onStream(onRequestHandler)
+        return server
     }
 
-    private fun buildServerOptions(options: KNodeHttp2ServerOptions): JsAny {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "settings", toJsSettings(options.settings))
-        NodeJsModuleBridge.setProp(opts, "allowHTTP1", NodeJsModuleBridge.fromBoolean(options.allowHTTP1))
-        options.tls?.let { tls ->
-            tls.key?.let { NodeJsModuleBridge.setProp(opts, "key", NodeJsModuleBridge.toUint8Array(it)) }
-            tls.cert?.let { NodeJsModuleBridge.setProp(opts, "cert", NodeJsModuleBridge.toUint8Array(it)) }
-            if (tls.ca.isNotEmpty()) {
-                val arr = NodeJsModuleBridge.newArray()
-                for (c in tls.ca) NodeJsModuleBridge.arrayPush(arr, NodeJsModuleBridge.toUint8Array(c))
-                NodeJsModuleBridge.setProp(opts, "ca", arr)
+    private fun buildServerOptions(options: KNodeHttp2ServerOptions): NodeHttp2ServerOptionsExternal =
+        newJsObjectAs<NodeHttp2ServerOptionsExternal>().apply {
+            settings = toJsSettings(options.settings, includeEnablePush = false)
+            allowHTTP1 = options.allowHTTP1
+            options.tls?.let { tls ->
+                tls.key?.let { key = kBufferToJsView(it) }
+                tls.cert?.let { cert = kBufferToJsView(it) }
+                if (tls.ca.isNotEmpty()) ca = toJsBufferArray(tls.ca)
+                tls.pfx?.let { pfx = kBufferToJsView(it) }
+                tls.passphrase?.let { passphrase = it }
             }
-            tls.pfx?.let { NodeJsModuleBridge.setProp(opts, "pfx", NodeJsModuleBridge.toUint8Array(it)) }
-            tls.passphrase?.let { NodeJsModuleBridge.setProp(opts, "passphrase", NodeJsModuleBridge.fromString(it)) }
         }
-        return opts
+
+    private fun toJsBufferArray(list: List<KNodeBuffer>): JsAny {
+        val arr = newJsArray()
+        for (c in list) jsArrayPush(arr, kBufferToJsView(c))
+        return arr
     }
 
-    private fun toJsSettings(s: KNodeHttp2Settings): JsAny {
-        val obj = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(obj, "headerTableSize", NodeJsModuleBridge.fromInt(s.headerTableSize))
-        NodeJsModuleBridge.setProp(obj, "enablePush", NodeJsModuleBridge.fromBoolean(s.enablePush))
-        NodeJsModuleBridge.setProp(obj, "initialWindowSize", NodeJsModuleBridge.fromInt(s.initialWindowSize))
-        NodeJsModuleBridge.setProp(obj, "maxFrameSize", NodeJsModuleBridge.fromInt(s.maxFrameSize))
-        NodeJsModuleBridge.setProp(obj, "maxConcurrentStreams", NodeJsModuleBridge.fromInt(s.maxConcurrentStreams))
-        NodeJsModuleBridge.setProp(obj, "maxHeaderListSize", NodeJsModuleBridge.fromInt(s.maxHeaderListSize))
-        NodeJsModuleBridge.setProp(obj, "enableConnectProtocol", NodeJsModuleBridge.fromBoolean(s.enableConnectProtocol))
-        return obj
-    }
+    private fun toJsSettings(s: KNodeHttp2Settings, includeEnablePush: Boolean = true): NodeHttp2SettingsExternal =
+        newJsObjectAs<NodeHttp2SettingsExternal>().apply {
+            headerTableSize = s.headerTableSize
+            if (includeEnablePush) enablePush = s.enablePush
+            initialWindowSize = s.initialWindowSize
+            maxFrameSize = s.maxFrameSize
+            maxConcurrentStreams = s.maxConcurrentStreams
+            maxHeaderListSize = s.maxHeaderListSize
+            enableConnectProtocol = s.enableConnectProtocol
+        }
 
-    private fun fromJsSettings(raw: JsAny?): KNodeHttp2Settings {
-        if (raw == null || NodeJsModuleBridge.isNullOrUndefined(raw)) return KNodeHttp2Settings()
+    private fun fromJsSettings(raw: NodeHttp2SettingsExternal?): KNodeHttp2Settings {
+        if (raw == null || jsIsNullOrUndefined(raw)) return KNodeHttp2Settings()
         return KNodeHttp2Settings(
-            headerTableSize = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "headerTableSize")) ?: 4096,
-            enablePush = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "enablePush")) ?: true,
-            initialWindowSize = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "initialWindowSize")) ?: 65535,
-            maxFrameSize = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "maxFrameSize")) ?: 16384,
-            maxConcurrentStreams = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "maxConcurrentStreams")) ?: 100,
-            maxHeaderListSize = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "maxHeaderListSize")) ?: 65535,
-            enableConnectProtocol = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "enableConnectProtocol")) ?: false
+            headerTableSize = raw.headerTableSize,
+            enablePush = raw.enablePush,
+            initialWindowSize = raw.initialWindowSize,
+            maxFrameSize = raw.maxFrameSize,
+            maxConcurrentStreams = raw.maxConcurrentStreams,
+            maxHeaderListSize = raw.maxHeaderListSize,
+            enableConnectProtocol = raw.enableConnectProtocol
         )
     }
 
-    private open inner class NativeHttp2Session(protected val raw: JsAny) : KNodeHttp2Session {
+    private open inner class NativeHttp2Session(protected val raw: NodeHttp2SessionExternal) : KNodeHttp2Session {
+        protected open val includeEnablePushInSettings: Boolean
+            get() = false
+
         override val closed: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "closed")) ?: false
+            get() = raw.closed
 
         override val destroyed: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "destroyed")) ?: false
+            get() = raw.destroyed
 
         override val remoteSettings: KNodeHttp2Settings
-            get() = fromJsSettings(NodeJsModuleBridge.getProp(raw, "remoteSettings"))
+            get() = fromJsSettings(raw.remoteSettings)
 
         override val localSettings: KNodeHttp2Settings
-            get() = fromJsSettings(NodeJsModuleBridge.getProp(raw, "localSettings"))
+            get() = fromJsSettings(raw.localSettings)
 
         override val isDisposed: Boolean
             get() = destroyed
 
         override fun settings(settings: KNodeHttp2Settings) {
-            NodeJsModuleBridge.call1(raw, "settings", toJsSettings(settings))
+            raw.settings(toJsSettings(settings, includeEnablePushInSettings))
         }
 
         override fun ping(): KNodePromise<Long> =
-            NodeJsModuleBridge.callbackPromise(
-                invoke = { cb -> NodeJsModuleBridge.call1(raw, "ping", cb) },
-                mapper = { NodeJsModuleBridge.asDouble(it)?.toLong() ?: 0L }
+            jsCallbackPromise(
+                invoke = { cb -> raw.ping(cb) },
+                mapper = { jsAsDouble(it)?.toLong() ?: 0L }
             )
 
         override fun goaway(code: Int, lastStreamId: Int) {
-            NodeJsModuleBridge.call2(raw, "goaway", NodeJsModuleBridge.fromInt(code), NodeJsModuleBridge.fromInt(lastStreamId))
+            raw.goaway(code, lastStreamId)
         }
 
         override fun close(): KNodePromise<Unit> {
             val resolvers = KNodePromise.withResolvers<Unit>(NodeJsHelpers.activeEventLoop())
-            NodeJsModuleBridge.call1(raw, "close", NodeJsModuleBridge.fn0 { resolvers.resolve(Unit) })
+            raw.close(jsFn0 { resolvers.resolve(Unit) })
             return resolvers.promise
         }
 
         override fun destroy(error: Throwable?, code: Int) {
-            if (error != null) {
-                NodeJsModuleBridge.call2(raw, "destroy", NodeJsModuleBridge.toJsError(error), NodeJsModuleBridge.fromInt(code))
-            } else {
-                NodeJsModuleBridge.call2(raw, "destroy", null, NodeJsModuleBridge.fromInt(code))
-            }
+            raw.destroy(error?.let { toJsError(it) }, code)
         }
 
         override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(
-                raw,
-                "error",
-                NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
-            )
+            NodeJsHelpers.emitterListenerDisposable(raw, "error", jsFn1 { err -> listener(mapJsFailure(err)) })
 
         override fun onClose(listener: () -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(raw, "close", NodeJsModuleBridge.fn0(listener))
+            NodeJsHelpers.emitterListenerDisposable(raw, "close", jsFn0(listener))
 
         override fun dispose() {
             if (!destroyed) destroy()
         }
     }
 
-    private inner class NativeHttp2ClientSession(raw: JsAny) : NativeHttp2Session(raw), KNodeHttp2ClientSession {
+    private inner class NativeHttp2ClientSession(raw: NodeHttp2SessionExternal) :
+        NativeHttp2Session(raw), KNodeHttp2ClientSession {
+        override val includeEnablePushInSettings: Boolean
+            get() = true
+
         override fun request(headers: Map<String, String>, endStream: Boolean): KNodeHttp2Stream {
-            val opts = NodeJsModuleBridge.newObject()
-            NodeJsModuleBridge.setProp(opts, "endStream", NodeJsModuleBridge.fromBoolean(endStream))
-            val stream = NodeJsModuleBridge.call2(raw, "request", NodeJsHelpers.toJsStringMap(headers), opts)!!
-            return NativeHttp2Stream(stream)
+            val opts = newJsObjectAs<NodeHttp2EndStreamOptionsExternal>().apply { this.endStream = endStream }
+            return NativeHttp2Stream(mapNodeError { raw.request(NodeJsHelpers.toJsStringMap(headers), opts) })
         }
     }
 
-    private open inner class NativeHttp2Stream(raw: JsAny) : NodeJsDuplexAdapter(raw), KNodeHttp2Stream {
+    private open inner class NativeHttp2Stream(override val rawStream: NodeHttp2StreamExternal) :
+        NodeJsDuplexAdapter(rawStream), KNodeHttp2Stream {
         override val streamId: Int
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(rawStream, "id")) ?: 0
+            get() = jsAsInt(rawStream.id) ?: 0
 
         override val closed: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "closed")) ?: false
+            get() = rawStream.closed
 
         override val destroyed: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "destroyed")) ?: false
+            get() = rawStream.destroyed
 
         override fun sendTrailers(headers: Map<String, String>) {
-            NodeJsModuleBridge.call1(rawStream, "sendTrailers", NodeJsHelpers.toJsStringMap(headers))
+            mapNodeError { rawStream.sendTrailers(NodeJsHelpers.toJsStringMap(headers)) }
         }
 
         override fun closeStream(code: Int): KNodePromise<Unit> {
             val resolvers = KNodePromise.withResolvers<Unit>(NodeJsHelpers.activeEventLoop())
-            NodeJsModuleBridge.call2(
-                rawStream,
-                "close",
-                NodeJsModuleBridge.fromInt(code),
-                NodeJsModuleBridge.fn0 { resolvers.resolve(Unit) }
-            )
+            rawStream.close(code, jsFn0 { resolvers.resolve(Unit) })
             return resolvers.promise
         }
 
@@ -245,57 +214,56 @@ class NodeJsHttp2Module : KNodeHttp2Module {
             NodeJsHelpers.emitterListenerDisposable(
                 rawStream,
                 "response",
-                NodeJsModuleBridge.fn2 { h, f ->
-                    listener(NodeJsHelpers.toKotlinStringMap(h), NodeJsModuleBridge.asInt(f) ?: 0)
-                }
+                jsFn2 { h, f -> listener(NodeJsHelpers.toKotlinStringMap(h), jsAsInt(f) ?: 0) }
             )
 
         override fun onTrailers(listener: (headers: Map<String, String>) -> Unit): KNodeDisposable =
             NodeJsHelpers.emitterListenerDisposable(
                 rawStream,
                 "trailers",
-                NodeJsModuleBridge.fn1 { h -> listener(NodeJsHelpers.toKotlinStringMap(h)) }
+                jsFn1 { h -> listener(NodeJsHelpers.toKotlinStringMap(h)) }
             )
     }
 
-    private inner class NativeHttp2ServerStream(raw: JsAny) : NativeHttp2Stream(raw), KNodeHttp2ServerStream {
+    private inner class NativeHttp2ServerStream(override val rawStream: NodeHttp2StreamExternal) :
+        NativeHttp2Stream(rawStream), KNodeHttp2ServerStream {
         override fun respond(headers: Map<String, String>, endStream: Boolean) {
-            val opts = NodeJsModuleBridge.newObject()
-            NodeJsModuleBridge.setProp(opts, "endStream", NodeJsModuleBridge.fromBoolean(endStream))
-            NodeJsModuleBridge.call2(rawStream, "respond", NodeJsHelpers.toJsStringMap(headers), opts)
+            val opts = newJsObjectAs<NodeHttp2EndStreamOptionsExternal>().apply { this.endStream = endStream }
+            mapNodeError { rawStream.respond(NodeJsHelpers.toJsStringMap(headers), opts) }
         }
 
         override fun pushStream(headers: Map<String, String>): KNodePromise<KNodeHttp2ServerStream> =
-            NodeJsModuleBridge.callbackPromise(
-                invoke = { cb ->
-                    NodeJsModuleBridge.call2(rawStream, "pushStream", NodeJsHelpers.toJsStringMap(headers), cb)
-                },
-                mapper = { NativeHttp2ServerStream(it!!) }
+            jsCallbackPromise(
+                invoke = { cb -> rawStream.pushStream(NodeJsHelpers.toJsStringMap(headers), cb) },
+                mapper = { NativeHttp2ServerStream(castJsAny(it!!)) }
             )
     }
 
-    private inner class NativeHttp2Server(private val raw: JsAny) : KNodeHttp2Server {
+    private inner class NativeHttp2Server(private val raw: NodeHttp2ServerExternal) : KNodeHttp2Server {
         private var disposedFlag = false
 
         override val listening: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "listening")) ?: false
+            get() = raw.listening
 
         override val isDisposed: Boolean
             get() = disposedFlag
 
         override fun listen(options: KNodeNetListenOptions, listeningListener: (() -> Unit)?): KNodeHttp2Server {
-            val opts = NodeJsModuleBridge.newObject()
-            if (options.path != null) {
-                NodeJsModuleBridge.setProp(opts, "path", NodeJsModuleBridge.fromString(options.path!!))
-            } else {
-                NodeJsModuleBridge.setProp(opts, "port", NodeJsModuleBridge.fromInt(options.port))
-                options.host?.let { NodeJsModuleBridge.setProp(opts, "host", NodeJsModuleBridge.fromString(it)) }
+            val opts = newJsObjectAs<NodeNetListenOptionsExternal>().apply {
+                if (options.path != null) {
+                    path = options.path!!
+                } else {
+                    port = options.port
+                    options.host?.let { host = it }
+                }
+                backlog = options.backlog
             }
-            NodeJsModuleBridge.setProp(opts, "backlog", NodeJsModuleBridge.fromInt(options.backlog))
-            if (listeningListener != null) {
-                NodeJsModuleBridge.call2(raw, "listen", opts, NodeJsModuleBridge.fn0(listeningListener))
-            } else {
-                NodeJsModuleBridge.call1(raw, "listen", opts)
+            mapNodeError {
+                if (listeningListener != null) {
+                    raw.listen(opts, jsFn0(listeningListener))
+                } else {
+                    raw.listen(opts)
+                }
             }
             return this
         }
@@ -306,36 +274,32 @@ class NodeJsHttp2Module : KNodeHttp2Module {
         override fun close(): KNodePromise<Unit> {
             disposedFlag = true
             val resolvers = KNodePromise.withResolvers<Unit>(NodeJsHelpers.activeEventLoop())
-            NodeJsModuleBridge.call1(raw, "close", NodeJsModuleBridge.fn0 { resolvers.resolve(Unit) })
+            raw.close(jsFn0 { resolvers.resolve(Unit) })
             return resolvers.promise
         }
 
         override fun address(): KNodeSocketAddress? =
-            NodeJsHelpers.mapSocketAddress(NodeJsModuleBridge.call0(raw, "address"))
+            NodeJsHelpers.mapSocketAddress(raw.address())
 
         override fun onStream(listener: (KNodeHttp2ServerStream, Map<String, String>) -> Unit): KNodeDisposable =
             NodeJsHelpers.emitterListenerDisposable(
                 raw,
                 "stream",
-                NodeJsModuleBridge.fn2 { stream, headers ->
-                    listener(NativeHttp2ServerStream(stream!!), NodeJsHelpers.toKotlinStringMap(headers))
+                jsFn2 { stream, headers ->
+                    listener(NativeHttp2ServerStream(castJsAny(stream!!)), NodeJsHelpers.toKotlinStringMap(headers))
                 }
             )
 
         override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(
-                raw,
-                "error",
-                NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
-            )
+            NodeJsHelpers.emitterListenerDisposable(raw, "error", jsFn1 { err -> listener(mapJsFailure(err)) })
 
         override fun onClose(listener: () -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(raw, "close", NodeJsModuleBridge.fn0(listener))
+            NodeJsHelpers.emitterListenerDisposable(raw, "close", jsFn0(listener))
 
         override fun dispose() {
             if (!disposedFlag) {
                 disposedFlag = true
-                NodeJsModuleBridge.call0(raw, "close")
+                raw.close()
             }
         }
     }

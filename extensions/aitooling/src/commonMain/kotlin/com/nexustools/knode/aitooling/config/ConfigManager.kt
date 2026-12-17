@@ -5,6 +5,7 @@ import com.nexustools.knode.codecs.BinaryValue
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.schema.SchemaJsonCodec
 import com.nexustools.knode.schema.SchemaValueCodec
+import kotlinx.coroutines.CancellationException
 
 /**
  * Loads, validates, merges, and persists [AppConfig] through [AiToolingSettingsSchema],
@@ -32,6 +33,7 @@ class ConfigManager(
         val parsed = try {
             SchemaJsonCodec.parseJsonObject(raw)
         } catch (err: Throwable) {
+            if (err is CancellationException) throw err
             throw KNodeException(
                 message = "Failed to parse aitooling configuration JSON: ${err.message}",
                 cause = err,

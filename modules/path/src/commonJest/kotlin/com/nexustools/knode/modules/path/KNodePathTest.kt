@@ -70,11 +70,11 @@ val knodePathSuite = jestSuite("KNodePath") {
             expect(KNode.isModuleLoaded(KNodeModuleId.PATH)).toBe(true)
         }
 
-        it("selectEngineUsesWin32ForAndroidRobolectricWindowsHostPaths") {
-            expect(KNodePath.selectEngine("win32") { "/ignored" }).toBe(KNodePath.win32)
-            expect(KNodePath.selectEngine("linux") { "C:\\ignored" }).toBe(KNodePath.posix)
-            expect(KNodePath.selectEngine("android") { "/data/user/0/app/files" }).toBe(KNodePath.posix)
-            expect(KNodePath.selectEngine("android") { "C:\\Users\\test\\robolectric\\files" }).toBe(KNodePath.win32)
+        it("selectEngineUsesWin32OnlyForWin32Platform") {
+            expect(KNodePath.selectEngine("win32")).toBe(KNodePath.win32)
+            expect(KNodePath.selectEngine("linux")).toBe(KNodePath.posix)
+            expect(KNodePath.selectEngine("darwin")).toBe(KNodePath.posix)
+            expect(KNodePath.selectEngine("android")).toBe(KNodePath.posix)
         }
     }
 }

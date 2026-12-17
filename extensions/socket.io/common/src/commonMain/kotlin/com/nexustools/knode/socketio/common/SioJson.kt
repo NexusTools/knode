@@ -64,19 +64,17 @@ object SioJson {
         when (value) {
             null -> sb.append("null")
             is Boolean -> sb.append(if (value) "true" else "false")
-            is Byte, is Short, is Int, is Long -> sb.append(value.toString())
-            is Float -> {
-                if (!value.isFinite()) sb.append("null") else sb.append(value.toString())
-            }
-            is Double -> {
-                if (!value.isFinite()) {
+            is Long -> sb.append(value.toString())
+            is Number -> {
+                val d = value.toDouble()
+                if (!d.isFinite()) {
                     sb.append("null")
                 } else {
-                    val asLong = value.toLong()
-                    if (asLong.toDouble() == value && value in -9007199254740991.0..9007199254740991.0) {
+                    val asLong = d.toLong()
+                    if (asLong.toDouble() == d && d in -9007199254740991.0..9007199254740991.0) {
                         sb.append(asLong.toString())
                     } else {
-                        sb.append(value.toString())
+                        sb.append(d.toString())
                     }
                 }
             }

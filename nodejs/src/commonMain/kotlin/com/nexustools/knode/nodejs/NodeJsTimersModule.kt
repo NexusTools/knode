@@ -8,30 +8,25 @@ import com.nexustools.knode.loop.KNodeImmediateHandle
 import com.nexustools.knode.loop.KNodeTimerHandle
 import com.nexustools.knode.promise.KNodePromise
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:timers` and `node:timers/promises`.
  */
 class NodeJsTimersModule : KNodeTimersModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:timers")
-    }
-
-    private val rawPromisesModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:timers/promises")
-    }
-
+    private var cached: NodeTimersExternal? = null
+    private var cachedPromises: NodeTimersPromisesExternal? = null
     private var nextId: Long = 1L
 
+    private inline fun raw(): NodeTimersExternal =
+        cached ?: loadNodeBuiltin<NodeTimersExternal>("node:timers").also { cached = it }
+
+    private inline fun promises(): NodeTimersPromisesExternal =
+        cachedPromises ?: loadNodeBuiltin<NodeTimersPromisesExternal>("node:timers/promises").also { cachedPromises = it }
+
     override fun setTimeout(delayMs: Long, callback: () -> Unit): KNodeTimerHandle {
-        val raw = NodeJsModuleBridge.call2(
-            rawModule,
-            "setTimeout",
-            NodeJsModuleBridge.fn0(callback),
-            NodeJsModuleBridge.fromDouble(delayMs.coerceAtLeast(0L).toDouble())
-        )!!
-        return NativeTimerHandle(nextId++, delayMs.coerceAtLeast(0L), isInterval = false, raw = raw, timersModule = rawModule)
+        val delay = delayMs.coerceAtLeast(0L)
+        val handle = raw().setTimeout(jsFn0(callback), delay.toDouble())
+        return NativeTimerHandle(nextId++, delay, isInterval = false, raw = handle, timersModule = raw())
     }
 
     override fun clearTimeout(handle: KNodeTimerHandle) {
@@ -39,13 +34,9 @@ class NodeJsTimersModule : KNodeTimersModule {
     }
 
     override fun setInterval(intervalMs: Long, callback: () -> Unit): KNodeTimerHandle {
-        val raw = NodeJsModuleBridge.call2(
-            rawModule,
-            "setInterval",
-            NodeJsModuleBridge.fn0(callback),
-            NodeJsModuleBridge.fromDouble(intervalMs.coerceAtLeast(1L).toDouble())
-        )!!
-        return NativeTimerHandle(nextId++, intervalMs.coerceAtLeast(1L), isInterval = true, raw = raw, timersModule = rawModule)
+        val interval = intervalMs.coerceAtLeast(1L)
+        val handle = raw().setInterval(jsFn0(callback), interval.toDouble())
+        return NativeTimerHandle(nextId++, interval, isInterval = true, raw = handle, timersModule = raw())
     }
 
     override fun clearInterval(handle: KNodeTimerHandle) {
@@ -53,8 +44,8 @@ class NodeJsTimersModule : KNodeTimersModule {
     }
 
     override fun setImmediate(callback: () -> Unit): KNodeImmediateHandle {
-        val raw = NodeJsModuleBridge.call1(rawModule, "setImmediate", NodeJsModuleBridge.fn0(callback))!!
-        return NativeImmediateHandle(nextId++, raw, rawModule)
+        val handle = raw().setImmediate(jsFn0(callback))
+        return NativeImmediateHandle(nextId++, handle, raw())
     }
 
     override fun clearImmediate(handle: KNodeImmediateHandle) {
@@ -62,47 +53,27 @@ class NodeJsTimersModule : KNodeTimersModule {
     }
 
     override fun setTimeoutPromise(delayMs: Long, signal: KNodeAbortSignal?): KNodePromise<Unit> {
-        val opts = NodeJsModuleBridge.newObject()
+        val opts = newJsObjectAs<NodeSignalOptionExternal>()
         val (jsSig, disp) = NodeJsHelpers.attachAbortSignal(signal) {}
-        if (jsSig != null) {
-            NodeJsModuleBridge.setProp(opts, "signal", jsSig)
-        }
-        val p = NodeJsModuleBridge.call3(
-            rawPromisesModule,
-            "setTimeout",
-            NodeJsModuleBridge.fromDouble(delayMs.coerceAtLeast(0L).toDouble()),
-            null,
-            opts
-        )!!
-        return NodeJsModuleBridge.promiseToKNodeFinally(
-            rawPromise = p,
-            onFinally = { disp?.dispose() }
-        ) {
-            Unit
-        }
+        if (jsSig != null) opts.signal = jsSig
+        val p = promises().setTimeout(delayMs.coerceAtLeast(0L).toDouble(), null, opts)
+        return jsPromiseToKNodeFinally(rawPromise = p, onFinally = { disp?.dispose() }) { Unit }
     }
 
     override fun setImmediatePromise(signal: KNodeAbortSignal?): KNodePromise<Unit> {
-        val opts = NodeJsModuleBridge.newObject()
+        val opts = newJsObjectAs<NodeSignalOptionExternal>()
         val (jsSig, disp) = NodeJsHelpers.attachAbortSignal(signal) {}
-        if (jsSig != null) {
-            NodeJsModuleBridge.setProp(opts, "signal", jsSig)
-        }
-        val p = NodeJsModuleBridge.call2(rawPromisesModule, "setImmediate", null, opts)!!
-        return NodeJsModuleBridge.promiseToKNodeFinally(
-            rawPromise = p,
-            onFinally = { disp?.dispose() }
-        ) {
-            Unit
-        }
+        if (jsSig != null) opts.signal = jsSig
+        val p = promises().setImmediate(null, opts)
+        return jsPromiseToKNodeFinally(rawPromise = p, onFinally = { disp?.dispose() }) { Unit }
     }
 
     private class NativeTimerHandle(
         override val id: Long,
         override val delayMs: Long,
         override val isInterval: Boolean,
-        private val raw: JsAny,
-        private val timersModule: JsAny
+        private val raw: NodeTimerHandleExternal,
+        private val timersModule: NodeTimersExternal
     ) : KNodeTimerHandle {
         override var isRef: Boolean = true
             private set
@@ -111,34 +82,33 @@ class NodeJsTimersModule : KNodeTimersModule {
 
         override fun ref(): KNodeTimerHandle {
             isRef = true
-            NodeJsModuleBridge.call0(raw, "ref")
+            raw.ref()
             return this
         }
 
         override fun unref(): KNodeTimerHandle {
             isRef = false
-            NodeJsModuleBridge.call0(raw, "unref")
+            raw.unref()
             return this
         }
 
         override fun refresh(): KNodeTimerHandle {
-            NodeJsModuleBridge.call0(raw, "refresh")
+            raw.refresh()
             return this
         }
 
         override fun cancel() {
             if (!isCancelled) {
                 isCancelled = true
-                val fn = if (isInterval) "clearInterval" else "clearTimeout"
-                NodeJsModuleBridge.call1(timersModule, fn, raw)
+                if (isInterval) timersModule.clearInterval(raw) else timersModule.clearTimeout(raw)
             }
         }
     }
 
     private class NativeImmediateHandle(
         override val id: Long,
-        private val raw: JsAny,
-        private val timersModule: JsAny
+        private val raw: NodeTimerHandleExternal,
+        private val timersModule: NodeTimersExternal
     ) : KNodeImmediateHandle {
         override var isRef: Boolean = true
             private set
@@ -147,20 +117,20 @@ class NodeJsTimersModule : KNodeTimersModule {
 
         override fun ref(): KNodeImmediateHandle {
             isRef = true
-            NodeJsModuleBridge.call0(raw, "ref")
+            raw.ref()
             return this
         }
 
         override fun unref(): KNodeImmediateHandle {
             isRef = false
-            NodeJsModuleBridge.call0(raw, "unref")
+            raw.unref()
             return this
         }
 
         override fun cancel() {
             if (!isCancelled) {
                 isCancelled = true
-                NodeJsModuleBridge.call1(timersModule, "clearImmediate", raw)
+                timersModule.clearImmediate(raw)
             }
         }
     }

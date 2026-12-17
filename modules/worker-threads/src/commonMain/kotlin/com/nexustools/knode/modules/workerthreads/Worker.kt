@@ -1,6 +1,7 @@
 package com.nexustools.knode.modules.workerthreads
 
 import com.nexustools.knode.api.KNodeWorker
+import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.events.KNodeEventEmitter
 import com.nexustools.knode.events.KNodeEventListener
 import com.nexustools.knode.exception.KNodeException
@@ -11,6 +12,7 @@ import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeStreamOptions
 import com.nexustools.knode.model.KNodeWorkerOptions
 import com.nexustools.knode.modules.stream.Readable
+import com.nexustools.knode.modules.stream.Writable
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.promise.KNodePromiseResolvers
 import com.nexustools.knode.runtime.KNodePlatformLock
@@ -33,6 +35,8 @@ open class Worker internal constructor(
 
     private val stdoutStream = object : Readable(KNodeStreamOptions(autoDestroy = true)) {}
     private val stderrStream = object : Readable(KNodeStreamOptions(autoDestroy = true)) {}
+    private val workerStdoutSink = createWorkerOutputSink(stdoutStream)
+    private val workerStderrSink = createWorkerOutputSink(stderrStream)
 
     private var threadHandle: WorkerThreadHandle? = null
     private var reffed = true
@@ -165,7 +169,9 @@ open class Worker internal constructor(
             threadId = threadId,
             workerData = options.workerData,
             parentPort = workerPortEnd,
-            workerLoop = workerLoop
+            workerLoop = workerLoop,
+            stdout = workerStdoutSink,
+            stderr = workerStderrSink
         )
         WorkerThreadRuntime.setCurrentContext(ctx)
         try {
@@ -216,8 +222,12 @@ open class Worker internal constructor(
             }
             parentLoop.enqueuePendingCallback {
                 parentPortEnd.close()
-                stdoutStream.push(null)
-                stderrStream.push(null)
+                if (!stdoutStream.isEnded && !stdoutStream.isDisposed) {
+                    stdoutStream.push(null)
+                }
+                if (!stderrStream.isEnded && !stderrStream.isDisposed) {
+                    stderrStream.push(null)
+                }
                 if (workerError != null) {
                     emit("error", workerError)
                 }
@@ -229,4 +239,26 @@ open class Worker internal constructor(
             }
         }
     }
+
+    private fun createWorkerOutputSink(target: Readable): Writable =
+        object : Writable(KNodeStreamOptions(autoDestroy = true)) {
+            override fun writeChunk(chunk: KNodeBuffer): KNodePromise<Unit> {
+                val copy = KNodeBuffer.from(chunk.toByteArray())
+                parentLoop.enqueuePendingCallback {
+                    if (!target.isEnded && !target.isDisposed) {
+                        target.push(copy)
+                    }
+                }
+                return KNodePromise.resolve(Unit, workerLoop)
+            }
+
+            override fun finalWrite(): KNodePromise<Unit> {
+                parentLoop.enqueuePendingCallback {
+                    if (!target.isEnded && !target.isDisposed) {
+                        target.push(null)
+                    }
+                }
+                return KNodePromise.resolve(Unit, workerLoop)
+            }
+        }
 }

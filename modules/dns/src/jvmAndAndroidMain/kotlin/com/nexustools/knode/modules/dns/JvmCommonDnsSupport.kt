@@ -21,7 +21,9 @@ import com.nexustools.knode.system.dns.KNodeDnsSrvRecordData
 import com.nexustools.knode.system.dns.KNodeDnsTxtRecordData
 import com.nexustools.knode.system.dns.KNodeDnsWireCodec
 import com.nexustools.knode.system.io.KNodeIoDispatcher
+import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
@@ -30,10 +32,18 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.UnknownHostException
-import java.util.concurrent.atomic.AtomicInteger
+import java.security.SecureRandom
 
 internal object JvmCommonDnsSupport {
-    private val nextQueryId = AtomicInteger(100)
+    private val secureRandom by lazy { SecureRandom() }
+    private val servicesByPort: Map<Int, String> by lazy { loadSystemServicesByPort() }
+
+    private fun nextRandomQueryId(): Int {
+        while (true) {
+            val id = secureRandom.nextInt(0x10000)
+            if (id != 0) return id
+        }
+    }
 
     fun lookup(hostname: String, options: KNodeDnsLookupOptions): List<KNodeDnsLookupAddress> {
         val raw = try {
@@ -76,7 +86,7 @@ internal object JvmCommonDnsSupport {
         }
         val inet = InetAddress.getByName(address)
         val hostname = inet.canonicalHostName
-        val service = standardServiceName(port) ?: port.toString()
+        val service = servicesByPort[port] ?: port.toString()
         return KNodeDnsServiceInfo(hostname = hostname, service = service)
     }
 
@@ -88,14 +98,30 @@ internal object JvmCommonDnsSupport {
         timeoutMs: Int
     ): List<DnsWireAnswer> {
         val type = KNodeDnsRecordType.valueOf(rrtype.trim().uppercase())
-        val queryId = nextQueryId.incrementAndGet() and 0xFFFF
+        val queryId = nextRandomQueryId()
         val requestBytes = KNodeDnsWireCodec.encodeQuery(queryId, hostname, type, recursionDesired = true)
         val serverInet = InetAddress.getByName(serverHost)
         val endpoint = InetSocketAddress(serverInet, serverPort)
 
         var responsePacket = sendUdpDns(endpoint, requestBytes, timeoutMs)
+        if (responsePacket.id != queryId) {
+            throw KNodeSystemException(
+                "EBADRESP",
+                -3000,
+                "query$rrtype",
+                "query$rrtype DNS transaction ID mismatch (expected $queryId, got ${responsePacket.id})"
+            )
+        }
         if (responsePacket.truncated) {
             responsePacket = sendTcpDns(endpoint, responsePacket, queryId, hostname, type, timeoutMs)
+            if (responsePacket.id != queryId) {
+                throw KNodeSystemException(
+                    "EBADRESP",
+                    -3000,
+                    "query$rrtype",
+                    "query$rrtype DNS transaction ID mismatch (expected $queryId, got ${responsePacket.id})"
+                )
+            }
         }
 
         val rcode = KNodeDnsResponseCode.fromCode(responsePacket.responseCode)
@@ -188,10 +214,10 @@ internal object JvmCommonDnsSupport {
                 sock.getOutputStream().write(framed)
                 sock.getOutputStream().flush()
                 val ins = sock.getInputStream()
-                val hdr = ByteArray(2)
-                if (ins.read(hdr) != 2) return fallback
+                val hdr = readExactly(ins, 2) ?: return fallback
                 val len = ((hdr[0].toInt() and 0xFF) shl 8) or (hdr[1].toInt() and 0xFF)
-                val body = ins.readNBytes(len)
+                if (len <= 0) return fallback
+                val body = readExactly(ins, len) ?: return fallback
                 KNodeDnsWireCodec.decodePacket(body)
             }
         } catch (_: IOException) {
@@ -199,25 +225,47 @@ internal object JvmCommonDnsSupport {
         }
     }
 
+    private fun readExactly(ins: InputStream, length: Int): ByteArray? {
+        val buf = ByteArray(length)
+        var off = 0
+        while (off < length) {
+            val n = ins.read(buf, off, length - off)
+            if (n <= 0) return null
+            off += n
+        }
+        return buf
+    }
+
     fun <T> submitAsync(work: () -> T): KNodePromise<T> =
         KNodeIoDispatcher.shared.submit(KNodeEventLoop.current(), work)
 
-    private fun standardServiceName(port: Int): String? = when (port) {
-        21 -> "ftp"
-        22 -> "ssh"
-        25 -> "smtp"
-        53 -> "domain"
-        80 -> "http"
-        110 -> "pop3"
-        143 -> "imap"
-        443 -> "https"
-        587 -> "submission"
-        993 -> "imaps"
-        995 -> "pop3s"
-        3306 -> "mysql"
-        5432 -> "postgresql"
-        6379 -> "redis"
-        8080 -> "http-alt"
-        else -> null
+    private fun loadSystemServicesByPort(): Map<Int, String> {
+        val candidates = buildList {
+            add(File("/etc/services"))
+            System.getenv("SystemRoot")?.takeIf { it.isNotBlank() }?.let { root ->
+                add(File(root, "System32\\drivers\\etc\\services"))
+            }
+        }
+        val file = candidates.firstOrNull { it.isFile && it.canRead() } ?: return emptyMap()
+        val map = LinkedHashMap<Int, String>()
+        try {
+            file.forEachLine { rawLine ->
+                val line = rawLine.substringBefore('#').trim()
+                if (line.isEmpty()) return@forEachLine
+                val parts = line.split(Regex("\\s+"))
+                if (parts.size < 2) return@forEachLine
+                val name = parts[0]
+                val slash = parts[1].indexOf('/')
+                if (slash <= 0) return@forEachLine
+                val port = parts[1].substring(0, slash).toIntOrNull() ?: return@forEachLine
+                val proto = parts[1].substring(slash + 1).lowercase()
+                if (proto == "tcp" || !map.containsKey(port)) {
+                    map[port] = name
+                }
+            }
+        } catch (_: IOException) {
+            return map
+        }
+        return map
     }
 }

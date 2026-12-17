@@ -3,15 +3,19 @@
 package com.nexustools.knode.desktop.windows
 
 import com.nexustools.knode.exception.KNodeException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.runtime.KNodeMemoryUsage
 import com.nexustools.knode.runtime.KNodeProcessBackend
+import com.nexustools.knode.runtime.KNodeSignalSupport
+import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.COpaquePointer
+import kotlinx.cinterop.COpaquePointerVar
 import kotlinx.cinterop.CPointer
+import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.UIntVar
-import kotlinx.cinterop.ULongVar
 import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
@@ -22,10 +26,14 @@ import kotlinx.cinterop.plus
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.set
+import kotlinx.cinterop.sizeOf
 import kotlinx.cinterop.toKString
 import kotlinx.cinterop.value
 import platform.posix.abort as posixAbort
 import platform.windows.CloseHandle
+import platform.windows.ERROR_ENVVAR_NOT_FOUND
+import platform.windows.ERROR_FILE_NOT_FOUND
+import platform.windows.ERROR_INVALID_PARAMETER
 import platform.windows.ExitProcess
 import platform.windows.FreeEnvironmentStringsW
 import platform.windows.GetCommandLineW
@@ -39,7 +47,9 @@ import platform.windows.GetModuleFileNameW
 import platform.windows.GetModuleHandleW
 import platform.windows.GetProcAddress
 import platform.windows.LARGE_INTEGER
+import platform.windows.LPWSTRVar
 import platform.windows.LoadLibraryW
+import platform.windows.LocalFree
 import platform.windows.OpenProcess
 import platform.windows.PROCESS_QUERY_LIMITED_INFORMATION
 import platform.windows.PROCESS_TERMINATE
@@ -70,7 +80,7 @@ open class Win32ProcessBackend : KNodeProcessBackend {
         }
     }
 
-    private val getProcessMemoryInfoFn: CPointer<CFunction<(COpaquePointer?, CPointer<ULongVar>, UInt) -> Int>>? by lazy {
+    private val getProcessMemoryInfoFn: CPointer<CFunction<(COpaquePointer?, CPointer<ByteVar>, UInt) -> Int>>? by lazy {
         val kernel32 = GetModuleHandleW("kernel32.dll")
         val k32Sym = kernel32?.let { GetProcAddress(it, "K32GetProcessMemoryInfo") }
         val sym = k32Sym ?: run {
@@ -80,9 +90,14 @@ open class Win32ProcessBackend : KNodeProcessBackend {
         sym?.reinterpret()
     }
 
-    private val ntQueryInformationProcessFn: CPointer<CFunction<(COpaquePointer?, Int, CPointer<ULongVar>, UInt, CPointer<UIntVar>?) -> Int>>? by lazy {
+    private val ntQueryInformationProcessFn: CPointer<CFunction<(COpaquePointer?, Int, CPointer<ByteVar>, UInt, CPointer<UIntVar>?) -> Int>>? by lazy {
         val ntdll = GetModuleHandleW("ntdll.dll") ?: LoadLibraryW("ntdll.dll")
         ntdll?.let { GetProcAddress(it, "NtQueryInformationProcess") }?.reinterpret()
+    }
+
+    private val commandLineToArgvWFn: CPointer<CFunction<(CPointer<UShortVar>?, CPointer<IntVar>?) -> CPointer<LPWSTRVar>?>>? by lazy {
+        val shell32 = GetModuleHandleW("shell32.dll") ?: LoadLibraryW("shell32.dll")
+        shell32?.let { GetProcAddress(it, "CommandLineToArgvW") }?.reinterpret()
     }
 
     override val pid: Int
@@ -102,8 +117,17 @@ open class Win32ProcessBackend : KNodeProcessBackend {
         }
 
     override val argv: List<String> by lazy {
-        val raw = GetCommandLineW()?.toKString().orEmpty()
-        parseWindowsCommandLine(raw)
+        val cmdLinePtr = GetCommandLineW() ?: return@lazy emptyList()
+        val toArgvFn = commandLineToArgvWFn ?: return@lazy emptyList()
+        memScoped {
+            val argc = alloc<IntVar>()
+            val argvPtr = toArgvFn(cmdLinePtr, argc.ptr) ?: return@memScoped emptyList()
+            try {
+                List(argc.value.coerceAtLeast(0)) { i -> argvPtr[i]?.toKString().orEmpty() }
+            } finally {
+                LocalFree(argvPtr)
+            }
+        }
     }
 
     override val execPath: String
@@ -142,7 +166,7 @@ open class Win32ProcessBackend : KNodeProcessBackend {
 
     override fun chdir(directory: String) {
         if (directory.isBlank()) {
-            throw Win32ErrorTranslator.toSystemException("chdir", 2u, path = directory)
+            throw Win32ErrorTranslator.toSystemException("chdir", ERROR_FILE_NOT_FOUND.toUInt(), path = directory)
         }
         if (SetCurrentDirectoryW(directory) == 0) {
             throw Win32ErrorTranslator.toSystemException("chdir", path = directory)
@@ -178,7 +202,7 @@ open class Win32ProcessBackend : KNodeProcessBackend {
         val needed = GetEnvironmentVariableW(name, probe, 1u)
         if (needed == 0u) {
             val err = GetLastError()
-            if (err == 203u) return@memScoped null
+            if (err == ERROR_ENVVAR_NOT_FOUND.toUInt()) return@memScoped null
             return@memScoped ""
         }
         val cap = needed.toInt() + 1
@@ -196,7 +220,7 @@ open class Win32ProcessBackend : KNodeProcessBackend {
     override fun unsetEnv(name: String) {
         if (SetEnvironmentVariableW(name, null) == 0) {
             val err = GetLastError()
-            if (err != 203u) {
+            if (err != ERROR_ENVVAR_NOT_FOUND.toUInt()) {
                 throw Win32ErrorTranslator.toSystemException("unsetenv", err)
             }
         }
@@ -206,18 +230,27 @@ open class Win32ProcessBackend : KNodeProcessBackend {
         val fn = getProcessMemoryInfoFn
             ?: throw Win32ErrorTranslator.toSystemException("GetProcessMemoryInfo")
         return memScoped {
-            // PROCESS_MEMORY_COUNTERS_EX on x64 is 80 bytes (10 x 64-bit slots):
-            // [0] cb+PageFaultCount, [2] WorkingSetSize, [7] PagefileUsage, [9] PrivateUsage
-            val counters = allocArray<ULongVar>(10)
-            for (i in 0 until 10) counters[i] = 0uL
-            counters[0] = 80uL
-            val ok = fn(GetCurrentProcess(), counters, 80u)
+            // PROCESS_MEMORY_COUNTERS_EX: DWORD cb (4), DWORD PageFaultCount (4), then 8 SIZE_T fields
+            val ptrBytes = sizeOf<COpaquePointerVar>().toInt()
+            val structSize = 8 + 8 * ptrBytes
+            val raw = allocArray<ByteVar>(structSize)
+            for (i in 0 until structSize) raw[i] = 0
+            raw.reinterpret<UIntVar>()[0] = structSize.toUInt()
+            val ok = fn(GetCurrentProcess(), raw, structSize.toUInt())
             if (ok == 0) {
                 throw Win32ErrorTranslator.toSystemException("GetProcessMemoryInfo")
             }
-            val rss = counters[2].toLong()
-            val pagefile = counters[7].toLong()
-            val privateUsage = counters[9].toLong()
+            fun readSizeT(fieldIndex: Int): Long {
+                val byteOffset = 8 + fieldIndex * ptrBytes
+                return if (ptrBytes == 8) {
+                    (raw + byteOffset)!!.reinterpret<kotlinx.cinterop.ULongVar>()[0].toLong()
+                } else {
+                    (raw + byteOffset)!!.reinterpret<UIntVar>()[0].toLong()
+                }
+            }
+            val rss = readSizeT(1) // WorkingSetSize
+            val pagefile = readSizeT(6) // PagefileUsage
+            val privateUsage = readSizeT(7) // PrivateUsage
             val heapEstimate = if (privateUsage > 0L) privateUsage else pagefile
             KNodeMemoryUsage(
                 rss = rss,
@@ -249,19 +282,25 @@ open class Win32ProcessBackend : KNodeProcessBackend {
     }
 
     override fun kill(pid: Int, signal: String): Boolean {
+        val sigNum = KNodeSignalSupport.parsePosixSignalNumber(signal)
         if (pid <= 0) {
-            throw Win32ErrorTranslator.toSystemException("kill", 87u)
+            throw Win32ErrorTranslator.toSystemException("kill", ERROR_INVALID_PARAMETER.toUInt())
         }
-        val norm = signal.trim().uppercase()
-        if (norm == "" || norm == "0") {
+        if (sigNum == 0) {
             val hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION.toUInt(), 0, pid.toUInt())
             if (hProc == null) {
                 val err = GetLastError()
-                if (err == 87u) return false
+                if (err == ERROR_INVALID_PARAMETER.toUInt()) return false
                 throw Win32ErrorTranslator.toSystemException("kill", err)
             }
             CloseHandle(hProc)
             return true
+        }
+        if (sigNum !in setOf(1, 2, 3, 6, 9, 15)) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "process.kill($pid, $signal)",
+                message = "POSIX signal '$signal' ($sigNum) is not supported on Win32"
+            )
         }
         val hProc = OpenProcess(PROCESS_TERMINATE.toUInt(), 0, pid.toUInt())
             ?: throw Win32ErrorTranslator.toSystemException("kill")
@@ -278,39 +317,20 @@ open class Win32ProcessBackend : KNodeProcessBackend {
     private fun queryParentPid(): Int {
         val fn = ntQueryInformationProcessFn ?: return 0
         return memScoped {
-            // PROCESS_BASIC_INFORMATION on 64-bit Windows is 48 bytes (6 x 64-bit slots):
-            // slot 5 (offset 40) = InheritedFromUniqueProcessId
-            val pbi = allocArray<ULongVar>(6)
-            for (i in 0 until 6) pbi[i] = 0uL
+            // PROCESS_BASIC_INFORMATION: 6 pointer-sized fields; slot 5 is InheritedFromUniqueProcessId
+            val ptrBytes = sizeOf<COpaquePointerVar>().toInt()
+            val pbiSize = 6 * ptrBytes
+            val raw = allocArray<ByteVar>(pbiSize)
+            for (i in 0 until pbiSize) raw[i] = 0
             val retLen = alloc<UIntVar>()
-            val status = fn(GetCurrentProcess(), 0, pbi, 48u, retLen.ptr)
-            if (status >= 0) pbi[5].toInt() else 0
-        }
-    }
-
-    private fun parseWindowsCommandLine(cmdLine: String): List<String> {
-        if (cmdLine.isBlank()) return emptyList()
-        val tokens = ArrayList<String>()
-        val current = StringBuilder()
-        var inQuotes = false
-        var i = 0
-        while (i < cmdLine.length) {
-            val ch = cmdLine[i]
-            when {
-                ch == '"' -> inQuotes = !inQuotes
-                (ch == ' ' || ch == '\t') && !inQuotes -> {
-                    if (current.isNotEmpty()) {
-                        tokens.add(current.toString())
-                        current.clear()
-                    }
-                }
-                else -> current.append(ch)
+            val status = fn(GetCurrentProcess(), 0, raw, pbiSize.toUInt(), retLen.ptr)
+            if (status < 0) {
+                0
+            } else if (ptrBytes == 8) {
+                (raw + 5 * ptrBytes)!!.reinterpret<kotlinx.cinterop.ULongVar>()[0].toInt()
+            } else {
+                (raw + 5 * ptrBytes)!!.reinterpret<UIntVar>()[0].toInt()
             }
-            i++
         }
-        if (current.isNotEmpty()) {
-            tokens.add(current.toString())
-        }
-        return tokens
     }
 }

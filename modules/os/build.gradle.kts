@@ -36,18 +36,48 @@ kotlin {
         }
     }
 
-    iosArm64()
-    iosSimulatorArm64()
-
-    macosArm64()
+    listOf(
+        iosArm64(),
+        iosSimulatorArm64(),
+        macosArm64()
+    ).forEach { appleTarget ->
+        appleTarget.compilations.getByName("main") {
+            cinterops {
+                create("appleos") {
+                    defFile(project.file("src/nativeInterop/cinterop/appleos.def"))
+                    packageName("com.nexustools.knode.modules.os.appleos")
+                }
+            }
+        }
+    }
 
     mingwX64 {
+        compilations.getByName("main") {
+            cinterops {
+                create("win32os") {
+                    defFile(project.file("src/nativeInterop/cinterop/win32os.def"))
+                    packageName("com.nexustools.knode.modules.os.win32os")
+                    includeDirs("src/nativeInterop/cinterop")
+                }
+            }
+        }
         binaries.all {
             linkerOpts("-lws2_32", "-liphlpapi", "-ladvapi32", "-luserenv")
         }
     }
-    linuxX64()
-    linuxArm64()
+    listOf(
+        linuxX64(),
+        linuxArm64()
+    ).forEach { linuxTarget ->
+        linuxTarget.compilations.getByName("main") {
+            cinterops {
+                create("linuxos") {
+                    defFile(project.file("src/nativeInterop/cinterop/linuxos.def"))
+                    packageName("com.nexustools.knode.modules.os.linuxos")
+                }
+            }
+        }
+    }
 
     js {
         browser()

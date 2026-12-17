@@ -1,6 +1,7 @@
 package com.nexustools.knode.jest.gradle
 
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.DirectoryProperty
@@ -173,10 +174,11 @@ abstract class KJestCustomAndroidCompileTask : DefaultTask() {
             if (pluginCfg != null) {
                 return pluginCfg
             }
-            val kotlinVersion = runCatching { project.getKotlinPluginVersion() }
-                .getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?: "2.5.0"
+            val kotlinVersion = try {
+                project.getKotlinPluginVersion().takeIf { it.isNotBlank() }
+            } catch (err: IllegalStateException) {
+                throw GradleException("Unable to determine Kotlin plugin version for Android kjest compilation: ${err.message}", err)
+            } ?: throw GradleException("Unable to determine Kotlin plugin version for Android kjest compilation (blank version).")
             val dep = project.dependencies.create("org.jetbrains.kotlin:kotlin-compiler-embeddable:$kotlinVersion")
             return project.configurations.detachedConfiguration(dep).apply {
                 isTransitive = true

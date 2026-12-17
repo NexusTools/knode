@@ -19,6 +19,9 @@ open class Transform(
     override fun flushTransform(): KNodePromise<KNodeBuffer?> =
         KNodePromise.resolve(null, KNodeEventLoop.current())
 
+    override fun fail(error: Throwable): KNodeTransform =
+        destroyStream(error) as Transform
+
     override fun writeChunk(chunk: KNodeBuffer): KNodePromise<Unit> =
         transform(chunk).then { transformed ->
             if (transformed != null && transformed.length > 0) {

@@ -5,10 +5,13 @@ import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.jest.dsl.expect
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 import java.io.File
 import java.nio.file.Files
+import kotlin.concurrent.thread
 import kotlin.random.Random
+import kotlin.time.TimeSource
 
 @JestSuite
 val jvmIpcTransportSuite = jestSuite("JvmIpcTransport") {
@@ -111,6 +114,55 @@ val jvmIpcTransportSuite = jestSuite("JvmIpcTransport") {
             } finally {
                 consumer.close()
                 producer.close()
+            }
+        }
+
+        it("unblocks infinite receivePacket on close from another thread and closes idle AF_UNIX accept cleanly") {
+            val baseDir = Files.createTempDirectory("knode-jvm-unblock").toFile()
+            val driver = PlatformIpcServerDriver()
+            val serverConnDeferred = CompletableDeferred<IpcConnection>()
+            try {
+                expect(
+                    driver.startWithTransport(
+                        transportKind = IpcChannelAddress.TRANSPORT_UNIX_SOCKET,
+                        channelName = "jvm-unix-unblock-${System.nanoTime()}",
+                        runtimeDir = baseDir.absolutePath
+                    ) { conn ->
+                        serverConnDeferred.complete(conn)
+                    }
+                ).toBe(true)
+
+                val addr = driver.address
+                expect(addr).toBeNotNull()
+                val client = IpcClient.connectAsync(addr!!, timeoutMs = 4_000)
+                expect(client).toBeNotNull()
+                val conn = client!!
+                val serverConn = withTimeout(2_000L) { serverConnDeferred.await() }
+                try {
+                    val readerDone = CompletableDeferred<IpcPacket?>()
+                    val readerThread = thread(isDaemon = true, name = "knode-jvm-ipc-unblock-reader") {
+                        readerDone.complete(conn.receivePacket(timeoutMs = -1))
+                    }
+                    delay(40L)
+                    val closeMark = TimeSource.Monotonic.markNow()
+                    conn.close()
+                    val received = withTimeout(2_000L) { readerDone.await() }
+                    expect(received).toBeNull()
+                    expect(closeMark.elapsedNow().inWholeMilliseconds).toBeLessThan(1_000L)
+                    readerThread.join(2_000L)
+                    expect(readerThread.isAlive).toBe(false)
+                } finally {
+                    serverConn.close()
+                    conn.close()
+                }
+
+                val serverCloseMark = TimeSource.Monotonic.markNow()
+                driver.closePromise().await()
+                expect(serverCloseMark.elapsedNow().inWholeMilliseconds).toBeLessThan(1_000L)
+                expect(driver.isRunning).toBe(false)
+            } finally {
+                driver.close()
+                baseDir.deleteRecursively()
             }
         }
     }

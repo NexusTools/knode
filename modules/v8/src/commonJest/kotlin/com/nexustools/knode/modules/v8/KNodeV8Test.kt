@@ -12,6 +12,7 @@ import com.nexustools.knode.runtime.KNodeModuleRegistry
 val knodeV8Suite = jestSuite("KNodeV8") {
     afterEach {
         KNodeV8.clearCoverageHook()
+        KNodeV8.clearFlagsHook()
         KNodeModuleRegistry.clear()
     }
 
@@ -48,10 +49,20 @@ val knodeV8Suite = jestSuite("KNodeV8") {
             expect(KNodeV8.getHeapSpaceStatistics().isNotEmpty()).toBe(true)
             expect(KNodeV8.cachedDataVersionTag()).not.toBe(0)
 
+            val receivedFlags = mutableListOf<String>()
+            KNodeV8.registerFlagsHook(object : KNodeV8FlagsHook {
+                override fun setFlagsFromString(flags: String) {
+                    receivedFlags.add(flags)
+                }
+            })
             KNodeV8.setFlagsFromString("--max-old-space-size=1024 --expose-gc")
             expect(KNodeV8.getFlags()).toContain("--expose-gc")
+            expect(receivedFlags).toEqual(listOf("--max-old-space-size=1024 --expose-gc"))
             expect {
                 KNodeV8.setFlagsFromString("invalid_flag")
+            }.toThrow(KNodeException::class)
+            expect {
+                KNodeV8.setFlagsFromString("--max-old-space-size=notanumber")
             }.toThrow(KNodeException::class)
 
             KNodeModuleRegistry.registerProvider(KNodeV8ModuleProvider)

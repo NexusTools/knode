@@ -1,10 +1,14 @@
 package com.nexustools.knode.ipc
 
+import com.nexustools.knode.api.KNodeFsModule
+import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.codecs.BinaryValue
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.jest.dsl.expect
+import com.nexustools.knode.runtime.KNodeModuleId
+import com.nexustools.knode.runtime.KNodeModuleRegistry
 
 @JestSuite
 val nodeJsIpcSuite = jestSuite("NodeJsIpc") {
@@ -66,6 +70,26 @@ val nodeJsIpcSuite = jestSuite("NodeJsIpc") {
             } finally {
                 client?.closeAsync()
                 server.closeAsync()
+            }
+
+            val fs = KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) as? KNodeFsModule
+            if (fs != null && IpcChannelAddress.resolveDesktopEndpoint("probe", "/tmp").transportKind == IpcChannelAddress.TRANSPORT_UNIX_SOCKET) {
+                val blockingFile = "/tmp/knode-ipc-not-a-dir-${kotlin.random.Random.nextInt(100_000, 999_999)}"
+                fs.writeFileSync(blockingFile, KNodeBuffer.from("not-a-dir"))
+                try {
+                    val badServer = IpcServer()
+                    var dirFailedWithIpc = false
+                    try {
+                        badServer.bindAsync(channelName = "bad-dir", runtimeDir = blockingFile) {}
+                    } catch (_: IpcException) {
+                        dirFailedWithIpc = true
+                    } finally {
+                        badServer.closeAsync()
+                    }
+                    expect(dirFailedWithIpc).toBe(true)
+                } finally {
+                    fs.unlinkSync(blockingFile)
+                }
             }
         }
     }

@@ -26,7 +26,7 @@ class BluetoothManager(
         get() = currentProvider().isSupported
 
     fun currentProvider(): BluetoothProvider = lock.withLock {
-        providerOverride ?: defaultProvider ?: BluetoothProviderFactory.createProvider().also {
+        providerOverride ?: defaultProvider ?: createPlatformBluetoothProvider().also {
             wireProviderListeners(it)
             defaultProvider = it
         }

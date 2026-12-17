@@ -16,20 +16,38 @@ object StunCodec {
     const val TRANSACTION_ID_SIZE: Int = 12
 
     const val TYPE_BINDING_REQUEST: Int = 0x0001
+    const val TYPE_ALLOCATE_REQUEST: Int = 0x0003
+    const val TYPE_REFRESH_REQUEST: Int = 0x0004
+    const val TYPE_CREATE_PERMISSION_REQUEST: Int = 0x0008
     const val TYPE_BINDING_INDICATION: Int = 0x0011
+    const val TYPE_SEND_INDICATION: Int = 0x0016
+    const val TYPE_DATA_INDICATION: Int = 0x0017
     const val TYPE_BINDING_RESPONSE: Int = 0x0101
+    const val TYPE_ALLOCATE_RESPONSE: Int = 0x0103
+    const val TYPE_REFRESH_RESPONSE: Int = 0x0104
+    const val TYPE_CREATE_PERMISSION_RESPONSE: Int = 0x0108
     const val TYPE_BINDING_ERROR_RESPONSE: Int = 0x0111
+    const val TYPE_ALLOCATE_ERROR_RESPONSE: Int = 0x0113
+    const val TYPE_CREATE_PERMISSION_ERROR_RESPONSE: Int = 0x0118
 
     const val ATTR_MAPPED_ADDRESS: Int = 0x0001
     const val ATTR_USERNAME: Int = 0x0006
     const val ATTR_MESSAGE_INTEGRITY: Int = 0x0008
     const val ATTR_ERROR_CODE: Int = 0x0009
+    const val ATTR_LIFETIME: Int = 0x000D
+    const val ATTR_XOR_PEER_ADDRESS: Int = 0x0012
+    const val ATTR_DATA: Int = 0x0013
+    const val ATTR_REALM: Int = 0x0014
+    const val ATTR_NONCE: Int = 0x0015
+    const val ATTR_XOR_RELAYED_ADDRESS: Int = 0x0016
+    const val ATTR_REQUESTED_TRANSPORT: Int = 0x0019
     const val ATTR_XOR_MAPPED_ADDRESS: Int = 0x0020
     const val ATTR_PRIORITY: Int = 0x0024
     const val ATTR_USE_CANDIDATE: Int = 0x0025
     const val ATTR_FINGERPRINT: Int = 0x8028
     const val ATTR_ICE_CONTROLLED: Int = 0x8029
     const val ATTR_ICE_CONTROLLING: Int = 0x802A
+    const val TRANSPORT_UDP: Int = 17
 
     private val MAGIC_BYTES = byteArrayOf(0x21, 0x12, 0xA4.toByte(), 0x42)
 
@@ -112,6 +130,190 @@ object StunCodec {
         )
     }
 
+    fun computeLongTermKey(username: String, realm: String, password: String): ByteArray =
+        KNodeCrypto.createHash("md5")
+            .update(KNodeBuffer.from("$username:$realm:$password".encodeToByteArray()))
+            .digest()
+            .toByteArray()
+
+    fun buildAllocateRequest(
+        transactionId: ByteArray = generateTransactionId(),
+        requestedTransport: Int = TRANSPORT_UDP,
+        username: String? = null,
+        realm: String? = null,
+        nonce: String? = null,
+        integrityKey: ByteArray? = null,
+        includeFingerprint: Boolean = false
+    ): ByteArray {
+        require(transactionId.size == TRANSACTION_ID_SIZE) {
+            "STUN transactionId must be $TRANSACTION_ID_SIZE bytes"
+        }
+        val attrs = ArrayList<Pair<Int, ByteArray>>()
+        attrs.add(ATTR_REQUESTED_TRANSPORT to byteArrayOf(requestedTransport.toByte(), 0, 0, 0))
+        appendLongTermAuthAttrs(attrs, username, realm, nonce)
+        return encodeMessage(
+            messageType = TYPE_ALLOCATE_REQUEST,
+            transactionId = transactionId,
+            attributes = attrs,
+            integrityKey = integrityKey,
+            includeFingerprint = includeFingerprint
+        )
+    }
+
+    fun buildAllocateResponse(
+        transactionId: ByteArray,
+        xorRelayedAddress: StunXorAddress,
+        xorMappedAddress: StunXorAddress? = null,
+        lifetimeSeconds: Long = 600L,
+        integrityKey: ByteArray? = null,
+        includeFingerprint: Boolean = false
+    ): ByteArray {
+        require(transactionId.size == TRANSACTION_ID_SIZE) {
+            "STUN transactionId must be $TRANSACTION_ID_SIZE bytes"
+        }
+        val attrs = ArrayList<Pair<Int, ByteArray>>()
+        attrs.add(ATTR_XOR_RELAYED_ADDRESS to encodeXorMappedAddress(xorRelayedAddress, transactionId))
+        if (xorMappedAddress != null) {
+            attrs.add(ATTR_XOR_MAPPED_ADDRESS to encodeXorMappedAddress(xorMappedAddress, transactionId))
+        }
+        attrs.add(ATTR_LIFETIME to uInt32Be(lifetimeSeconds))
+        return encodeMessage(
+            messageType = TYPE_ALLOCATE_RESPONSE,
+            transactionId = transactionId,
+            attributes = attrs,
+            integrityKey = integrityKey,
+            includeFingerprint = includeFingerprint
+        )
+    }
+
+    fun buildTurnErrorResponse(
+        messageType: Int,
+        transactionId: ByteArray,
+        errorCode: Int,
+        reasonPhrase: String,
+        realm: String? = null,
+        nonce: String? = null,
+        integrityKey: ByteArray? = null,
+        includeFingerprint: Boolean = false
+    ): ByteArray {
+        require(transactionId.size == TRANSACTION_ID_SIZE) {
+            "STUN transactionId must be $TRANSACTION_ID_SIZE bytes"
+        }
+        val reasonBytes = reasonPhrase.encodeToByteArray()
+        val errPayload = ByteArray(4 + reasonBytes.size)
+        errPayload[2] = ((errorCode / 100) and 0x07).toByte()
+        errPayload[3] = (errorCode % 100).toByte()
+        reasonBytes.copyInto(errPayload, 4)
+        val attrs = ArrayList<Pair<Int, ByteArray>>()
+        attrs.add(ATTR_ERROR_CODE to errPayload)
+        if (realm != null) attrs.add(ATTR_REALM to realm.encodeToByteArray())
+        if (nonce != null) attrs.add(ATTR_NONCE to nonce.encodeToByteArray())
+        return encodeMessage(
+            messageType = messageType,
+            transactionId = transactionId,
+            attributes = attrs,
+            integrityKey = integrityKey,
+            includeFingerprint = includeFingerprint
+        )
+    }
+
+    fun buildCreatePermissionRequest(
+        transactionId: ByteArray = generateTransactionId(),
+        peerAddresses: List<StunXorAddress>,
+        username: String? = null,
+        realm: String? = null,
+        nonce: String? = null,
+        integrityKey: ByteArray? = null,
+        includeFingerprint: Boolean = false
+    ): ByteArray {
+        require(transactionId.size == TRANSACTION_ID_SIZE) {
+            "STUN transactionId must be $TRANSACTION_ID_SIZE bytes"
+        }
+        val attrs = ArrayList<Pair<Int, ByteArray>>()
+        for (peer in peerAddresses) {
+            attrs.add(ATTR_XOR_PEER_ADDRESS to encodeXorMappedAddress(peer, transactionId))
+        }
+        appendLongTermAuthAttrs(attrs, username, realm, nonce)
+        return encodeMessage(
+            messageType = TYPE_CREATE_PERMISSION_REQUEST,
+            transactionId = transactionId,
+            attributes = attrs,
+            integrityKey = integrityKey,
+            includeFingerprint = includeFingerprint
+        )
+    }
+
+    fun buildCreatePermissionResponse(
+        transactionId: ByteArray,
+        integrityKey: ByteArray? = null,
+        includeFingerprint: Boolean = false
+    ): ByteArray {
+        require(transactionId.size == TRANSACTION_ID_SIZE) {
+            "STUN transactionId must be $TRANSACTION_ID_SIZE bytes"
+        }
+        return encodeMessage(
+            messageType = TYPE_CREATE_PERMISSION_RESPONSE,
+            transactionId = transactionId,
+            attributes = emptyList(),
+            integrityKey = integrityKey,
+            includeFingerprint = includeFingerprint
+        )
+    }
+
+    fun buildSendIndication(
+        peerAddress: StunXorAddress,
+        data: ByteArray,
+        transactionId: ByteArray = generateTransactionId()
+    ): ByteArray = buildTurnRelayIndication(
+        messageType = TYPE_SEND_INDICATION,
+        peerAddress = peerAddress,
+        data = data,
+        transactionId = transactionId
+    )
+
+    fun buildDataIndication(
+        peerAddress: StunXorAddress,
+        data: ByteArray,
+        transactionId: ByteArray = generateTransactionId()
+    ): ByteArray = buildTurnRelayIndication(
+        messageType = TYPE_DATA_INDICATION,
+        peerAddress = peerAddress,
+        data = data,
+        transactionId = transactionId
+    )
+
+    private fun buildTurnRelayIndication(
+        messageType: Int,
+        peerAddress: StunXorAddress,
+        data: ByteArray,
+        transactionId: ByteArray
+    ): ByteArray {
+        require(transactionId.size == TRANSACTION_ID_SIZE) {
+            "STUN transactionId must be $TRANSACTION_ID_SIZE bytes"
+        }
+        return encodeMessage(
+            messageType = messageType,
+            transactionId = transactionId,
+            attributes = listOf(
+                ATTR_XOR_PEER_ADDRESS to encodeXorMappedAddress(peerAddress, transactionId),
+                ATTR_DATA to data
+            ),
+            integrityKey = null,
+            includeFingerprint = false
+        )
+    }
+
+    private fun appendLongTermAuthAttrs(
+        attrs: MutableList<Pair<Int, ByteArray>>,
+        username: String?,
+        realm: String?,
+        nonce: String?
+    ) {
+        if (username != null) attrs.add(ATTR_USERNAME to username.encodeToByteArray())
+        if (realm != null) attrs.add(ATTR_REALM to realm.encodeToByteArray())
+        if (nonce != null) attrs.add(ATTR_NONCE to nonce.encodeToByteArray())
+    }
+
     fun buildBindingErrorResponse(
         transactionId: ByteArray,
         errorCode: Int,
@@ -146,6 +348,13 @@ object StunCodec {
         var username: String? = null
         var xorMapped: StunXorAddress? = null
         var mapped: StunXorAddress? = null
+        var xorRelayed: StunXorAddress? = null
+        val xorPeers = ArrayList<StunXorAddress>()
+        var realm: String? = null
+        var nonce: String? = null
+        var lifetimeSeconds: Long? = null
+        var requestedTransport: Int? = null
+        var turnData: ByteArray? = null
         var priority: Long? = null
         var useCandidate = false
         var iceControlling: ULong? = null
@@ -175,8 +384,31 @@ object StunCodec {
                 ATTR_XOR_MAPPED_ADDRESS -> {
                     xorMapped = decodeMappedAddress(data, valStart, attrLen, xorWithTx = true, txId = txId)
                 }
+                ATTR_XOR_RELAYED_ADDRESS -> {
+                    xorRelayed = decodeMappedAddress(data, valStart, attrLen, xorWithTx = true, txId = txId)
+                }
+                ATTR_XOR_PEER_ADDRESS -> {
+                    decodeMappedAddress(data, valStart, attrLen, xorWithTx = true, txId = txId)?.let {
+                        xorPeers.add(it)
+                    }
+                }
                 ATTR_USERNAME -> {
                     username = data.copyOfRange(valStart, valEnd).decodeToString()
+                }
+                ATTR_REALM -> {
+                    realm = data.copyOfRange(valStart, valEnd).decodeToString()
+                }
+                ATTR_NONCE -> {
+                    nonce = data.copyOfRange(valStart, valEnd).decodeToString()
+                }
+                ATTR_LIFETIME -> if (attrLen >= 4) {
+                    lifetimeSeconds = readUInt32Be(data, valStart)
+                }
+                ATTR_REQUESTED_TRANSPORT -> if (attrLen >= 1) {
+                    requestedTransport = data[valStart].toInt() and 0xFF
+                }
+                ATTR_DATA -> {
+                    turnData = data.copyOfRange(valStart, valEnd)
                 }
                 ATTR_PRIORITY -> if (attrLen >= 4) {
                     priority = readUInt32Be(data, valStart)
@@ -221,6 +453,14 @@ object StunCodec {
             username = username,
             xorMappedAddress = xorMapped,
             mappedAddress = mapped,
+            xorRelayedAddress = xorRelayed,
+            xorPeerAddress = xorPeers.firstOrNull(),
+            xorPeerAddresses = xorPeers,
+            realm = realm,
+            nonce = nonce,
+            lifetimeSeconds = lifetimeSeconds,
+            requestedTransport = requestedTransport,
+            data = turnData,
             priority = priority,
             useCandidate = useCandidate,
             iceControlling = iceControlling,

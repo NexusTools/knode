@@ -34,6 +34,7 @@ class PosixFdReadable(
     private val endListeners = mutableListOf<() -> Unit>()
     private val errorListeners = mutableListOf<(Throwable) -> Unit>()
     private val closeListeners = mutableListOf<() -> Unit>()
+    private val resumeListeners = mutableListOf<() -> Unit>()
 
     private var pausedFlag: Boolean = false
     private var endedFlag: Boolean = false
@@ -79,17 +80,17 @@ class PosixFdReadable(
                 val err = posix_errno()
                 if (err == EINTR) continue
                 val sysErr = PosixErrnoTranslator.toSystemException("read", err)
-                notifyError(sysErr)
+                notifyError(loop, sysErr)
                 throw sysErr
             }
             if (readLen == 0) {
                 lock.withLock { endedFlag = true }
-                notifyEnd()
+                notifyEnd(loop)
                 null
             } else {
                 val out = KNodeBuffer.wrap(if (readLen == buf.size) buf else buf.copyOf(readLen))
                 lock.withLock { totalBytesRead += readLen }
-                notifyData(out)
+                notifyData(loop, out)
                 out
             }
         }
@@ -113,18 +114,18 @@ class PosixFdReadable(
                     val err = posix_errno()
                     if (err == EINTR) continue
                     val sysErr = PosixErrnoTranslator.toSystemException("read", err)
-                    notifyError(sysErr)
+                    notifyError(loop, sysErr)
                     throw sysErr
                 }
                 if (n == 0) {
                     lock.withLock { endedFlag = true }
-                    notifyEnd()
+                    notifyEnd(loop)
                     break
                 }
                 val piece = KNodeBuffer.wrap(buf.copyOf(n))
                 lock.withLock { totalBytesRead += n }
                 chunks.add(piece)
-                notifyData(piece)
+                notifyData(loop, piece)
             }
             KNodeBuffer.concat(chunks)
         }
@@ -136,7 +137,14 @@ class PosixFdReadable(
     }
 
     override fun resume(): KNodeReadable {
-        lock.withLock { pausedFlag = false }
+        val pendingResume = lock.withLock {
+            pausedFlag = false
+            if (resumeListeners.isEmpty()) emptyList()
+            else resumeListeners.toList().also { resumeListeners.clear() }
+        }
+        for (cb in pendingResume) {
+            cb()
+        }
         return this
     }
 
@@ -148,19 +156,69 @@ class PosixFdReadable(
     }
 
     override fun pipe(destination: KNodeWritable, endDestination: Boolean): KNodePromise<Long> {
-        return readAll().thenCompose(
-            onFulfilled = { buf ->
-                if (buf.length > 0) {
-                    destination.write(buf)
-                }
-                val total = buf.length.toLong()
-                if (endDestination) {
-                    destination.end(null).then(onFulfilled = { total })
-                } else {
-                    destination.flush().then(onFulfilled = { total })
-                }
+        val loop = KNodeEventLoop.current()
+        val resolvers = KNodePromise.withResolvers<Long>(loop)
+        var totalBytes = 0L
+
+        fun finishPipe() {
+            val donePromise = if (endDestination) {
+                destination.end(null)
+            } else {
+                destination.flush()
             }
-        )
+            donePromise.then(
+                onFulfilled = { resolvers.resolve(totalBytes) },
+                onRejected = { err -> resolvers.reject(err) }
+            )
+        }
+
+        fun pumpNext() {
+            if (isDisposed || isEnded) {
+                finishPipe()
+                return
+            }
+            if (isPaused) {
+                awaitResume(loop) { pumpNext() }
+                return
+            }
+            read(16384).then(
+                onFulfilled = { chunk ->
+                    if (chunk == null) {
+                        finishPipe()
+                    } else {
+                        totalBytes += chunk.length.toLong()
+                        val canContinue = try {
+                            destination.write(chunk)
+                        } catch (err: Throwable) {
+                            resolvers.reject(err)
+                            return@then
+                        }
+                        if (canContinue) {
+                            pumpNext()
+                        } else {
+                            var drainDisp: KNodeDisposable? = null
+                            var errDisp: KNodeDisposable? = null
+                            drainDisp = destination.onDrain {
+                                drainDisp?.dispose()
+                                errDisp?.dispose()
+                                pumpNext()
+                            }
+                            errDisp = destination.onError { err ->
+                                drainDisp.dispose()
+                                errDisp?.dispose()
+                                resolvers.reject(err)
+                            }
+                        }
+                    }
+                },
+                onRejected = { err ->
+                    resolvers.reject(err)
+                }
+            )
+        }
+
+        pumpNext()
+        return resolvers.promise
     }
 
     override fun onData(listener: (KNodeBuffer) -> Unit): KNodeDisposable =
@@ -181,13 +239,18 @@ class PosixFdReadable(
     }
 
     override fun dispose() {
-        val shouldNotify = lock.withLock {
-            if (disposedFlag) false
+        val (shouldNotify, pendingResume) = lock.withLock {
+            if (disposedFlag) false to emptyList()
             else {
                 disposedFlag = true
                 endedFlag = true
-                true
+                val pending = resumeListeners.toList()
+                resumeListeners.clear()
+                true to pending
             }
+        }
+        for (cb in pendingResume) {
+            cb()
         }
         if (shouldNotify) {
             if (closeUnderlyingOnDispose) {
@@ -200,24 +263,44 @@ class PosixFdReadable(
         }
     }
 
-    private fun notifyData(chunk: KNodeBuffer) {
-        val listeners = lock.withLock { dataListeners.toList() }
-        for (listener in listeners) {
-            listener(chunk)
+    private fun awaitResume(loop: KNodeEventLoop, callback: () -> Unit) {
+        val runImmediately = lock.withLock {
+            if (!pausedFlag || disposedFlag || endedFlag) {
+                true
+            } else {
+                resumeListeners.add { loop.enqueuePendingCallback(callback) }
+                false
+            }
+        }
+        if (runImmediately) {
+            loop.enqueuePendingCallback(callback)
         }
     }
 
-    private fun notifyEnd() {
-        val listeners = lock.withLock { endListeners.toList() }
-        for (listener in listeners) {
-            listener()
+    private fun notifyData(loop: KNodeEventLoop, chunk: KNodeBuffer) {
+        loop.enqueuePendingCallback {
+            val listeners = lock.withLock { dataListeners.toList() }
+            for (listener in listeners) {
+                listener(chunk)
+            }
         }
     }
 
-    private fun notifyError(error: Throwable) {
-        val listeners = lock.withLock { errorListeners.toList() }
-        for (listener in listeners) {
-            listener(error)
+    private fun notifyEnd(loop: KNodeEventLoop) {
+        loop.enqueuePendingCallback {
+            val listeners = lock.withLock { endListeners.toList() }
+            for (listener in listeners) {
+                listener()
+            }
+        }
+    }
+
+    private fun notifyError(loop: KNodeEventLoop, error: Throwable) {
+        loop.enqueuePendingCallback {
+            val listeners = lock.withLock { errorListeners.toList() }
+            for (listener in listeners) {
+                listener(error)
+            }
         }
     }
 

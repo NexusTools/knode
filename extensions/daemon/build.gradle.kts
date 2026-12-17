@@ -83,6 +83,10 @@ kotlin {
         commonMain.dependencies {
             api(project(":common"))
             api(project(":extensions:binarycodecs"))
+            api(project(":extensions:ipc"))
+            api(project(":modules:fs"))
+            api(project(":modules:path"))
+            api(project(":modules:os"))
             api(libs.kotlinx.coroutines.core)
         }
         val commonJest = maybeCreate("commonJest").apply {
@@ -103,16 +107,6 @@ kotlin {
         maybeCreate("macosJest").apply { dependsOn(nativeDesktopJest) }
         named("systemMain").dependencies {
             api(project(":system"))
-            api(project(":extensions:ipc"))
-            api(project(":modules:fs"))
-            api(project(":modules:path"))
-            api(project(":modules:os"))
-        }
-        named("jsAndWasmMain").dependencies {
-            implementation(project(":extensions:ipc"))
-            implementation(project(":modules:fs"))
-            implementation(project(":modules:path"))
-            implementation(project(":modules:os"))
         }
         val jsAndWasmJest = maybeCreate("jsAndWasmJest").apply {
             dependsOn(commonJest)

@@ -576,6 +576,9 @@ open class ByteBuffer(
         val cleanEnd = endIndex.coerceIn(cleanStart, limit)
         val absStart = backingOffset + cleanStart
         val absEnd = backingOffset + cleanEnd
+        if (encoding == "utf8" || encoding == "utf-8") {
+            return backing.decodeToString(absStart, absEnd)
+        }
         return when (encoding.trim().lowercase()) {
             "utf8", "utf-8" -> backing.decodeToString(absStart, absEnd)
             "ascii", "us-ascii" -> {

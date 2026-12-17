@@ -33,7 +33,7 @@ val nodeJsModulesAndHelpersSuite = jestSuite("NodeJsModulesAndHelpers") {
             expect(NodeJsHelpers.toJsValue(null)).toBeNull()
             expect(NodeJsHelpers.fromJsValue(null)).toBeNull()
 
-            val rawObj = NodeJsModuleBridge.newObject()
+            val rawObj = newJsObject()
             val opaque = NodeJsOpaqueHandle(rawObj)
             expect(NodeJsHelpers.toJsValue(opaque)).toBe(rawObj)
             expect(NodeJsHelpers.fromJsValue(rawObj) is NodeJsOpaqueHandle).toBe(true)
@@ -50,7 +50,7 @@ val nodeJsModulesAndHelpersSuite = jestSuite("NodeJsModulesAndHelpers") {
             expect(NodeJsHelpers.toKNodeBufferAny(NodeJsHelpers.toJsValue(KNodeBuffer.from("buf"))).toString()).toBe("buf")
             expect(NodeJsHelpers.toKNodeBufferAny(NodeJsHelpers.toJsValue("arr".encodeToByteArray())).toString()).toBe("arr")
             expect(NodeJsHelpers.toKNodeBufferAny(null)).toEqual(KNodeBuffer.EMPTY)
-            expect(NodeJsHelpers.toKNodeBufferAny(NodeJsModuleBridge.fromString("text")).toString()).toBe("text")
+            expect(NodeJsHelpers.toKNodeBufferAny(jsFromString("text")).toString()).toBe("text")
 
             expect(NodeJsHelpers.toKotlinStringList(NodeJsHelpers.toJsStringArray("a", "b"))).toEqual(listOf("a", "b"))
             expect(NodeJsHelpers.toKotlinStringList(null)).toEqual(emptyList<String>())
@@ -59,13 +59,13 @@ val nodeJsModulesAndHelpersSuite = jestSuite("NodeJsModulesAndHelpers") {
             expect(NodeJsHelpers.toKotlinStringMap(null)).toEqual(emptyMap<String, String>())
 
             expect(NodeJsHelpers.mapSocketAddress(null)).toBeNull()
-            val unixAddr = NodeJsHelpers.mapSocketAddress(NodeJsModuleBridge.fromString("/tmp/s.sock"))!!
+            val unixAddr = NodeJsHelpers.mapSocketAddress(jsFromString("/tmp/s.sock"))!!
             expect(unixAddr.address).toBe("/tmp/s.sock")
             expect(unixAddr.family).toBe("unix")
-            val ipObj = NodeJsModuleBridge.newObject().also {
-                NodeJsModuleBridge.setProp(it, "address", NodeJsModuleBridge.fromString("127.0.0.1"))
-                NodeJsModuleBridge.setProp(it, "family", NodeJsModuleBridge.fromString("IPv4"))
-                NodeJsModuleBridge.setProp(it, "port", NodeJsModuleBridge.fromInt(8080))
+            val ipObj = newJsObject().also {
+                jsSetProp(it, "address", jsFromString("127.0.0.1"))
+                jsSetProp(it, "family", jsFromString("IPv4"))
+                jsSetProp(it, "port", jsFromInt(8080))
             }
             val ipAddr = NodeJsHelpers.mapSocketAddress(ipObj)!!
             expect(ipAddr.address).toBe("127.0.0.1")

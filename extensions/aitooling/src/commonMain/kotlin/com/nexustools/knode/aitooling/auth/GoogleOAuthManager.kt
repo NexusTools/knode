@@ -14,6 +14,7 @@ import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.model.KNodeFetchRequestInit
 import com.nexustools.knode.modules.url.URL
 import com.nexustools.knode.modules.url.URLSearchParams
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -132,13 +133,20 @@ class GoogleOAuthManager(
             val expiresIn = query.get("expires_in")?.toLongOrNull()
             val code = query.get("code")
 
-            if (!error.isNullOrBlank()) {
-                val html = "<h1>Authentication Failed</h1><p>$error</p>"
-                res.writeHead(400, headers = mapOf("Content-Type" to "text/html; charset=utf-8"))
+            fun respondHtmlAndSettle(status: Int, html: String, settle: () -> Unit) {
+                res.writeHead(status, headers = mapOf("Content-Type" to "text/html; charset=utf-8"))
                 res.end(KNodeBuffer.from(html))
-                result.completeExceptionally(
-                    KNodeException("OAuth process failed: $error", code = "ERR_OAUTH_FAILED")
-                )
+                    .then { settle() }
+                    .catchError { settle() }
+            }
+
+            if (!error.isNullOrBlank()) {
+                val escapedError = escapeHtml(error)
+                respondHtmlAndSettle(400, "<h1>Authentication Failed</h1><p>$escapedError</p>") {
+                    result.completeExceptionally(
+                        KNodeException("OAuth process failed: $error", code = "ERR_OAUTH_FAILED")
+                    )
+                }
                 return@onRequest
             }
 
@@ -148,10 +156,12 @@ class GoogleOAuthManager(
                     refreshToken = refreshToken?.takeIf { it.isNotBlank() },
                     expiryDate = expiresIn?.let { KNodeModuleAccess.nowMillis() + it * 1000L }
                 )
-                val html = "<h1>Authentication Successful!</h1><p>You can close this browser window and return to the application.</p>"
-                res.writeHead(200, headers = mapOf("Content-Type" to "text/html; charset=utf-8"))
-                res.end(KNodeBuffer.from(html))
-                result.complete(tokens)
+                respondHtmlAndSettle(
+                    200,
+                    "<h1>Authentication Successful!</h1><p>You can close this browser window and return to the application.</p>"
+                ) {
+                    result.complete(tokens)
+                }
                 return@onRequest
             }
 
@@ -164,12 +174,15 @@ class GoogleOAuthManager(
                         res.end(KNodeBuffer.from(html)).await()
                         result.complete(tokens)
                     } catch (err: Throwable) {
-                        val html = "<h1>Internal Error</h1><p>${err.message}</p>"
+                        if (err is CancellationException) throw err
+                        val escapedMsg = escapeHtml(err.message ?: "Unknown error")
+                        val html = "<h1>Internal Error</h1><p>$escapedMsg</p>"
                         res.writeHead(500, headers = mapOf("Content-Type" to "text/html; charset=utf-8"))
                         try {
                             res.end(KNodeBuffer.from(html)).await()
-                        } catch (_: Throwable) {
-                            // Ignore response write error while surfacing token exchange failure
+                        } catch (writeErr: Throwable) {
+                            if (writeErr is CancellationException) throw writeErr
+                            KNodeModuleAccess.logger.warn("Failed to write OAuth error HTML response:", writeErr.message ?: writeErr.toString())
                         }
                         result.completeExceptionally(err)
                     }
@@ -177,12 +190,11 @@ class GoogleOAuthManager(
                 return@onRequest
             }
 
-            val html = "<h1>Authentication Failed</h1><p>Missing OAuth code or access_token.</p>"
-            res.writeHead(400, headers = mapOf("Content-Type" to "text/html; charset=utf-8"))
-            res.end(KNodeBuffer.from(html))
-            result.completeExceptionally(
-                KNodeException("OAuth callback missing code and access_token.", code = "ERR_OAUTH_CALLBACK")
-            )
+            respondHtmlAndSettle(400, "<h1>Authentication Failed</h1><p>Missing OAuth code or access_token.</p>") {
+                result.completeExceptionally(
+                    KNodeException("OAuth callback missing code and access_token.", code = "ERR_OAUTH_CALLBACK")
+                )
+            }
         }
 
         server.listen(redirectPort, "127.0.0.1") {
@@ -197,8 +209,9 @@ class GoogleOAuthManager(
         } finally {
             try {
                 server.close().await()
-            } catch (_: Throwable) {
-                // Server may already be closed after listener error
+            } catch (closeErr: Throwable) {
+                if (closeErr is CancellationException) throw closeErr
+                KNodeModuleAccess.logger.warn("Failed to close OAuth loopback server:", closeErr.message ?: closeErr.toString())
             }
         }
     }
@@ -300,6 +313,19 @@ class GoogleOAuthManager(
             refreshToken = refresh,
             expiryDate = expiryDate
         )
+    }
+
+    private fun escapeHtml(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            when (ch) {
+                '&' -> append("&amp;")
+                '<' -> append("&lt;")
+                '>' -> append("&gt;")
+                '"' -> append("&quot;")
+                '\'' -> append("&#39;")
+                else -> append(ch)
+            }
+        }
     }
 
     companion object {

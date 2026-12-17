@@ -350,3 +350,5 @@ internal class WebBluetoothProvider : BluetoothProvider, BluetoothNativeChooserP
         return out
     }
 }
+
+internal actual fun createPlatformBluetoothProvider(): BluetoothProvider = WebBluetoothProvider()

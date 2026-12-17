@@ -8,7 +8,8 @@ internal actual object V8PlatformStats {
     actual fun heapStatistics(): KNodeV8HeapStatistics {
         val mem = KNodeProcess.memoryUsage()
         val total = maxOf(mem.heapTotal, mem.heapUsed)
-        val limit = maxOf(total * 2L, 512L * 1024L * 1024L)
+        val osLimit = NativeMemoryLimit.queryLimitBytes()
+        val limit = if (osLimit > 0L) maxOf(osLimit, total) else total
         return KNodeV8HeapStatistics(
             totalHeapSize = total,
             totalHeapSizeExecutable = 0L,
@@ -26,7 +27,7 @@ internal actual object V8PlatformStats {
         val stats = heapStatistics()
         return listOf(
             KNodeV8HeapSpaceStatistics(
-                spaceName = "old_space",
+                spaceName = "native_heap",
                 spaceSize = stats.totalHeapSize,
                 spaceUsedSize = stats.usedHeapSize,
                 spaceAvailableSize = stats.totalAvailableSize,

@@ -1,6 +1,8 @@
 package com.nexustools.knode.gradle.spi
 
+import org.gradle.api.GradleException
 import java.io.File
+import java.io.IOException
 
 /**
  * Pure Kotlin Multiplatform `@SchemaData` source scanner and compile-time code generator emitting
@@ -119,8 +121,10 @@ object KNodeSchemaCodegenEngine {
         val parsedFiles = ktFiles.mapNotNull { file ->
             try {
                 parseKotlinSourceFile(file.readText(Charsets.UTF_8), normalizedExtraPrefixes)
-            } catch (_: Throwable) {
-                null
+            } catch (err: IOException) {
+                throw GradleException("Failed to read schema source ${file.absolutePath}: ${err.message}", err)
+            } catch (err: IllegalArgumentException) {
+                throw GradleException("Failed to parse schema source ${file.absolutePath}: ${err.message}", err)
             }
         }
 
@@ -808,7 +812,7 @@ object KNodeSchemaCodegenEngine {
     private fun parseKotlinSourceFile(
         source: String,
         extraSchemaPackagePrefixes: Set<String>
-    ): ParsedKotlinFile {
+    ): ParsedKotlinFile? {
         val code = stripCommentsPreservingStrings(source)
         val pkgMatch = Regex("""(?m)^\s*package\s+([A-Za-z0-9_.]+)""").find(code)
         val pkgName = pkgMatch?.groupValues?.get(1)?.trim().orEmpty()
@@ -827,6 +831,9 @@ object KNodeSchemaCodegenEngine {
 
         val discoveredEnums = parseEnums(code, pkgName)
         val discoveredSchemas = parseSchemaClasses(code, pkgName, extraSchemaPackagePrefixes)
+        if (discoveredEnums.isEmpty() && discoveredSchemas.isEmpty()) {
+            return null
+        }
         return ParsedKotlinFile(
             packageName = pkgName,
             explicitImports = explicitImports,
@@ -886,22 +893,23 @@ object KNodeSchemaCodegenEngine {
                 if (schemaAnn != null) {
                     val headerStart = skipWhitespace(code, cursor)
                     val classDecl = parseClassHeaderAt(code, headerStart)
-                    if (classDecl != null) {
-                        val (simpleName, rawParamList, endCursor) = classDecl
-                        val params = parseConstructorParameters(rawParamList)
-                        val qName = if (pkgName.isEmpty()) simpleName else "$pkgName.$simpleName"
-                        out.add(
-                            ParsedSchemaClass(
-                                packageName = pkgName,
-                                simpleName = simpleName,
-                                qualifiedName = qName,
-                                schemaAnnotation = schemaAnn,
-                                params = params
-                            )
+                        ?: throw IllegalArgumentException(
+                            "Malformed class header following @${schemaAnn.name}"
                         )
-                        idx = endCursor
-                        continue
-                    }
+                    val (simpleName, rawParamList, endCursor) = classDecl
+                    val params = parseConstructorParameters(rawParamList)
+                    val qName = if (pkgName.isEmpty()) simpleName else "$pkgName.$simpleName"
+                    out.add(
+                        ParsedSchemaClass(
+                            packageName = pkgName,
+                            simpleName = simpleName,
+                            qualifiedName = qName,
+                            schemaAnnotation = schemaAnn,
+                            params = params
+                        )
+                    )
+                    idx = endCursor
+                    continue
                 }
                 idx = if (cursor > annStart) cursor else annStart + 1
             } else if (isStringLiteralStart(code, idx)) {

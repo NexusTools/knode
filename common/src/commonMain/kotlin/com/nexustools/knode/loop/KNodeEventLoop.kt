@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+
 package com.nexustools.knode.loop
 
 import com.nexustools.knode.io.KNodeDisposable
@@ -11,13 +13,14 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.coroutines.EmptyCoroutineContext
 
 /**
  * Six-phase libuv-aligned event loop supporting `nextTick`, Promise microtasks,
- * ref/unref/refresh timers, pending callbacks, idle/prepare, poll, `setImmediate`,
- * close callbacks, `beforeExit`/`exit` lifecycle events, pluggable callback dispatch,
- * and optional coroutine auto-pumping.
+ * ref/unref/refresh timers (indexed binary min-heap), pending callbacks, idle/prepare,
+ * poll, `setImmediate`, close callbacks, `beforeExit`/`exit` lifecycle events,
+ * pluggable callback dispatch, and optional coroutine auto-pumping.
  */
 class KNodeEventLoop(
     val hook: KNodeEventLoopHook = KNodeLoopPlatformSupport.createDefaultHook(),
@@ -43,6 +46,7 @@ class KNodeEventLoop(
         override var isRef: Boolean = true
         override var isCancelled: Boolean = false
         var active: Boolean = true
+        var heapIndex: Int = -1
 
         override fun ref(): KNodeTimerHandle = loop.updateTimerRef(this, ref = true)
 
@@ -102,15 +106,17 @@ class KNodeEventLoop(
         }
     }
 
+    private val useDirectMonotonicClock: Boolean = hook === KNodeLoopPlatformSupport.createDefaultHook()
     private val lock = KNodePlatformLock()
     private val waitSignal = KNodePlatformWaitSignal()
+    private val sleeping = AtomicBoolean(false)
     private val asyncWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val handoffSignal = KNodePlatformWaitSignal()
     private val handoffChannel = Channel<Unit>(Channel.CONFLATED)
 
     private val nextTickQueue = ArrayDeque<() -> Unit>()
     private val microtaskQueue = ArrayDeque<() -> Unit>()
-    private val timers = mutableListOf<TimerEntry>()
+    private val timerHeap = ArrayList<TimerEntry>()
     private val pendingCallbacks = ArrayDeque<() -> Unit>()
     private val idlePrepareCallbacks = ArrayDeque<() -> Unit>()
     private val pollCallbacks = ArrayDeque<() -> Unit>()
@@ -120,8 +126,12 @@ class KNodeEventLoop(
     private val beforeExitListeners = mutableListOf<(Int) -> Unit>()
     private val exitListeners = mutableListOf<(Int) -> Unit>()
 
+    @Volatile
+    private var pendingTicksOrMicrotasks: Boolean = false
+
     private var nextHandleId: Long = 1L
     private var nextTimerSeq: Long = 1L
+    private var activeRefTimersCount: Int = 0
     private var activeExternalRefs: Int = 0
     private var runnerState: RunnerState = RunnerState.IDLE
     private var autoPumpEnabled: Boolean = autoPump
@@ -167,6 +177,9 @@ class KNodeEventLoop(
 
     val isAlive: Boolean
         get() = lock.withLock { hasKeepAliveWorkLocked() }
+
+    private fun monotonicNanos(): Long =
+        if (useDirectMonotonicClock) knodeMonotonicNanos() else hook.monotonicNanos()
 
     fun setAutoPumpEnabled(enabled: Boolean) {
         var shouldLaunch = false
@@ -258,18 +271,20 @@ class KNodeEventLoop(
     fun nextTick(callback: () -> Unit) {
         enqueueAndWake {
             nextTickQueue.addLast(callback)
+            pendingTicksOrMicrotasks = true
         }
     }
 
     fun enqueueMicrotask(callback: () -> Unit) {
         enqueueAndWake {
             microtaskQueue.addLast(callback)
+            pendingTicksOrMicrotasks = true
         }
     }
 
     fun setTimeout(delayMs: Long = 0L, callback: () -> Unit): KNodeTimerHandle {
         val cleanDelay = delayMs.coerceAtLeast(0L)
-        val deadline = hook.monotonicNanos() + cleanDelay * 1_000_000L
+        val deadline = monotonicNanos() + cleanDelay * 1_000_000L
         return enqueueAndWakeResult {
             val created = TimerEntry(
                 id = nextHandleId++,
@@ -280,14 +295,15 @@ class KNodeEventLoop(
                 callback = callback,
                 loop = this
             )
-            timers.add(created)
+            heapPush(created)
+            activeRefTimersCount++
             created
         }
     }
 
     fun setInterval(intervalMs: Long, callback: () -> Unit): KNodeTimerHandle {
         val cleanInterval = intervalMs.coerceAtLeast(1L)
-        val deadline = hook.monotonicNanos() + cleanInterval * 1_000_000L
+        val deadline = monotonicNanos() + cleanInterval * 1_000_000L
         return enqueueAndWakeResult {
             val created = TimerEntry(
                 id = nextHandleId++,
@@ -298,7 +314,8 @@ class KNodeEventLoop(
                 callback = callback,
                 loop = this
             )
-            timers.add(created)
+            heapPush(created)
+            activeRefTimersCount++
             created
         }
     }
@@ -383,18 +400,22 @@ class KNodeEventLoop(
     }
 
     fun nextTimerDelayMs(): Long? {
-        val now = hook.monotonicNanos()
+        val now = monotonicNanos()
         return lock.withLock {
-            var earliest: Long? = null
-            for (timer in timers) {
-                if (timer.active && !timer.isCancelled && timer.isRef) {
-                    val current = earliest
-                    if (current == null || timer.deadlineNanos < current) {
-                        earliest = timer.deadlineNanos
+            if (activeRefTimersCount == 0) return@withLock null
+            val top = timerHeap.firstOrNull() ?: return@withLock null
+            val earliest = if (top.isRef) {
+                top.deadlineNanos
+            } else {
+                var minDeadline = Long.MAX_VALUE
+                for (i in 0 until timerHeap.size) {
+                    val timer = timerHeap[i]
+                    if (timer.isRef && timer.deadlineNanos < minDeadline) {
+                        minDeadline = timer.deadlineNanos
                     }
                 }
+                minDeadline
             }
-            if (earliest == null) return@withLock null
             val deltaNanos = earliest - now
             if (deltaNanos <= 0L) 0L else ((deltaNanos + 999_999L) / 1_000_000L)
         }
@@ -433,16 +454,85 @@ class KNodeEventLoop(
                             break
                         }
                     }
+                    sleeping.store(true)
                     val waitMs = computePollWaitMs()
                     if (waitMs != 0L) {
                         waitSignal.awaitMillis(waitMs)
                     }
+                    sleeping.store(false)
                 }
                 emitExit()
                 lock.withLock { exitCode }
             }
         } finally {
+            sleeping.store(false)
             releaseForeground(restartAutoPumpIfNeeded = false, clearStop = true)
+        }
+    }
+
+    private fun runUntilLoop(timeoutMs: Long, condition: () -> Boolean): Boolean {
+        val hasTimeout = timeoutMs >= 0L
+        val deadlineNanos = if (hasTimeout) monotonicNanos() + timeoutMs * 1_000_000L else 0L
+        while (true) {
+            if (condition()) return true
+            if (lock.withLock { stopRequested }) return false
+            executeSingleTick()
+            if (condition()) return true
+            if (lock.withLock { stopRequested }) return false
+            val remainingMs = if (hasTimeout) {
+                val remainingNs = deadlineNanos - monotonicNanos()
+                if (remainingNs <= 0L) return false
+                (remainingNs + 999_999L) / 1_000_000L
+            } else {
+                -1L
+            }
+            sleeping.store(true)
+            if (condition()) {
+                sleeping.store(false)
+                return true
+            }
+            val pollWaitMs = lock.withLock { computePollWaitMsLocked(parkWhenIdle = true) }
+            val waitMs = when {
+                pollWaitMs == 0L -> 0L
+                !hasTimeout -> pollWaitMs
+                pollWaitMs < 0L -> remainingMs
+                else -> minOf(pollWaitMs, remainingMs)
+            }
+            if (waitMs != 0L) {
+                waitSignal.awaitMillis(waitMs)
+            }
+            sleeping.store(false)
+        }
+    }
+
+    fun runUntil(timeoutMs: Long = -1L, condition: () -> Boolean): Boolean {
+        if (condition()) return true
+        val isReentrant = KNodeLoopPlatformSupport.currentLoop() === this &&
+            KNodeLoopPlatformSupport.internalFrameDepth() > 0
+        if (isReentrant) {
+            val prevPhase = currentPhase
+            val prevSleeping = sleeping.load()
+            sleeping.store(false)
+            return try {
+                withCurrentInternal {
+                    runUntilLoop(timeoutMs, condition)
+                }
+            } finally {
+                sleeping.store(prevSleeping)
+                currentPhase = prevPhase
+            }
+        }
+        acquireForegroundBlocking(clearStop = true)
+        var wasStopped = false
+        return try {
+            withCurrentInternal {
+                val matched = runUntilLoop(timeoutMs, condition)
+                wasStopped = lock.withLock { stopRequested }
+                matched || condition()
+            }
+        } finally {
+            sleeping.store(false)
+            releaseForeground(restartAutoPumpIfNeeded = !wasStopped, clearStop = true)
         }
     }
 
@@ -468,7 +558,7 @@ class KNodeEventLoop(
                 if (shouldBreak) break
                 val waitMs = lock.withLock {
                     drainAsyncWakeChannelLocked()
-                    val computed = computePollWaitMsLocked()
+                    val computed = computePollWaitMsLocked(parkWhenIdle = false)
                     if (computed != 0L) {
                         currentPhase = null
                         if (runnerState == RunnerState.FOREGROUND) {
@@ -677,7 +767,7 @@ class KNodeEventLoop(
                     return@withLock Long.MIN_VALUE
                 }
                 drainAsyncWakeChannelLocked()
-                computePollWaitMsLocked()
+                computePollWaitMsLocked(parkWhenIdle = false)
             }
             if (waitMs == Long.MIN_VALUE) {
                 handoffSignal.signal()
@@ -728,7 +818,7 @@ class KNodeEventLoop(
                 signalWakeUp()
             }
             if (acquired) return
-            handoffSignal.awaitMillis(50L)
+            handoffSignal.awaitMillis(-1L)
         }
     }
 
@@ -856,19 +946,35 @@ class KNodeEventLoop(
     }
 
     private fun drainNextTickAndMicrotasks() {
+        if (!pendingTicksOrMicrotasks) return
+        val nextBatch = ArrayList<() -> Unit>()
+        val microBatch = ArrayList<() -> Unit>()
         while (true) {
-            val nextTickFn = lock.withLock {
-                if (nextTickQueue.isNotEmpty()) nextTickQueue.removeFirst() else null
+            lock.withLock {
+                while (nextTickQueue.isNotEmpty()) {
+                    nextBatch.add(nextTickQueue.removeFirst())
+                }
+                if (nextBatch.isEmpty()) {
+                    while (microtaskQueue.isNotEmpty()) {
+                        microBatch.add(microtaskQueue.removeFirst())
+                    }
+                }
+                if (nextTickQueue.isEmpty() && microtaskQueue.isEmpty()) {
+                    pendingTicksOrMicrotasks = false
+                }
             }
-            if (nextTickFn != null) {
-                runSafely(nextTickFn)
+            if (nextBatch.isNotEmpty()) {
+                for (i in 0 until nextBatch.size) {
+                    runSafely(nextBatch[i])
+                }
+                nextBatch.clear()
                 continue
             }
-            val microtaskFn = lock.withLock {
-                if (microtaskQueue.isNotEmpty()) microtaskQueue.removeFirst() else null
-            }
-            if (microtaskFn != null) {
-                runSafely(microtaskFn)
+            if (microBatch.isNotEmpty()) {
+                for (i in 0 until microBatch.size) {
+                    runSafely(microBatch[i])
+                }
+                microBatch.clear()
                 continue
             }
             break
@@ -876,32 +982,32 @@ class KNodeEventLoop(
     }
 
     private fun runTimersPhase() {
-        val nowNanos = hook.monotonicNanos()
+        val nowNanos = monotonicNanos()
         val due = lock.withLock {
-            val ready = mutableListOf<TimerEntry>()
-            val iter = timers.iterator()
-            while (iter.hasNext()) {
-                val entry = iter.next()
-                if (entry.isCancelled) {
-                    iter.remove()
-                    continue
-                }
-                if (entry.active && entry.deadlineNanos <= nowNanos) {
-                    ready.add(entry)
-                    if (entry.isInterval) {
-                        entry.deadlineNanos = nowNanos + entry.delayMs * 1_000_000L
-                    } else {
-                        entry.active = false
+            if (timerHeap.isEmpty()) return@withLock emptyList<TimerEntry>()
+            val ready = ArrayList<TimerEntry>()
+            val repush = ArrayList<TimerEntry>()
+            while (timerHeap.isNotEmpty() && timerHeap[0].deadlineNanos <= nowNanos) {
+                val entry = heapPop()
+                ready.add(entry)
+                if (entry.isInterval) {
+                    entry.deadlineNanos = nowNanos + entry.delayMs * 1_000_000L
+                    entry.sequence = nextTimerSeq++
+                    repush.add(entry)
+                } else {
+                    entry.active = false
+                    if (entry.isRef) {
+                        activeRefTimersCount--
                     }
                 }
             }
-            ready.sortWith { a, b ->
-                val cmp = a.deadlineNanos.compareTo(b.deadlineNanos)
-                if (cmp != 0) cmp else a.sequence.compareTo(b.sequence)
+            for (i in 0 until repush.size) {
+                heapPush(repush[i])
             }
             ready
         }
-        for (entry in due) {
+        for (i in 0 until due.size) {
+            val entry = due[i]
             val shouldRun = lock.withLock { !entry.isCancelled }
             if (shouldRun) {
                 runSafely(entry.callback)
@@ -982,7 +1088,7 @@ class KNodeEventLoop(
     }
 
     private fun computePollWaitMs(): Long = lock.withLock {
-        computePollWaitMsLocked()
+        computePollWaitMsLocked(parkWhenIdle = false)
     }
 
     private fun drainAsyncWakeChannelLocked() {
@@ -991,8 +1097,7 @@ class KNodeEventLoop(
         }
     }
 
-    private fun computePollWaitMsLocked(): Long {
-        val now = hook.monotonicNanos()
+    private fun computePollWaitMsLocked(parkWhenIdle: Boolean): Long {
         if (stopRequested) return 0L
         if (nextTickQueue.isNotEmpty() ||
             microtaskQueue.isNotEmpty() ||
@@ -1004,23 +1109,14 @@ class KNodeEventLoop(
         ) {
             return 0L
         }
-        var earliest: Long? = null
-        for (timer in timers) {
-            if (timer.active && !timer.isCancelled) {
-                if (timer.deadlineNanos <= now) {
-                    return 0L
-                }
-                val current = earliest
-                if (current == null || timer.deadlineNanos < current) {
-                    earliest = timer.deadlineNanos
-                }
-            }
-        }
-        if (earliest != null) {
-            val deltaNanos = earliest - now
+        val top = timerHeap.firstOrNull()
+        if (top != null) {
+            val now = monotonicNanos()
+            val deltaNanos = top.deadlineNanos - now
+            if (deltaNanos <= 0L) return 0L
             return maxOf(1L, (deltaNanos + 999_999L) / 1_000_000L)
         }
-        if (activeExternalRefs > 0 || pollWatchers.any { !it.isDisposed }) {
+        if (parkWhenIdle || activeExternalRefs > 0 || pollWatchers.any { !it.isDisposed }) {
             return -1L
         }
         return 0L
@@ -1034,23 +1130,120 @@ class KNodeEventLoop(
             pollCallbacks.isNotEmpty() ||
             closeCallbacks.isNotEmpty() ||
             activeExternalRefs > 0 ||
+            activeRefTimersCount > 0 ||
             pollWatchers.any { !it.isDisposed }
         ) {
             return true
         }
-        if (timers.any { it.active && !it.isCancelled && it.isRef }) return true
         if (immediateQueue.any { !it.isCancelled && it.isRef }) return true
         return false
+    }
+
+    private fun isRefKeepAlive(entry: TimerEntry): Boolean =
+        entry.heapIndex >= 0 && entry.active && !entry.isCancelled && entry.isRef
+
+    private fun timerLessThan(a: TimerEntry, b: TimerEntry): Boolean =
+        a.deadlineNanos < b.deadlineNanos ||
+            (a.deadlineNanos == b.deadlineNanos && a.sequence < b.sequence)
+
+    private fun heapPush(entry: TimerEntry) {
+        val idx = timerHeap.size
+        timerHeap.add(entry)
+        entry.heapIndex = idx
+        heapSiftUp(idx)
+    }
+
+    private fun heapPop(): TimerEntry {
+        val top = timerHeap[0]
+        val last = timerHeap.removeAt(timerHeap.size - 1)
+        top.heapIndex = -1
+        if (timerHeap.isNotEmpty()) {
+            timerHeap[0] = last
+            last.heapIndex = 0
+            heapSiftDown(0)
+        }
+        return top
+    }
+
+    private fun heapRemove(entry: TimerEntry) {
+        val idx = entry.heapIndex
+        if (idx < 0) return
+        val lastIdx = timerHeap.size - 1
+        val last = timerHeap.removeAt(lastIdx)
+        entry.heapIndex = -1
+        if (idx < lastIdx) {
+            timerHeap[idx] = last
+            last.heapIndex = idx
+            heapSiftUp(idx)
+            heapSiftDown(last.heapIndex)
+        }
+    }
+
+    private fun heapUpdate(entry: TimerEntry) {
+        val idx = entry.heapIndex
+        if (idx < 0) {
+            heapPush(entry)
+        } else {
+            heapSiftUp(idx)
+            heapSiftDown(entry.heapIndex)
+        }
+    }
+
+    private fun heapSiftUp(startIdx: Int) {
+        var idx = startIdx
+        val item = timerHeap[idx]
+        while (idx > 0) {
+            val parentIdx = (idx - 1) ushr 1
+            val parent = timerHeap[parentIdx]
+            if (!timerLessThan(item, parent)) break
+            timerHeap[idx] = parent
+            parent.heapIndex = idx
+            idx = parentIdx
+        }
+        timerHeap[idx] = item
+        item.heapIndex = idx
+    }
+
+    private fun heapSiftDown(startIdx: Int) {
+        var idx = startIdx
+        val size = timerHeap.size
+        val item = timerHeap[idx]
+        val half = size ushr 1
+        while (idx < half) {
+            var childIdx = (idx shl 1) + 1
+            var child = timerHeap[childIdx]
+            val rightIdx = childIdx + 1
+            if (rightIdx < size && timerLessThan(timerHeap[rightIdx], child)) {
+                childIdx = rightIdx
+                child = timerHeap[rightIdx]
+            }
+            if (!timerLessThan(child, item)) break
+            timerHeap[idx] = child
+            child.heapIndex = idx
+            idx = childIdx
+        }
+        timerHeap[idx] = item
+        item.heapIndex = idx
     }
 
     private fun updateTimerRef(entry: TimerEntry, ref: Boolean): KNodeTimerHandle {
         if (ref) {
             enqueueAndWake {
+                val wasCounted = isRefKeepAlive(entry)
                 entry.isRef = true
+                val isCounted = isRefKeepAlive(entry)
+                if (wasCounted != isCounted) {
+                    activeRefTimersCount++
+                }
             }
         } else {
             lock.withLock {
+                val wasCounted = isRefKeepAlive(entry)
                 entry.isRef = false
+                val isCounted = isRefKeepAlive(entry)
+                if (wasCounted != isCounted) {
+                    activeRefTimersCount--
+                }
             }
             signalWakeUp()
         }
@@ -1058,14 +1251,17 @@ class KNodeEventLoop(
     }
 
     private fun refreshTimer(entry: TimerEntry): KNodeTimerHandle {
-        val now = hook.monotonicNanos()
+        val now = monotonicNanos()
         enqueueAndWake {
             if (!entry.isCancelled) {
+                val wasCounted = isRefKeepAlive(entry)
                 entry.deadlineNanos = now + entry.delayMs * 1_000_000L
                 entry.sequence = nextTimerSeq++
                 entry.active = true
-                if (!timers.contains(entry)) {
-                    timers.add(entry)
+                heapUpdate(entry)
+                val isCounted = isRefKeepAlive(entry)
+                if (wasCounted != isCounted) {
+                    activeRefTimersCount++
                 }
             }
         }
@@ -1074,9 +1270,13 @@ class KNodeEventLoop(
 
     private fun cancelTimer(entry: TimerEntry) {
         lock.withLock {
+            val wasCounted = isRefKeepAlive(entry)
             entry.isCancelled = true
             entry.active = false
-            timers.remove(entry)
+            heapRemove(entry)
+            if (wasCounted) {
+                activeRefTimersCount--
+            }
         }
         signalWakeUp()
     }
@@ -1112,7 +1312,9 @@ class KNodeEventLoop(
     }
 
     private fun signalWakeUp() {
-        waitSignal.signal()
+        if (sleeping.compareAndSet(true, false)) {
+            waitSignal.signal()
+        }
         asyncWakeChannel.trySend(Unit)
         hook.wakeUp()
     }
@@ -1143,7 +1345,7 @@ class KNodeEventLoop(
     }
 
     companion object {
-        val default: KNodeEventLoop by lazy { KNodeEventLoop(autoPump = true) }
+        val default: KNodeEventLoop = KNodeEventLoop(autoPump = true)
 
         fun currentOrNull(): KNodeEventLoop? = KNodeLoopPlatformSupport.currentLoop()
 

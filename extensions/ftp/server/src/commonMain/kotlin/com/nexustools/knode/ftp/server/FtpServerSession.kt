@@ -25,11 +25,13 @@ import com.nexustools.knode.model.KNodeNetConnectOptions
 import com.nexustools.knode.model.KNodeNetListenOptions
 import com.nexustools.knode.modules.net.KNodeNet
 import com.nexustools.knode.modules.tls.KNodeTls
+import com.nexustools.knode.modules.tls.KNodeTlsUpgrade
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.promise.KNodePromiseResolvers
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
 import com.nexustools.knode.runtime.KNodePlatformLock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Runnable
@@ -250,9 +252,19 @@ class FtpServerSession internal constructor(
                 try {
                     controlSocket.flush().await()
                     controlSocket.end().await()
-                } catch (_: Throwable) {
+                } catch (err: Exception) {
+                    if (err is CancellationException) throw err
+                    val msg = err.message.orEmpty()
+                    val benignClose = msg.contains("closed", ignoreCase = true) ||
+                        msg.contains("ECONNRESET", ignoreCase = true) ||
+                        msg.contains("EPIPE", ignoreCase = true) ||
+                        msg.contains("EOF", ignoreCase = true)
+                    if (!benignClose && server.listenerCount("error") > 0) {
+                        server.emit("error", err)
+                    }
+                } finally {
+                    close()
                 }
-                close()
                 return
             }
             FtpCommand.USER -> {
@@ -327,7 +339,7 @@ class FtpServerSession internal constructor(
         codec.reset()
         sendReply(FtpReply.of(FtpReplyCode.AUTH_OK))
         controlSocket.flush().await()
-        val upgraded = FtpTlsServerUpgrader.upgradeServer(
+        val upgraded = KNodeTlsUpgrade.upgradeServer(
             socket = controlSocket,
             initialBufferedBytes = leftover,
             tlsOptions = options.tlsOptions,

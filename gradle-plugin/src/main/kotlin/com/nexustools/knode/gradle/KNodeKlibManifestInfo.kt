@@ -2,8 +2,10 @@ package com.nexustools.knode.gradle
 
 import org.gradle.api.GradleException
 import java.io.File
+import java.io.IOException
 import java.io.StringReader
 import java.util.Properties
+import java.util.zip.ZipException
 import java.util.zip.ZipFile
 
 /**
@@ -36,7 +38,9 @@ open class KNodeKlibManifestInfo(
                         val entry = zip.getEntry("default/manifest") ?: zip.getEntry("manifest")
                         entry?.let { zip.getInputStream(it).bufferedReader(Charsets.UTF_8).readText() }
                     }
-                } catch (_: Throwable) {
+                } catch (_: ZipException) {
+                    null
+                } catch (_: IOException) {
                     null
                 }
             } else {

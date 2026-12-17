@@ -1,5 +1,6 @@
 package com.nexustools.knode.mail.common
 
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 
@@ -73,6 +74,13 @@ val mimeCodecAndParserSuite: JestSuiteNode = jestSuite("MimeCodecAndParser") {
             expect(decoded.attachments).toHaveLength(1)
             expect(decoded.attachments[0].filename).toBe("image.png")
             expect(decoded.attachments[0].content.contentEquals(attachmentBytes)).toBeTruthy()
+
+            // Live RFC 5322 UTC Date formatting and non-hardcoded Date header
+            expect(MimeEncoder.formatRfc5322UtcDate(0L)).toBe("Thu, 01 Jan 1970 00:00:00 +0000")
+            expect(MimeEncoder.formatRfc5322UtcDate(1_709_164_800_000L)).toBe("Thu, 29 Feb 2024 00:00:00 +0000")
+            expect(decoded.headers.date).toBeNotNull()
+            expect(decoded.headers.date).not.toBe("Thu, 01 Jan 2026 00:00:00 +0000")
+            expect(MimeEncoder.generateBoundary()).not.toBe(MimeEncoder.generateBoundary())
         }
     }
 

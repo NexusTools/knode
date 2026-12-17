@@ -35,11 +35,11 @@ val vmConformanceSpec = jestSuite("VmConformance") {
             expect(vm.isContext(ctx)).toBe(true)
             expect(vm.isContext(mapOf("answer" to 42))).toBe(false)
 
-            if (KNodeProcess.platform == "js") {
+            if (ConformancePlatformSupport.isNodeJs || KNodeProcess.platform == "js") {
                 val res = vm.runInNewContext("answer + 8", mapOf("answer" to 42))
-                expect(res).toBe(50)
+                expect((res as? Number)?.toInt()).toBe(50)
                 val script = vm.compileScript("21 * 2")
-                expect(script.runInThisContext()).toBe(42)
+                expect((script.runInThisContext() as? Number)?.toInt()).toBe(42)
                 return@it
             }
 

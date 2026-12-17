@@ -42,16 +42,16 @@ private external fun wConsoleError(line: String)
 @JsFun("(code) => { if (typeof globalThis.process !== 'undefined') globalThis.process.exitCode = code; }")
 private external fun wSetNodeExitCode(code: Int)
 
-@JsFun("(line) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { globalThis.fetch(cb + '/__kjest_log', { method: 'POST', body: line + '\\n', keepalive: true }); } } } catch(e) {} }")
+@JsFun("(line) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { globalThis.fetch(cb + '/__kjest_log', { method: 'POST', body: line + '\\n', keepalive: true }); } } } catch(e) { console.error('[kjest] postBrowserLog failed:', e); } }")
 private external fun wPostBrowserLog(line: String)
 
-@JsFun("(code) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { const pending = Array.isArray(globalThis.__kjestPendingPosts) ? globalThis.__kjestPendingPosts : []; Promise.allSettled(pending).then(() => globalThis.fetch(cb + '/__kjest_done?code=' + code, { method: 'POST', keepalive: true })); } } } catch(e) {} }")
+@JsFun("(code) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { const pending = Array.isArray(globalThis.__kjestPendingPosts) ? globalThis.__kjestPendingPosts : []; Promise.allSettled(pending).then(() => globalThis.fetch(cb + '/__kjest_done?code=' + code, { method: 'POST', keepalive: true })); } } } catch(e) { console.error('[kjest] postBrowserDone failed:', e); } }")
 private external fun wPostBrowserDone(code: Int)
 
-@JsFun("(path, body) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { if (!Array.isArray(globalThis.__kjestPendingPosts)) globalThis.__kjestPendingPosts = []; const req = globalThis.fetch(cb + '/__kjest_report?path=' + encodeURIComponent(path), { method: 'POST', body: body, keepalive: true }); globalThis.__kjestPendingPosts.push(req); return true; } } } catch(e) {} return false; }")
+@JsFun("(path, body) => { try { if (typeof globalThis.location !== 'undefined' && globalThis.location.search) { const cb = new URLSearchParams(globalThis.location.search).get('kjestCallback') || globalThis.__kjestReportUrl; if (cb && typeof globalThis.fetch === 'function') { if (!Array.isArray(globalThis.__kjestPendingPosts)) globalThis.__kjestPendingPosts = []; const req = globalThis.fetch(cb + '/__kjest_report?path=' + encodeURIComponent(path), { method: 'POST', body: body, keepalive: true }); globalThis.__kjestPendingPosts.push(req); return true; } } } catch(e) { console.error('[kjest] postBrowserReport failed:', e); } return false; }")
 private external fun wPostBrowserReport(path: String, body: String): Boolean
 
-@JsFun("(n) => { if (typeof globalThis.process !== 'undefined' && typeof globalThis.process.getBuiltinModule === 'function') { try { return globalThis.process.getBuiltinModule('node:' + n) || globalThis.process.getBuiltinModule(n); } catch(e) {} } if (typeof require === 'function') { try { return require(n); } catch(e) {} } if (typeof globalThis.process !== 'undefined' && globalThis.process.mainModule && typeof globalThis.process.mainModule.require === 'function') { try { return globalThis.process.mainModule.require(n); } catch(e) {} } return null; }")
+@JsFun("(n) => { if (typeof globalThis.process !== 'undefined' && typeof globalThis.process.getBuiltinModule === 'function') { try { return globalThis.process.getBuiltinModule('node:' + n) || globalThis.process.getBuiltinModule(n); } catch(e) { if (e && e.code !== 'MODULE_NOT_FOUND' && e.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') console.warn('[kjest] getBuiltinModule failed:', e); } } if (typeof require === 'function') { try { return require(n); } catch(e) { if (e && e.code !== 'MODULE_NOT_FOUND' && e.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') console.warn('[kjest] require failed:', e); } } if (typeof globalThis.process !== 'undefined' && globalThis.process.mainModule && typeof globalThis.process.mainModule.require === 'function') { try { return globalThis.process.mainModule.require(n); } catch(e) { if (e && e.code !== 'MODULE_NOT_FOUND' && e.code !== 'ERR_UNKNOWN_BUILTIN_MODULE') console.warn('[kjest] mainModule.require failed:', e); } } return null; }")
 private external fun wResolveNodeModule(name: String): JsAny?
 
 @JsFun("(fs, path) => Boolean(fs.existsSync(path))")
@@ -75,7 +75,7 @@ private external fun wPatchGlobalClocks(nowFn: () -> Double, perfFn: () -> Doubl
 @JsFun("(fn) => { fn(); }")
 private external fun wInvokeFn0(fn: JsAny)
 
-@JsFun("() => typeof globalThis !== 'undefined' && globalThis.__GENERICUI_DEFER_MAIN_RUNNER__ === true")
+@JsFun("() => typeof globalThis !== 'undefined' && globalThis.__KJEST_DEFER_MAIN_RUNNER__ === true")
 private external fun wShouldDeferMainExecution(): Boolean
 
 internal actual object JestJsPlatformBridge {

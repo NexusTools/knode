@@ -106,7 +106,7 @@ open class HttpClientRequest internal constructor(
     override fun abort() {
         val (alreadyAborted, resources) = lock.withLock {
             if (abortedFlag) {
-                true to Triple(null, null, null)
+                true to null
             } else {
                 abortedFlag = true
                 val s = activeSocket
@@ -115,14 +115,19 @@ open class HttpClientRequest internal constructor(
                 timeoutTimer = null
                 val a = abortDisposable
                 abortDisposable = null
-                false to Triple(s, t, a)
+                val r = currentResponse
+                false to listOf(s, t, a, r)
             }
         }
-        if (alreadyAborted) return
-        val (sock, timer, abortDisp) = resources
+        if (alreadyAborted || resources == null) return
+        val sock = resources[0] as? KNodeNetSocket
+        val timer = resources[1] as? KNodeTimerHandle
+        val abortDisp = resources[2] as? KNodeDisposable
+        val resp = resources[3] as? HttpIncomingMessage
         timer?.cancel()
         abortDisp?.dispose()
         val err = requestOptions.signal?.reason ?: KNodeException("The operation was aborted", code = "ABORT_ERR")
+        failResponseSafely(resp, err)
         sock?.destroy(err)
         destroy(err)
     }
@@ -156,8 +161,15 @@ open class HttpClientRequest internal constructor(
             bodyBytes.isNotEmpty() -> bodyBytes
             else -> return KNodePromise.resolve(Unit, loop)
         }
-        sock.write(KNodeBuffer.wrap(combined))
-        return KNodePromise.resolve(Unit, loop)
+        val (wroteWithoutBackpressure, rejectedPromise) = writeSocketOrMapHangup(
+            sock,
+            KNodeBuffer.wrap(combined),
+            loop
+        )
+        if (rejectedPromise != null) {
+            return rejectedPromise
+        }
+        return if (wroteWithoutBackpressure) KNodePromise.resolve(Unit, loop) else sock.flush()
     }
 
     override fun finalWrite(): KNodePromise<Unit> {
@@ -178,9 +190,34 @@ open class HttpClientRequest internal constructor(
             else -> ByteArray(0)
         }
         if (payload.isNotEmpty()) {
-            sock.write(KNodeBuffer.wrap(payload))
+            val (_, rejectedPromise) = writeSocketOrMapHangup(
+                sock,
+                KNodeBuffer.wrap(payload),
+                loop
+            )
+            if (rejectedPromise != null) {
+                return rejectedPromise
+            }
         }
         return sock.flush()
+    }
+
+    private fun writeSocketOrMapHangup(
+        sock: KNodeNetSocket,
+        data: KNodeBuffer,
+        loop: KNodeEventLoop
+    ): Pair<Boolean, KNodePromise<Unit>?> = try {
+        sock.write(data) to null
+    } catch (err: KNodeException) {
+        val isPeerClosure = err.code == "ERR_STREAM_DESTROYED" || err.code == "ERR_SOCKET_CLOSED"
+        if (isPeerClosure && lock.withLock { !abortedFlag && currentResponse == null }) {
+            false to KNodePromise.reject(
+                KNodeException("Socket hang up before HTTP response headers were received", err, code = "ECONNRESET"),
+                loop
+            )
+        } else {
+            throw err
+        }
     }
 
     private fun isChunkedTransferEncoding(value: String?): Boolean =
@@ -219,6 +256,8 @@ open class HttpClientRequest internal constructor(
             val events = try {
                 respParser.feed(buf.toByteArray())
             } catch (err: Throwable) {
+                cleanupResources()
+                failResponseSafely(lock.withLock { currentResponse }, err)
                 emit("error", err)
                 sock.destroy(err)
                 return@onData
@@ -226,21 +265,39 @@ open class HttpClientRequest internal constructor(
             dispatchParseEvents(events, sock)
         }
         sock.onEnd {
+            var parseErr: Throwable? = null
             val tailEvents = try {
                 respParser.finishOnEof()
             } catch (err: Throwable) {
-                emit("error", err)
+                parseErr = err
                 emptyList()
             }
-            dispatchParseEvents(tailEvents, sock)
-            val resp = lock.withLock { currentResponse }
+            if (tailEvents.isNotEmpty()) {
+                dispatchParseEvents(tailEvents, sock)
+            }
+            val (resp, done, aborted) = lock.withLock {
+                Triple(currentResponse, finishedResponse, abortedFlag)
+            }
+            if (parseErr != null) {
+                cleanupResources()
+                failResponseSafely(resp, parseErr)
+                emit("error", parseErr)
+                return@onEnd
+            }
+            if (resp == null && !done && !aborted) {
+                cleanupResources()
+                emit("error", KNodeException("Socket hang up before HTTP response headers were received", code = "ECONNRESET"))
+                return@onEnd
+            }
             if (resp != null && !resp.complete) {
                 resp.markComplete()
             }
             cleanupResources()
         }
         sock.onError { err ->
+            val resp = lock.withLock { currentResponse }
             cleanupResources()
+            failResponseSafely(resp, err)
             emit("error", err)
         }
         return sock
@@ -286,6 +343,12 @@ open class HttpClientRequest internal constructor(
                 }
                 is Http1ParseSignal.RequestHead -> Unit
             }
+        }
+    }
+
+    private fun failResponseSafely(resp: HttpIncomingMessage?, err: Throwable) {
+        if (resp != null && !resp.complete) {
+            resp.failFromTransport(err)
         }
     }
 

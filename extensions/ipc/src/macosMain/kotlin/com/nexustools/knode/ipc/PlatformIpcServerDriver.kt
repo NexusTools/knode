@@ -1,6 +1,6 @@
 @file:OptIn(
     kotlinx.cinterop.ExperimentalForeignApi::class,
-    kotlin.concurrent.atomics.ExperimentalAtomicApi::class
+    kotlin.experimental.ExperimentalNativeApi::class
 )
 
 package com.nexustools.knode.ipc
@@ -11,8 +11,10 @@ import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
+import kotlinx.cinterop.free
 import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
+import kotlinx.cinterop.nativeHeap
 import kotlinx.cinterop.ptr
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,23 +26,92 @@ import kotlinx.coroutines.launch
 import platform.posix.EAGAIN
 import platform.posix.EINTR
 import platform.posix.EWOULDBLOCK
+import platform.posix.POLLERR
+import platform.posix.POLLHUP
 import platform.posix.POLLIN
+import platform.posix.POLLNVAL
 import platform.posix.SHUT_RDWR
 import platform.posix.accept
 import platform.posix.close
 import platform.posix.errno
 import platform.posix.geteuid
+import platform.posix.gettimeofday
 import platform.posix.pipe
 import platform.posix.poll
 import platform.posix.pollfd
+import platform.posix.pthread_cond_broadcast
+import platform.posix.pthread_cond_destroy
+import platform.posix.pthread_cond_init
+import platform.posix.pthread_cond_t
+import platform.posix.pthread_cond_timedwait
+import platform.posix.pthread_mutex_destroy
+import platform.posix.pthread_mutex_init
+import platform.posix.pthread_mutex_lock
+import platform.posix.pthread_mutex_t
+import platform.posix.pthread_mutex_unlock
 import platform.posix.shutdown
+import platform.posix.timespec
+import platform.posix.timeval
 import platform.posix.unlink
-import platform.posix.usleep
 import platform.posix.write
 import kotlin.concurrent.Volatile
-import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.native.ref.createCleaner
 
 internal actual class PlatformIpcServerDriver actual constructor() {
+
+    private class AcceptLoopGate {
+        private val mutex = nativeHeap.alloc<pthread_mutex_t>()
+        private val cond = nativeHeap.alloc<pthread_cond_t>()
+        private var exited = true
+
+        init {
+            pthread_mutex_init(mutex.ptr, null)
+            pthread_cond_init(cond.ptr, null)
+        }
+
+        fun markRunning() {
+            pthread_mutex_lock(mutex.ptr)
+            exited = false
+            pthread_mutex_unlock(mutex.ptr)
+        }
+
+        fun markExited() {
+            pthread_mutex_lock(mutex.ptr)
+            exited = true
+            pthread_cond_broadcast(cond.ptr)
+            pthread_mutex_unlock(mutex.ptr)
+        }
+
+        fun awaitExit(timeoutSeconds: Long = 2L) {
+            pthread_mutex_lock(mutex.ptr)
+            try {
+                if (!exited) {
+                    memScoped {
+                        val now = alloc<timeval>()
+                        gettimeofday(now.ptr, null)
+                        val deadline = alloc<timespec>()
+                        deadline.tv_sec = (now.tv_sec + timeoutSeconds).convert()
+                        deadline.tv_nsec = (now.tv_usec.toLong() * 1000L).convert()
+                        while (!exited) {
+                            val rc = pthread_cond_timedwait(cond.ptr, mutex.ptr, deadline.ptr)
+                            if (rc != 0 && rc != EINTR) {
+                                break
+                            }
+                        }
+                    }
+                }
+            } finally {
+                pthread_mutex_unlock(mutex.ptr)
+            }
+        }
+
+        fun destroy() {
+            pthread_cond_destroy(cond.ptr)
+            pthread_mutex_destroy(mutex.ptr)
+            nativeHeap.free(cond)
+            nativeHeap.free(mutex)
+        }
+    }
 
     private var xpcHandle: XpcListenerHandle? = null
     private var unixListenFd: Int = -1
@@ -49,10 +120,13 @@ internal actual class PlatformIpcServerDriver actual constructor() {
     private var acceptJob: Job? = null
     private var acceptScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var clientScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val acceptGate = AcceptLoopGate()
+
+    @Suppress("unused")
+    private val acceptGateCleaner = createCleaner(acceptGate) { it.destroy() }
 
     @Volatile
     private var stopped: Boolean = true
-    private val acceptFinished = AtomicBoolean(true)
 
     @Volatile
     private var boundAddress: IpcChannelAddress? = null
@@ -121,7 +195,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
         wakeupReadFd = wakePair.first
         wakeupWriteFd = wakePair.second
         boundAddress = resolved
-        acceptFinished.store(false)
+        acceptGate.markRunning()
 
         if (acceptScope.coroutineContext[Job]?.isActive != true) {
             acceptScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -140,10 +214,21 @@ internal actual class PlatformIpcServerDriver actual constructor() {
                         pfds[1].fd = wakePair.first
                         pfds[1].events = POLLIN.toShort()
                         pfds[1].revents = 0
-                        val rc = poll(pfds, 2u, 200)
+                        val rc = poll(pfds, 2u, -1)
+                        if (rc < 0) {
+                            if (errno == EINTR) return@memScoped false
+                            return@memScoped null
+                        }
+                        if ((pfds[1].revents.toInt() and (POLLIN or POLLHUP or POLLERR)) != 0 || stopped || unixListenFd != fd) {
+                            return@memScoped null
+                        }
+                        if ((pfds[0].revents.toInt() and POLLNVAL) != 0) {
+                            return@memScoped null
+                        }
                         rc > 0 && (pfds[0].revents.toInt() and POLLIN) != 0
                     }
-                    if (!ready || stopped || unixListenFd != fd) continue
+                    if (ready == null || stopped || unixListenFd != fd) break
+                    if (!ready) continue
                     val clientFd = accept(fd, null, null)
                     if (clientFd < 0) {
                         val err = errno
@@ -162,7 +247,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
                     clientScope.launch { onClientConnected(conn) }
                 }
             } finally {
-                acceptFinished.store(true)
+                acceptGate.markExited()
             }
         }
         return true
@@ -205,12 +290,10 @@ internal actual class PlatformIpcServerDriver actual constructor() {
         }
         if (fd >= 0) {
             shutdown(fd, SHUT_RDWR)
-            close(fd)
         }
-        var waitedUs = 0
-        while (!acceptFinished.load() && waitedUs < 2_000_000) {
-            usleep(1_000u)
-            waitedUs += 1_000
+        acceptGate.awaitExit()
+        if (fd >= 0) {
+            close(fd)
         }
         if (wRead >= 0) close(wRead)
         if (wWrite >= 0) close(wWrite)

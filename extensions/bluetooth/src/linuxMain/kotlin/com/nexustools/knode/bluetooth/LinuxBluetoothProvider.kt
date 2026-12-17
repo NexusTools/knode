@@ -12,17 +12,16 @@ import platform.posix.fclose
 import platform.posix.fgets
 import platform.posix.fopen
 import platform.posix.opendir
-import platform.posix.pclose
-import platform.posix.popen
 import platform.posix.readdir
 
 /**
- * Linux (`linuxX64` & `linuxArm64`) [BluetoothProvider] reading `/sys/class/bluetooth` HCI adapters,
- * `/var/lib/bluetooth` paired info descriptors, and `bluetoothctl devices`.
+ * Linux (`linuxX64` & `linuxArm64`) [BluetoothProvider] probing `/sys/class/bluetooth` HCI adapters
+ * and `/var/lib/bluetooth` cached descriptors without CLI shell-outs; BlueZ D-Bus GATT sessions
+ * are not wired and fail fast with [BluetoothException.NOT_SUPPORTED_ERROR].
  */
 internal class LinuxBluetoothProvider : BluetoothProvider {
     override val backendId: String = "linux-sysfs-bluez"
-    override val isSupported: Boolean = true
+    override val isSupported: Boolean = false
 
     private var notificationListener: ((String, String, String, ByteArray) -> Unit)? = null
     private var disconnectionListener: ((String) -> Unit)? = null
@@ -91,44 +90,21 @@ internal class LinuxBluetoothProvider : BluetoothProvider {
             }
         }
 
-        // Also query bluetoothctl devices if available on PATH
-        val btOut = readCommandOutput("bluetoothctl devices 2>/dev/null")
-        if (!btOut.isNullOrBlank()) {
-            for (line in btOut.lineSequence()) {
-                val trimmed = line.trim()
-                if (!trimmed.startsWith("Device ")) continue
-                val rest = trimmed.removePrefix("Device ").trim()
-                val spaceIdx = rest.indexOf(' ')
-                if (spaceIdx <= 0) continue
-                val addr = rest.substring(0, spaceIdx).trim()
-                val name = rest.substring(spaceIdx + 1).trim().ifBlank { null }
-                if (seen.add(addr)) {
-                    result.add(
-                        BluetoothDeviceInfo(
-                            id = addr,
-                            name = name,
-                            address = addr,
-                            paired = true
-                        )
-                    )
-                }
-            }
-        }
         return result
     }
 
-    override suspend fun scanDevices(options: BluetoothRequestOptions): List<BluetoothDeviceInfo> = getDevices()
+    override suspend fun scanDevices(options: BluetoothRequestOptions): List<BluetoothDeviceInfo> {
+        throw BluetoothException(
+            BluetoothException.NOT_SUPPORTED_ERROR,
+            "Bluetooth LE scanning on Linux requires BlueZ D-Bus adapter discovery bindings."
+        )
+    }
 
     override suspend fun connect(deviceId: String): BluetoothDeviceInfo {
-        val found = getDevices().firstOrNull { it.id == deviceId }
-            ?: throw BluetoothException(BluetoothException.NOT_FOUND_ERROR, "Bluetooth device '$deviceId' not found.")
-        if (!found.connected) {
-            throw BluetoothException(
-                BluetoothException.NOT_SUPPORTED_ERROR,
-                "GATT connection on Linux requires BlueZ D-Bus session access for '$deviceId'."
-            )
-        }
-        return found
+        throw BluetoothException(
+            BluetoothException.NOT_SUPPORTED_ERROR,
+            "GATT connection on Linux requires BlueZ D-Bus session access for '$deviceId'."
+        )
     }
 
     override suspend fun disconnect(deviceId: String) {
@@ -233,18 +209,6 @@ internal class LinuxBluetoothProvider : BluetoothProvider {
             fclose(fp)
         }
     }
-
-    private fun readCommandOutput(command: String): String? = memScoped {
-        val fp = popen(command, "r") ?: return@memScoped null
-        try {
-            val sb = StringBuilder()
-            val buf = allocArray<ByteVar>(2048)
-            while (fgets(buf, 2048, fp) != null) {
-                sb.append(buf.toKString())
-            }
-            sb.toString()
-        } finally {
-            pclose(fp)
-        }
-    }
 }
+
+internal actual fun createPlatformBluetoothProvider(): BluetoothProvider = LinuxBluetoothProvider()

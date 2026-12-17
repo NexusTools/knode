@@ -16,21 +16,29 @@ import com.nexustools.knode.system.dns.KNodeDnsWireCodec
 import com.nexustools.knode.exception.KNodeSystemException
 
 internal object NativeDnsWireMapper {
-    private var nextId = 200
-
-    fun nextQueryId(): Int {
-        nextId = (nextId + 1) and 0xFFFF
-        if (nextId == 0) nextId = 1
-        return nextId
-    }
+    fun nextQueryId(): Int = randomDnsQueryId()
 
     fun encodeQueryPacket(queryId: Int, hostname: String, rrtype: String): ByteArray {
         val type = KNodeDnsRecordType.valueOf(rrtype.trim().uppercase())
         return KNodeDnsWireCodec.encodeQuery(queryId, hostname, type, recursionDesired = true)
     }
 
-    fun decodeResponse(bytes: ByteArray, length: Int, hostname: String, rrtype: String): Pair<Boolean, List<DnsWireAnswer>> {
+    fun decodeResponse(
+        bytes: ByteArray,
+        length: Int,
+        expectedQueryId: Int,
+        hostname: String,
+        rrtype: String
+    ): Pair<Boolean, List<DnsWireAnswer>> {
         val pkt: KNodeDnsPacket = KNodeDnsWireCodec.decodePacket(bytes, 0, length)
+        if (pkt.id != expectedQueryId) {
+            throw KNodeSystemException(
+                "EBADRESP",
+                -3000,
+                "query$rrtype",
+                "query$rrtype DNS transaction ID mismatch (expected $expectedQueryId, got ${pkt.id})"
+            )
+        }
         val rcode = KNodeDnsResponseCode.fromCode(pkt.responseCode)
         if (rcode == KNodeDnsResponseCode.NXDOMAIN) {
             throw KNodeSystemException("ENOTFOUND", -3008, "query$rrtype", "query$rrtype ENOTFOUND $hostname")

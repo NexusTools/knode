@@ -73,6 +73,10 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
     @get:Optional
     abstract val additionalIncludedModuleStems: SetProperty<String>
 
+    @get:Input
+    @get:Optional
+    abstract val extraWindowsSystemLibs: ListProperty<String>
+
     @get:InputFiles
     @get:Classpath
     abstract val inputKlibs: ConfigurableFileCollection
@@ -116,7 +120,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
         val filterSet = resolveCombinedModuleStems()
         val konanHomeDir = try {
             resolveKonanHomeDirectory()
-        } catch (_: Throwable) {
+        } catch (_: GradleException) {
             null
         }
         val klibCandidates = resolveCombinedKlibCandidates(konanHomeDir)
@@ -283,6 +287,14 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                 KNodeNativeLinkerSupport.sha256Hex(material.toByteArray(Charsets.UTF_8)).take(24)
         }
 
+        val isWin = KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(target)
+        val isMac = KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(target)
+        val extraWinLibs = extraWindowsSystemLibs.orNull
+            ?.map { it.trim().removePrefix("-l") }
+            ?.filter { it.isNotEmpty() }
+            ?.distinct()
+            .orEmpty()
+
         val groupFingerprints = LinkedHashMap<String, String>()
         for (plan in plans) {
             val upstreams = transitiveUpstreamsByStem.getValue(plan.stem)
@@ -304,6 +316,9 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                 for (up in upstreams) {
                     append("up:").append(up).append('=').append(groupFingerprints.getValue(up)).append('|')
                 }
+                if (isWin && extraWinLibs.isNotEmpty()) {
+                    append("winLibs:").append(extraWinLibs.sorted().joinToString(",")).append('|')
+                }
                 for (uName in plan.uniqueNames) {
                     append("klib:").append(uName).append('=')
                         .append(klibStageAFingerprints.getValue(uName)).append('|')
@@ -316,8 +331,6 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
         val lockFile = File(cacheRoot, "build.lock")
         val facadeEntries = mutableListOf<Pair<File, File>>()
         val extraLinkLibs = mutableListOf<File>()
-        val isWin = KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(target)
-        val isMac = KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(target)
 
         RandomAccessFile(lockFile, "rw").use { raf ->
             raf.channel.lock().use {
@@ -350,7 +363,8 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                             shim = shim,
                             shimJar = shimJar,
                             partitioner = partitioner,
-                            forcedExportSymbols = catalog.forcedExportSymbolsForGroup(plan)
+                            forcedExportSymbols = catalog.forcedExportSymbolsForGroup(plan),
+                            extraWindowsSystemLibs = extraWinLibs
                         )
                     }
                     cachedGroupDirs[plan.stem] = persistentGroupDir
@@ -477,7 +491,8 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
         shim: KNodeKonanCompilerShim,
         shimJar: File,
         partitioner: KNodeWindowsCoffObjectPartitioner,
-        forcedExportSymbols: List<String>
+        forcedExportSymbols: List<String>,
+        extraWindowsSystemLibs: List<String> = emptyList()
     ) {
         val parentDir = persistentGroupDir.parentFile ?: error("Missing parent dir for $persistentGroupDir")
         parentDir.mkdirs()
@@ -657,7 +672,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                                 add("-Wl,--allow-multiple-definition")
                                 add("-linker-option")
                                 add("-Wl,--gc-sections")
-                                for (winLib in KNodeNativeLinkerSupport.WINDOWS_SYSTEM_LIBS) {
+                                for (winLib in KNodeNativeLinkerSupport.mergedWindowsSystemLibs(extraWindowsSystemLibs)) {
                                     add("-linker-option")
                                     add("-l$winLib")
                                 }
@@ -665,6 +680,19 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                                     groupKlibs = listOf(info),
                                     konanHomeDir = konanHomeDir,
                                     konanTarget = konanTarget
+                                )
+                                for (opt in klibOpts) {
+                                    add("-linker-option")
+                                    add(opt)
+                                }
+                            } else if (isMac && !useStaticStageA) {
+                                val klibOpts = KNodeNativeLinkerSupport.normalizeDirectLdOptions(
+                                    KNodeNativeLinkerSupport.collectGroupAndPlatformLinkerOpts(
+                                        groupKlibs = listOf(info),
+                                        konanHomeDir = konanHomeDir,
+                                        konanTarget = konanTarget
+                                    ),
+                                    isMac = true
                                 )
                                 for (opt in klibOpts) {
                                     add("-linker-option")
@@ -730,7 +758,8 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                                     weakExportsDefFile = defFile,
                                     outDll = probeStdlibDll,
                                     outImplib = stageAStdlibImplib,
-                                    strip = !debuggable
+                                    strip = !debuggable,
+                                    extraWindowsSystemLibs = extraWindowsSystemLibs
                                 )
                                 if (probeStdlibDll.exists()) {
                                     probeStdlibDll.delete()
@@ -769,7 +798,9 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                                     alreadyBuiltPlatformArchives = builtPlatArchives,
                                     upstreamLibs = probeUpstreamLibs,
                                     klibOpts = klibOpts,
-                                    workDir = objTmpDir
+                                    workDir = objTmpDir,
+                                    extraWindowsSystemLibs = extraWindowsSystemLibs,
+                                    partitioner = partitioner
                                 )
                                 partitioner.partitionObjectsIntoArchive(
                                     objectFiles = klibObjs + listOfNotNull(stubObj),
@@ -798,21 +829,17 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                             }
                         }
 
-                        objTmpDir.deleteRecursively()
-                        localStageADir.deleteRecursively()
+                        KNodeSymlinkPreservingCopy.deletePathNoFollow(objTmpDir.toPath())
+                        KNodeSymlinkPreservingCopy.deletePathNoFollow(localStageADir.toPath())
                         File(klibStagingDir, ".complete").writeText("ok\n", Charsets.UTF_8)
-                        if (persistentKlibDir.exists()) {
-                            persistentKlibDir.deleteRecursively()
-                        }
+                        KNodeSymlinkPreservingCopy.deletePathNoFollow(persistentKlibDir.toPath())
                         Files.move(
                             klibStagingDir.toPath(),
                             persistentKlibDir.toPath(),
                             StandardCopyOption.REPLACE_EXISTING
                         )
                     } finally {
-                        if (klibStagingDir.exists()) {
-                            klibStagingDir.deleteRecursively()
-                        }
+                        KNodeSymlinkPreservingCopy.deletePathNoFollow(klibStagingDir.toPath())
                     }
                 }
 
@@ -967,20 +994,17 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                         implibDir = implibDir,
                         strip = !debuggable,
                         workDir = stagingDir,
-                        partitioner = partitioner
+                        partitioner = partitioner,
+                        extraWindowsSystemLibs = extraWindowsSystemLibs
                     )
                 }
             }
 
             File(stagingDir, ".complete").writeText("ok\n", Charsets.UTF_8)
-            if (persistentGroupDir.exists()) {
-                persistentGroupDir.deleteRecursively()
-            }
+            KNodeSymlinkPreservingCopy.deletePathNoFollow(persistentGroupDir.toPath())
             Files.move(stagingDir.toPath(), persistentGroupDir.toPath(), StandardCopyOption.REPLACE_EXISTING)
         } finally {
-            if (stagingDir.exists()) {
-                stagingDir.deleteRecursively()
-            }
+            KNodeSymlinkPreservingCopy.deletePathNoFollow(stagingDir.toPath())
         }
     }
 

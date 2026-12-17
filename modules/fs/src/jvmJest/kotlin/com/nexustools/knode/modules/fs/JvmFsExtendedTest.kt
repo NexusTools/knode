@@ -3,8 +3,10 @@ package com.nexustools.knode.modules.fs
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.model.KNodeFsMkdirOptions
 import com.nexustools.knode.model.KNodeFsRmOptions
 import com.nexustools.knode.model.KNodeFsWatchEvent
+import com.nexustools.knode.model.KNodeFsWatchOptions
 import com.nexustools.knode.modules.os.KNodeOs
 import com.nexustools.knode.modules.path.KNodePath
 import com.nexustools.knode.runtime.KNodeProcess
@@ -46,6 +48,39 @@ val jvmFsExtendedSuite = jestSuite("JvmFsExtended") {
                     KNodeEventLoop.setCurrent(prevLoop)
                 }
                 expect(Files.exists(Paths.get(filePath))).toBe(true)
+
+                // Recursive watch catches subdirectory file events via knodeBlockingIoDispatcher
+                val subDir = KNodePath.join(workDir, "nested-watch-sub")
+                KNodeFs.mkdirSync(subDir, KNodeFsMkdirOptions(recursive = true))
+                val nestedFile = KNodePath.join(subDir, "deep.txt")
+                val recLoop = KNodeEventLoop()
+                val prevRecLoop = KNodeEventLoop.setCurrent(recLoop)
+                val recEvents = mutableListOf<KNodeFsWatchEvent>()
+                try {
+                    recLoop.withCurrent {
+                        val recWatcher = KNodeFs.watch(workDir, KNodeFsWatchOptions(recursive = true)) { ev ->
+                            recEvents.add(ev)
+                            if (ev.filename?.contains("deep.txt") == true) {
+                                // Stop once nested event is observed
+                            }
+                        }
+                        recWatcher.onChange { ev ->
+                            if (ev.filename?.contains("deep.txt") == true) {
+                                recWatcher.close()
+                            }
+                        }
+                        recLoop.setTimeout(150L) {
+                            KNodeFs.writeTextFileSync(nestedFile, "deep-v1")
+                        }
+                        recLoop.setTimeout(3000L) {
+                            recWatcher.close()
+                        }
+                    }
+                    recLoop.run()
+                } finally {
+                    KNodeEventLoop.setCurrent(prevRecLoop)
+                }
+                expect(recEvents.any { it.filename == "nested-watch-sub/deep.txt" }).toBe(true)
             } finally {
                 KNodeFs.rmSync(workDir, KNodeFsRmOptions(recursive = true, force = true))
             }

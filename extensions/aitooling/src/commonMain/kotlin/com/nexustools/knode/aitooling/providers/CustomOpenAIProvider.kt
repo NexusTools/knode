@@ -8,6 +8,7 @@ import com.nexustools.knode.codecs.BinaryObjectCodec
 import com.nexustools.knode.codecs.BinaryValue
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.model.KNodeFetchRequestInit
+import kotlinx.coroutines.CancellationException
 
 /**
  * Direct completion provider for custom OpenAI-compatible HTTP endpoints (Ollama, vLLM, OpenRouter, etc.).
@@ -21,7 +22,16 @@ class CustomOpenAIProvider(
 ) : BaseAIProvider(customPricing) {
     override val providerId: String = "custom-openai"
     val baseUrl: String = baseUrl.trim().trimEnd('/').ifBlank { "http://localhost:1234/v1" }
-    val apiKey: String = apiKey.ifBlank { "custom-key" }
+    val apiKey: String = apiKey.trim()
+
+    init {
+        if ((this.baseUrl == OpenAIProvider.DEFAULT_OPENAI_BASE_URL || this.baseUrl == OpenAIProvider.DEFAULT_GROK_BASE_URL) && this.apiKey.isBlank()) {
+            throw KNodeException(
+                message = "API key is required for ${this.baseUrl}.",
+                code = "ERR_MISSING_API_KEY"
+            )
+        }
+    }
     override val model: String = model.ifBlank { "local-model" }
 
     override suspend fun prompt(
@@ -100,6 +110,7 @@ class CustomOpenAIProvider(
             val parsed = try {
                 OpenAiWire.parseSseJson(dataStr)
             } catch (err: Throwable) {
+                if (err is CancellationException) throw err
                 throw KNodeException("Malformed Custom OpenAI SSE JSON line: ${err.message}", err, "ERR_SSE_PARSE")
             }
             if (parsed.errorMessage != null) {

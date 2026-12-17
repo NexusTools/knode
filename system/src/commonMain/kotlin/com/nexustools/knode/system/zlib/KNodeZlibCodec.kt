@@ -127,11 +127,13 @@ object KNodeZlibCodec {
         return writer.toByteArray()
     }
 
-    fun deflate(input: ByteArray, level: Int = 6): ByteArray {
+    fun deflate(input: ByteArray, level: Int = 6, dictionary: ByteArray? = null): ByteArray {
         val clampedLevel = normalizeLevel(level)
         val raw = deflateRaw(input, clampedLevel)
         val adler = adler32(input)
-        val out = ByteArray(2 + raw.size + 4)
+        val useDict = dictionary != null && dictionary.isNotEmpty()
+        val headerSize = if (useDict) 6 else 2
+        val out = ByteArray(headerSize + raw.size + 4)
         val cmf = 0x78 // CM=8 (DEFLATE), CINFO=7 (32K window)
         val flevel = when {
             clampedLevel == 0 -> 0
@@ -139,15 +141,18 @@ object KNodeZlibCodec {
             clampedLevel < 7 -> 2
             else -> 3
         }
-        var flg = flevel shl 6
+        var flg = (flevel shl 6) or (if (useDict) 0x20 else 0)
         val rem = ((cmf shl 8) or flg) % 31
         if (rem != 0) {
             flg += 31 - rem
         }
         out[0] = cmf.toByte()
         out[1] = flg.toByte()
-        raw.copyInto(out, destinationOffset = 2)
-        writeIntBE(out, 2 + raw.size, adler)
+        if (useDict) {
+            writeIntBE(out, 2, adler32(dictionary!!))
+        }
+        raw.copyInto(out, destinationOffset = headerSize)
+        writeIntBE(out, headerSize + raw.size, adler)
         return out
     }
 
@@ -174,7 +179,7 @@ object KNodeZlibCodec {
         return inflateRawAt(input, startOffset = 0, endOffset = input.size).bytes
     }
 
-    fun inflate(input: ByteArray): ByteArray {
+    fun inflate(input: ByteArray, dictionary: ByteArray? = null): ByteArray {
         if (input.size < 6) {
             throw zlibDataError("Truncated zlib stream (${input.size} bytes)", "inflate")
         }
@@ -192,11 +197,28 @@ object KNodeZlibCodec {
             throw zlibDataError("Invalid zlib window size info: $cinfo", "inflate")
         }
         val hasDict = (flg and 0x20) != 0
-        if (hasDict) {
-            throw zlibDataError("Preset zlib dictionary is not supported without dictionary bytes", "inflate")
+        val payloadStart = if (hasDict) {
+            if (input.size < 10) {
+                throw zlibDataError("Truncated zlib dictionary header (${input.size} bytes)", "inflate")
+            }
+            if (dictionary == null) {
+                throw KNodeSystemException(
+                    code = "Z_NEED_DICT",
+                    errno = 2,
+                    syscall = "inflate",
+                    message = "Z_NEED_DICT: preset dictionary required"
+                )
+            }
+            val expectedDictId = readIntBE(input, 2)
+            val actualDictId = adler32(dictionary)
+            if (expectedDictId != actualDictId) {
+                throw zlibDataError("Zlib preset dictionary Adler-32 mismatch", "inflate")
+            }
+            6
+        } else {
+            2
         }
-        val payloadStart = 2
-        val result = inflateRawAt(input, payloadStart, input.size - 4)
+        val result = inflateRawAt(input, payloadStart, input.size - 4, dictionary = dictionary)
         val trailerOffset = result.nextByteOffset
         if (trailerOffset + 4 > input.size) {
             throw zlibDataError("Missing zlib Adler-32 trailer", "inflate")
@@ -213,64 +235,75 @@ object KNodeZlibCodec {
     }
 
     fun gunzip(input: ByteArray): ByteArray {
-        if (input.size < 18) {
-            throw zlibDataError("Truncated gzip stream (${input.size} bytes)", "gunzip")
-        }
-        val id1 = input[0].toInt() and 0xFF
-        val id2 = input[1].toInt() and 0xFF
-        val cm = input[2].toInt() and 0xFF
-        if (id1 != 0x1F || id2 != 0x8B || cm != 8) {
-            throw zlibDataError("Invalid gzip header magic or method ($id1,$id2,$cm)", "gunzip")
-        }
-        val flg = input[3].toInt() and 0xFF
-        if ((flg and 0xE0) != 0) {
-            throw zlibDataError("Reserved gzip header flags set: 0x${flg.toString(16)}", "gunzip")
-        }
-        var pos = 10
-        if ((flg and 0x04) != 0) {
-            if (pos + 2 > input.size) throw zlibDataError("Truncated gzip FEXTRA length", "gunzip")
-            val xlen = (input[pos].toInt() and 0xFF) or ((input[pos + 1].toInt() and 0xFF) shl 8)
-            pos += 2
-            if (pos + xlen > input.size) throw zlibDataError("Truncated gzip FEXTRA field", "gunzip")
-            pos += xlen
-        }
-        if ((flg and 0x08) != 0) {
-            pos = skipZeroTerminated(input, pos, "FNAME")
-        }
-        if ((flg and 0x10) != 0) {
-            pos = skipZeroTerminated(input, pos, "FCOMMENT")
-        }
-        if ((flg and 0x02) != 0) {
-            if (pos + 2 > input.size) throw zlibDataError("Truncated gzip FHCRC", "gunzip")
-            val expectedHcrc = (input[pos].toInt() and 0xFF) or ((input[pos + 1].toInt() and 0xFF) shl 8)
-            val actualHcrc = crc32(input, 0, pos) and 0xFFFF
-            if (expectedHcrc != actualHcrc) {
-                throw zlibDataError("Gzip FHCRC mismatch", "gunzip")
+        var memberStart = 0
+        var multiOut: ByteAccumulator? = null
+        while (memberStart < input.size) {
+            if (input.size - memberStart < 18) {
+                throw zlibDataError("Truncated gzip stream (${input.size - memberStart} bytes)", "gunzip")
             }
-            pos += 2
-        }
+            val id1 = input[memberStart].toInt() and 0xFF
+            val id2 = input[memberStart + 1].toInt() and 0xFF
+            val cm = input[memberStart + 2].toInt() and 0xFF
+            if (id1 != 0x1F || id2 != 0x8B || cm != 8) {
+                throw zlibDataError("Invalid gzip header magic or method ($id1,$id2,$cm)", "gunzip")
+            }
+            val flg = input[memberStart + 3].toInt() and 0xFF
+            if ((flg and 0xE0) != 0) {
+                throw zlibDataError("Reserved gzip header flags set: 0x${flg.toString(16)}", "gunzip")
+            }
+            var pos = memberStart + 10
+            if ((flg and 0x04) != 0) {
+                if (pos + 2 > input.size) throw zlibDataError("Truncated gzip FEXTRA length", "gunzip")
+                val xlen = (input[pos].toInt() and 0xFF) or ((input[pos + 1].toInt() and 0xFF) shl 8)
+                pos += 2
+                if (pos + xlen > input.size) throw zlibDataError("Truncated gzip FEXTRA field", "gunzip")
+                pos += xlen
+            }
+            if ((flg and 0x08) != 0) {
+                pos = skipZeroTerminated(input, pos, "FNAME")
+            }
+            if ((flg and 0x10) != 0) {
+                pos = skipZeroTerminated(input, pos, "FCOMMENT")
+            }
+            if ((flg and 0x02) != 0) {
+                if (pos + 2 > input.size) throw zlibDataError("Truncated gzip FHCRC", "gunzip")
+                val expectedHcrc = (input[pos].toInt() and 0xFF) or ((input[pos + 1].toInt() and 0xFF) shl 8)
+                val actualHcrc = crc32(input, memberStart, pos - memberStart) and 0xFFFF
+                if (expectedHcrc != actualHcrc) {
+                    throw zlibDataError("Gzip FHCRC mismatch", "gunzip")
+                }
+                pos += 2
+            }
 
-        val result = inflateRawAt(input, pos, input.size - 8)
-        val trailerOffset = result.nextByteOffset
-        if (trailerOffset + 8 > input.size) {
-            throw zlibDataError("Missing gzip CRC32/ISIZE trailer", "gunzip")
+            val result = inflateRawAt(input, pos, input.size - 8)
+            val trailerOffset = result.nextByteOffset
+            if (trailerOffset + 8 > input.size) {
+                throw zlibDataError("Missing gzip CRC32/ISIZE trailer", "gunzip")
+            }
+            val expectedCrc = readIntLE(input, trailerOffset)
+            val expectedSize = readIntLE(input, trailerOffset + 4)
+            val actualCrc = crc32(result.bytes)
+            if (expectedCrc != actualCrc) {
+                throw zlibDataError(
+                    "Gzip CRC-32 mismatch: expected 0x${expectedCrc.toUInt().toString(16)}, got 0x${actualCrc.toUInt().toString(16)}",
+                    "gunzip"
+                )
+            }
+            if (expectedSize != result.bytes.size) {
+                throw zlibDataError(
+                    "Gzip ISIZE mismatch: expected ${expectedSize.toUInt()}, got ${result.bytes.size.toUInt()}",
+                    "gunzip"
+                )
+            }
+            val nextMember = trailerOffset + 8
+            if (memberStart == 0 && nextMember == input.size) {
+                return result.bytes
+            }
+            val acc = multiOut ?: ByteAccumulator(maxOf(64, result.bytes.size * 2)).also { multiOut = it }
+            acc.appendSlice(result.bytes, 0, result.bytes.size)
+            memberStart = nextMember
         }
-        val expectedCrc = readIntLE(input, trailerOffset)
-        val expectedSize = readIntLE(input, trailerOffset + 4)
-        val actualCrc = crc32(result.bytes)
-        if (expectedCrc != actualCrc) {
-            throw zlibDataError(
-                "Gzip CRC-32 mismatch: expected 0x${expectedCrc.toUInt().toString(16)}, got 0x${actualCrc.toUInt().toString(16)}",
-                "gunzip"
-            )
-        }
-        if (expectedSize != result.bytes.size) {
-            throw zlibDataError(
-                "Gzip ISIZE mismatch: expected ${expectedSize.toUInt()}, got ${result.bytes.size.toUInt()}",
-                "gunzip"
-            )
-        }
-        return result.bytes
+        return multiOut?.toByteArray() ?: throw zlibDataError("Truncated gzip stream (0 bytes)", "gunzip")
     }
 
     private fun skipZeroTerminated(input: ByteArray, start: Int, fieldName: String): Int {
@@ -419,10 +452,16 @@ object KNodeZlibCodec {
     private fun inflateRawAt(
         input: ByteArray,
         startOffset: Int,
-        endOffset: Int
+        endOffset: Int,
+        dictionary: ByteArray? = null
     ): InflateResult {
         val reader = BitReader(input, startOffset, endOffset)
-        val out = ByteAccumulator(maxOf(64, (endOffset - startOffset) * 2))
+        val dictLen = if (dictionary != null && dictionary.isNotEmpty()) minOf(dictionary.size, WINDOW_SIZE) else 0
+        val out = ByteAccumulator(maxOf(64, (endOffset - startOffset) * 2 + dictLen))
+        if (dictLen > 0) {
+            val dictStart = dictionary!!.size - dictLen
+            out.appendSlice(dictionary, dictStart, dictLen)
+        }
         var isFinal = false
         while (!isFinal) {
             isFinal = reader.readBits(1) == 1
@@ -438,7 +477,7 @@ object KNodeZlibCodec {
             }
         }
         reader.alignToByte()
-        return InflateResult(out.toByteArray(), reader.bytePosition())
+        return InflateResult(out.toByteArray(dictLen), reader.bytePosition())
     }
 
     private fun decodeStoredBlock(reader: BitReader, out: ByteAccumulator) {
@@ -805,5 +844,8 @@ object KNodeZlibCodec {
         }
 
         fun toByteArray(): ByteArray = buffer.copyOf(size)
+
+        fun toByteArray(startOffset: Int): ByteArray =
+            if (startOffset <= 0) toByteArray() else buffer.copyOfRange(startOffset, size)
     }
 }

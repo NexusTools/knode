@@ -1,0 +1,164 @@
+package = com.nexustools.knode.modules.tls.applenw
+language = Objective-C
+headers = Network/Network.h Foundation/Foundation.h
+compilerOpts = -fobjc-arc
+linkerOpts = -framework Network -framework Foundation
+---
+#import <Network/Network.h>
+#import <Foundation/Foundation.h>
+#import <dispatch/dispatch.h>
+#import <stdint.h>
+#import <stdbool.h>
+#import <string.h>
+
+typedef struct {
+    int32_t bytesRead;
+    bool isComplete;
+    bool isFinal;
+    bool hasError;
+    int32_t errorDomain;
+    int32_t errorCode;
+} knode_nw_receive_result_t;
+
+static inline knode_nw_receive_result_t knode_nw_connection_receive_sync(
+    id _Nullable connectionObj,
+    void * _Nullable outBuf,
+    int32_t maxBytes
+) {
+    __block knode_nw_receive_result_t result;
+    memset(&result, 0, sizeof(result));
+    if (connectionObj == nil || maxBytes <= 0) {
+        return result;
+    }
+    nw_connection_t conn = (nw_connection_t)connectionObj;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    if (sem == NULL) {
+        result.hasError = true;
+        result.errorDomain = (int32_t)nw_error_domain_posix;
+        result.errorCode = 12;
+        return result;
+    }
+
+    __block uint8_t * _Nullable blockOutBuf = (uint8_t *)outBuf;
+    __block int32_t blockMaxBytes = maxBytes;
+
+    nw_connection_receive(
+        conn,
+        1u,
+        (uint32_t)maxBytes,
+        ^(dispatch_data_t _Nullable content,
+          nw_content_context_t _Nullable context,
+          bool is_complete,
+          nw_error_t _Nullable error) {
+            if (content != NULL && blockOutBuf != NULL) {
+                size_t total = dispatch_data_get_size(content);
+                size_t toCopy = total < (size_t)blockMaxBytes ? total : (size_t)blockMaxBytes;
+                if (toCopy > 0) {
+                    __block size_t written = 0;
+                    dispatch_data_apply(
+                        content,
+                        ^bool(dispatch_data_t _Nonnull region,
+                              size_t offset,
+                              const void * _Nonnull buffer,
+                              size_t size) {
+                            (void)region;
+                            (void)offset;
+                            if (written >= toCopy) {
+                                return false;
+                            }
+                            size_t remaining = toCopy - written;
+                            size_t chunk = size < remaining ? size : remaining;
+                            if (chunk > 0 && buffer != NULL) {
+                                memcpy(blockOutBuf + written, buffer, chunk);
+                                written += chunk;
+                            }
+                            return written < toCopy;
+                        }
+                    );
+                    result.bytesRead = (int32_t)written;
+                }
+            }
+            if (error != NULL) {
+                result.hasError = true;
+                result.errorDomain = (int32_t)nw_error_get_error_domain(error);
+                result.errorCode = (int32_t)nw_error_get_error_code(error);
+            }
+            result.isComplete = is_complete;
+            result.isFinal = is_complete && (context != NULL
+                ? nw_content_context_get_is_final(context)
+                : (result.bytesRead == 0 && !result.hasError));
+            dispatch_semaphore_signal(sem);
+        }
+    );
+
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    return result;
+}
+
+typedef struct {
+    bool hasError;
+    int32_t errorDomain;
+    int32_t errorCode;
+} knode_nw_send_result_t;
+
+static inline knode_nw_send_result_t knode_nw_connection_send_sync(
+    id _Nullable connectionObj,
+    const void * _Nullable data,
+    int32_t length
+) {
+    __block knode_nw_send_result_t result;
+    memset(&result, 0, sizeof(result));
+    if (connectionObj == nil || data == NULL || length <= 0) {
+        return result;
+    }
+    nw_connection_t conn = (nw_connection_t)connectionObj;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    if (sem == NULL) {
+        result.hasError = true;
+        result.errorDomain = (int32_t)nw_error_domain_posix;
+        result.errorCode = 12;
+        return result;
+    }
+
+    dispatch_data_t dispData = dispatch_data_create(
+        data,
+        (size_t)length,
+        NULL,
+        DISPATCH_DATA_DESTRUCTOR_DEFAULT
+    );
+    nw_connection_send(
+        conn,
+        dispData,
+        NW_CONNECTION_DEFAULT_MESSAGE_CONTEXT,
+        true,
+        ^(nw_error_t _Nullable error) {
+            if (error != NULL) {
+                result.hasError = true;
+                result.errorDomain = (int32_t)nw_error_get_error_domain(error);
+                result.errorCode = (int32_t)nw_error_get_error_code(error);
+            }
+            dispatch_semaphore_signal(sem);
+        }
+    );
+
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    return result;
+}
+
+static inline void knode_nw_connection_send_final(
+    id _Nullable connectionObj
+) {
+    if (connectionObj == nil) {
+        return;
+    }
+    nw_connection_t conn = (nw_connection_t)connectionObj;
+    nw_connection_send(
+        conn,
+        NULL,
+        NW_CONNECTION_FINAL_MESSAGE_CONTEXT,
+        true,
+        ^(nw_error_t _Nullable error) {
+            (void)error;
+        }
+    );
+}

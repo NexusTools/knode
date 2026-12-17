@@ -43,10 +43,52 @@ private data class ReflectorUserRecord(
     override fun hashCode(): Int = id.hashCode()
 }
 
+private class CustomCodecNumberJvm(private val raw: Double) : Number() {
+    override fun toByte(): Byte = raw.toInt().toByte()
+    override fun toDouble(): Double = raw
+    override fun toFloat(): Float = raw.toFloat()
+    override fun toInt(): Int = raw.toInt()
+    override fun toLong(): Long = raw.toLong()
+    override fun toShort(): Short = raw.toInt().toShort()
+}
+
 private class NoArgMutableModel {
     var count: Int = 0
     var title: String = ""
 }
+
+private abstract class AbstractReflectorTarget(val x: Int = 1)
+
+private class MultiArgNoDefaults(val code: Int, val title: String)
+
+private open class FinalAndStaticFieldsModel {
+    val immutableVal: Int = 5
+    var mutableTitle: String = "init"
+    companion object {
+        const val CONST_TAG: String = "skip"
+    }
+}
+
+private data class GenericWildcardHolder(
+    val numbers: List<out Number> = emptyList(),
+    val taggedMap: Map<String, out Any?> = emptyMap()
+)
+
+private data class AllArraysAndDefaultsRecord(
+    val requiredInt: Int = 77,
+    val optionalName: String? = "default-opt",
+    val flags: BooleanArray = booleanArrayOf(true),
+    val bytes: ByteArray = byteArrayOf(1),
+    val shorts: ShortArray = shortArrayOf(2),
+    val chars: CharArray = charArrayOf('a'),
+    val longs: LongArray = longArrayOf(3L),
+    val floats: FloatArray = floatArrayOf(1.5f),
+    val doubles: DoubleArray = doubleArrayOf(2.5),
+    val setOfNums: Set<Int> = emptySet(),
+    val dict: Map<String, Int> = emptyMap(),
+    val nestedList: List<String> = emptyList(),
+    val anyVal: Any? = null
+)
 
 private open class BaseInheritedModel(var baseField: String = "base")
 
@@ -147,6 +189,124 @@ val binaryObjectReflectorJvmSuite = jestSuite("BinaryObjectReflectorJvm") {
             expect(rehydrated.floatVal).toBe(2.5f)
             expect(rehydrated.doubleVal).toBe(7.75)
             expect(rehydrated.stringArr).toEqual(arrayOf("one", "two"))
+
+            val customNumVal = BinaryValue.ofNumber(CustomCodecNumberJvm(12.5))
+            expect(customNumVal.isFloatingPoint).toBe(true)
+            expect(customNumVal.asDouble()).toBe(12.5)
+        }
+
+        it("fails fast on InaccessibleObjectException and uses explicit BinaryCodec before reflection") {
+            BinaryCodecRegistry.register(object : BinaryCodec<java.io.File> {
+                override fun encode(value: java.io.File): BinaryValue = BinaryValue.ofString(value.path)
+                override fun decode(value: BinaryValue): java.io.File = java.io.File(value.asString() ?: "")
+            })
+            try {
+                val encodedFile = BinaryObjectCodec.toValue(java.io.File("sample.txt"))
+                expect(encodedFile.asString()).toBe("sample.txt")
+                expect(BinaryObjectCodec.fromValue<java.io.File>(encodedFile)?.path).toBe("sample.txt")
+            } finally {
+                BinaryCodecRegistry.unregister<java.io.File>()
+            }
+
+            if (Runtime.version().feature() >= 17) {
+                expect {
+                    BinaryObjectReflector.extractObjectFields(java.time.Instant.ofEpochSecond(123456L))
+                }.toThrow(java.lang.reflect.InaccessibleObjectException::class)
+            }
+        }
+
+        it("covers primitive arrays, null default mask handling, type mismatches, and abstract targets") {
+            expect(BinaryObjectCodec.fromValue<Runnable>(BinaryValue.ofObject(emptyMap()))).toBeNull()
+            expect(BinaryObjectCodec.fromValue<AbstractReflectorTarget>(BinaryValue.ofObject(emptyMap()))).toBeNull()
+            expect(BinaryObjectReflector.resolveEnumConstant(ReflectorNestedTag::class, "X", null)).toBeNull()
+
+            val fullInput = BinaryValue.ofObject(
+                linkedMapOf(
+                    "requiredInt" to BinaryValue.Null,
+                    "optionalName" to BinaryValue.Null,
+                    "flags" to BinaryValue.ofArray(listOf(BinaryValue.ofBoolean(false), BinaryValue.ofBoolean(true))),
+                    "bytes" to BinaryValue.ofBytes(byteArrayOf(9, 10)),
+                    "shorts" to BinaryValue.ofArray(listOf(BinaryValue.ofInt16(4), BinaryValue.ofInt16(5))),
+                    "chars" to BinaryValue.ofString("XY"),
+                    "longs" to BinaryValue.ofArray(listOf(BinaryValue.ofInt64(99L))),
+                    "floats" to BinaryValue.ofArray(listOf(BinaryValue.ofFloat32(3.25f))),
+                    "doubles" to BinaryValue.ofArray(listOf(BinaryValue.ofFloat64(8.5))),
+                    "setOfNums" to BinaryValue.ofArray(listOf(BinaryValue.ofInt32(10))),
+                    "dict" to BinaryValue.ofMap(linkedMapOf("a" to BinaryValue.ofInt32(2))),
+                    "nestedList" to BinaryValue.ofArray(listOf(BinaryValue.ofString("ok"))),
+                    "anyVal" to BinaryValue.ofString("plain-any")
+                )
+            )
+            val instantiated = BinaryObjectCodec.fromValue<AllArraysAndDefaultsRecord>(fullInput)!!
+            expect(instantiated.requiredInt).toBe(77)
+            expect(instantiated.optionalName).toBeNull()
+            expect(instantiated.flags).toEqual(booleanArrayOf(false, true))
+            expect(instantiated.bytes).toEqual(byteArrayOf(9, 10))
+            expect(instantiated.shorts).toEqual(shortArrayOf(4, 5))
+            expect(instantiated.chars).toEqual(charArrayOf('X', 'Y'))
+            expect(instantiated.longs).toEqual(longArrayOf(99L))
+            expect(instantiated.floats).toEqual(floatArrayOf(3.25f))
+            expect(instantiated.doubles).toEqual(doubleArrayOf(8.5))
+            expect(instantiated.setOfNums).toEqual(setOf(10))
+            expect(instantiated.dict).toEqual(mapOf("a" to 2))
+            expect(instantiated.nestedList).toEqual(listOf("ok"))
+            expect(instantiated.anyVal).toBe("plain-any")
+
+            // Mismatched container types yield nulls -> fallback/null safely handled
+            val mismatched = BinaryObjectReflector.instantiateObject(
+                DerivedReflectorModel::class,
+                linkedMapOf("stringArr" to BinaryValue.ofInt32(5)),
+                null
+            )!!
+            expect(mismatched.stringArr).toBeNull()
+
+            // Non-default constructor invocation, incomplete primitives returning default, wildcards, and container mismatches
+            val multiArg = BinaryObjectReflector.instantiateObject(
+                MultiArgNoDefaults::class,
+                linkedMapOf("code" to BinaryValue.ofInt32(8), "title" to BinaryValue.ofString("ok")),
+                null
+            )!!
+            expect(multiArg.code).toBe(8)
+            expect(multiArg.title).toBe("ok")
+
+            val fallbackMulti = MultiArgNoDefaults(1, "fb")
+            expect(
+                BinaryObjectReflector.instantiateObject(
+                    MultiArgNoDefaults::class,
+                    linkedMapOf("title" to BinaryValue.ofString("missing-int")),
+                    fallbackMulti
+                )
+            ).toBe(fallbackMulti)
+
+            val noArgWithMissingField = BinaryObjectReflector.instantiateObject(
+                FinalAndStaticFieldsModel::class,
+                linkedMapOf("mutableTitle" to BinaryValue.ofString("updated")),
+                null
+            )!!
+            expect(noArgWithMissingField.mutableTitle).toBe("updated")
+
+            val wildcardVal = BinaryValue.ofObject(
+                linkedMapOf(
+                    "numbers" to BinaryValue.ofArray(listOf(BinaryValue.ofInt32(3), BinaryValue.ofFloat64(4.5))),
+                    "taggedMap" to BinaryValue.ofMap(linkedMapOf("k" to BinaryValue.ofString("v")))
+                )
+            )
+            val wildcardDecoded = BinaryObjectCodec.fromValue<GenericWildcardHolder>(wildcardVal)!!
+            expect(wildcardDecoded.numbers.size).toBe(2)
+            expect(wildcardDecoded.taggedMap["k"]).toBe("v")
+
+            val badContainers = BinaryObjectReflector.instantiateObject(
+                AllArraysAndDefaultsRecord::class,
+                linkedMapOf(
+                    "setOfNums" to BinaryValue.ofInt32(1),
+                    "dict" to BinaryValue.ofInt32(1),
+                    "nestedList" to BinaryValue.ofInt32(1)
+                ),
+                null
+            )!!
+            expect(badContainers.setOfNums).toEqual(emptySet<Int>())
+            expect(badContainers.dict).toEqual(emptyMap<String, Int>())
+            expect(badContainers.nestedList).toEqual(emptyList<String>())
         }
     }
 }

@@ -15,6 +15,7 @@ import com.nexustools.knode.mail.common.MailSecurityMode
 import com.nexustools.knode.model.KNodeNetConnectOptions
 import com.nexustools.knode.modules.net.KNodeNet
 import com.nexustools.knode.modules.tls.KNodeTls
+import com.nexustools.knode.modules.tls.KNodeTlsUpgrade
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.promise.KNodePromiseResolvers
 import com.nexustools.knode.runtime.KNodeModuleId
@@ -141,7 +142,7 @@ open class ImapClient(
         detachTransport()
         val leftover = wireReader.drainLeftoverBytes()
         wireReader.reset()
-        ImapTlsUpgrader.upgradeClient(
+        KNodeTlsUpgrade.upgradeClient(
             socket = rawSock,
             initialBufferedBytes = leftover,
             tlsOptions = options.tlsOptions.copy(

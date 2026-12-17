@@ -59,11 +59,11 @@ val workerThreadsConformanceSpec = jestSuite("WorkerThreadsConformance") {
 
         it("runs isolated worker entrypoints with workerData and parentPort messaging") {
             val wt = KNode.workerThreads
-            if (ConformancePlatformSupport.isBrowserSandbox || ConformancePlatformSupport.isIosSandbox) {
+            if (ConformancePlatformSupport.isBrowserSandbox) {
                 expect { wt.createWorker("missing-worker") }.toThrow(KNodeUnsupportedCapabilityException::class)
                 return@it
             }
-            if (KNodeProcess.platform == "js") {
+            if (ConformancePlatformSupport.isNodeJs || KNodeProcess.platform == "js") {
                 return@it
             }
 

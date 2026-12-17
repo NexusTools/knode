@@ -49,7 +49,7 @@ val knodePunycodeSuite = jestSuite("KNodePunycode") {
             expect(KNodePunycode.ucs2.encode(decoded.toList())).toBe("a\uD83D\uDE00b")
 
             // Unpaired high surrogate preserved in ucs2.decode
-            val unpaired = KNodePunycode.ucs2.decode("\uD83Dx")
+            val unpaired = KNodePunycode.ucs2.decode(charArrayOf(0xD83D.toChar(), 'x').concatToString())
             expect(unpaired).toEqual(intArrayOf(0xD83D, 0x78))
 
             expect {

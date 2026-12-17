@@ -4,6 +4,7 @@ package com.nexustools.knode.apple
 
 import com.nexustools.knode.exception.KNodeSystemException
 import com.nexustools.knode.runtime.KNodeDynamicLibraryLoader
+import com.nexustools.knode.runtime.KNodeInternalNativeSpi
 import com.nexustools.knode.runtime.KNodeNativeLibraryLoaderHook
 import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.CFunction
@@ -34,6 +35,7 @@ object AppleDynamicLibraryLoader : KNodeNativeLibraryLoaderHook {
         KNodeDynamicLibraryLoader.registerNativeLoader(this)
     }
 
+    @OptIn(KNodeInternalNativeSpi::class)
     override fun loadModuleSymbol(sharedLibStem: String, symbolName: String): Boolean {
         val cleanStem = sharedLibStem.trim()
         val cleanSymbol = symbolName.trim()
@@ -63,6 +65,7 @@ object AppleDynamicLibraryLoader : KNodeNativeLibraryLoaderHook {
     override fun isLibraryLoaded(sharedLibStem: String): Boolean =
         lock.withLock { loadedLibraries.containsKey(sharedLibStem.trim()) }
 
+    @KNodeInternalNativeSpi
     fun openLibrary(sharedLibStemOrPath: String, global: Boolean = false): COpaquePointer {
         return openLibraryOrNull(sharedLibStemOrPath, global) ?: run {
             val err = dlerror()?.toKString() ?: "dlopen failed"
@@ -76,6 +79,7 @@ object AppleDynamicLibraryLoader : KNodeNativeLibraryLoaderHook {
         }
     }
 
+    @KNodeInternalNativeSpi
     fun openLibraryOrNull(sharedLibStemOrPath: String, global: Boolean = false): COpaquePointer? {
         val key = sharedLibStemOrPath.trim()
         if (key.isEmpty()) return null
@@ -93,6 +97,7 @@ object AppleDynamicLibraryLoader : KNodeNativeLibraryLoaderHook {
         return null
     }
 
+    @KNodeInternalNativeSpi
     fun findSymbol(handle: COpaquePointer, symbolName: String): COpaquePointer? {
         dlerror()
         return dlsym(handle, symbolName)

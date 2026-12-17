@@ -6,7 +6,6 @@ import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlin.time.Clock
-import kotlin.time.TimeSource
 
 internal actual class KNodePlatformWaitSignal actual constructor() {
     actual fun signal() {
@@ -24,9 +23,19 @@ internal actual class KNodePlatformWaitSignal actual constructor() {
 }
 
 internal actual object KNodeLoopPlatformSupport {
-    private val monotonicOrigin = TimeSource.Monotonic.markNow()
     private var currentJsLoop: KNodeEventLoop? = null
     private var currentJsInternalFrameDepth: Int = 0
+    private val defaultHook: KNodeEventLoopHook = object : KNodeEventLoopHook {
+        override val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
+
+        override fun currentTimeMillis(): Long = Clock.System.now().toEpochMilliseconds()
+
+        override fun monotonicNanos(): Long = knodeMonotonicNanos()
+
+        override fun wakeUp() {
+            // Single-threaded JS/Wasm scheduling wakes up through runAsync() coroutine dispatch.
+        }
+    }
 
     actual fun currentLoop(): KNodeEventLoop? = currentJsLoop
 
@@ -40,15 +49,5 @@ internal actual object KNodeLoopPlatformSupport {
         currentJsInternalFrameDepth = depth.coerceAtLeast(0)
     }
 
-    actual fun createDefaultHook(): KNodeEventLoopHook = object : KNodeEventLoopHook {
-        override val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default
-
-        override fun currentTimeMillis(): Long = Clock.System.now().toEpochMilliseconds()
-
-        override fun monotonicNanos(): Long = monotonicOrigin.elapsedNow().inWholeNanoseconds
-
-        override fun wakeUp() {
-            // Single-threaded JS/Wasm scheduling wakes up through runAsync() coroutine dispatch.
-        }
-    }
+    actual fun createDefaultHook(): KNodeEventLoopHook = defaultHook
 }

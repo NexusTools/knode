@@ -90,6 +90,9 @@ kotlin {
                 implementation(libs.kotlinx.coroutines.core)
             }
         }
+        named("systemMain").dependencies {
+            implementation(project(":system"))
+        }
         named("androidMain").dependencies {
             implementation(project(":mobile"))
         }

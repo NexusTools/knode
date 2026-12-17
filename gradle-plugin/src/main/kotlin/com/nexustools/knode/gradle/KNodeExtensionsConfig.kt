@@ -402,22 +402,7 @@ open class KNodeExtensionsConfig {
     open fun enabledExtensionModulePathsForTarget(targetScope: KNodeTargetScope): List<String> {
         val isBrowserWeb = targetScope == KNodeTargetScope.WEB || targetScope == KNodeTargetScope.WEB_COMMON
         return enabledExtensionModulePaths().filter { modulePath ->
-            if (!isBrowserWeb) {
-                true
-            } else {
-                when (modulePath) {
-                    MODULE_IPC,
-                    MODULE_WEBSOCKETS_SERVER,
-                    MODULE_SOCKETIO_SERVER,
-                    MODULE_FTP_CLIENT,
-                    MODULE_FTP_SERVER,
-                    MODULE_MAIL_SMTP,
-                    MODULE_MAIL_IMAP,
-                    MODULE_MAIL_POP3,
-                    MODULE_MYSQL -> false
-                    else -> true
-                }
-            }
+            !isBrowserWeb || modulePath !in KNodeBuiltinExtensionCatalog.WEB_EXCLUDED_MODULE_PATHS
         }
     }
 
@@ -427,70 +412,8 @@ open class KNodeExtensionsConfig {
     open fun applyModuleRequirements(modules: KNodeModulesConfig) {
         if (!propagateModuleDependencies) return
         val enabled = enabledExtensionModulePaths()
-        if (MODULE_WEBSOCKETS_COMMON in enabled || MODULE_WEBSOCKETS_CLIENT in enabled || MODULE_WEBSOCKETS_SERVER in enabled) {
-            modules.requireModule("net", "extension:websockets")
-            modules.requireModule("tls", "extension:websockets")
-            modules.requireModule("http", "extension:websockets")
-            modules.requireModule("https", "extension:websockets")
-            modules.requireModule("crypto", "extension:websockets")
-            modules.requireModule("zlib", "extension:websockets")
-        }
-        if (MODULE_SOCKETIO_CLIENT in enabled || MODULE_SOCKETIO_SERVER in enabled) {
-            modules.requireModule("http", "extension:socket.io")
-            modules.requireModule("https", "extension:socket.io")
-            modules.requireModule("url", "extension:socket.io")
-        }
-        if (MODULE_FTP_CLIENT in enabled || MODULE_FTP_SERVER in enabled) {
-            modules.requireModule("net", "extension:ftp")
-            modules.requireModule("tls", "extension:ftp")
-            modules.requireModule("fs", "extension:ftp")
-        }
-        if (MODULE_MAIL_SMTP in enabled || MODULE_MAIL_IMAP in enabled || MODULE_MAIL_POP3 in enabled) {
-            modules.requireModule("net", "extension:mail")
-            modules.requireModule("tls", "extension:mail")
-            modules.requireModule("crypto", "extension:mail")
-            modules.requireModule("fs", "extension:mail")
-        }
-        if (MODULE_MYSQL in enabled) {
-            modules.requireModule("net", "extension:mysql")
-            modules.requireModule("tls", "extension:mysql")
-            modules.requireModule("crypto", "extension:mysql")
-            modules.requireModule("zlib", "extension:mysql")
-        }
-        if (MODULE_WEBRTC in enabled) {
-            modules.requireModule("dgram", "extension:webrtc")
-            modules.requireModule("tls", "extension:webrtc")
-            modules.requireModule("crypto", "extension:webrtc")
-        }
-        if (MODULE_NULLLOGGER in enabled) {
-            modules.requireModule("tty", "extension:nulllogger")
-            modules.requireModule("util", "extension:nulllogger")
-        }
-        if (MODULE_FETCHCACHE in enabled) {
-            modules.requireModule("fetch", "extension:fetchcache")
-            modules.requireModule("fs", "extension:fetchcache")
-            modules.requireModule("path", "extension:fetchcache")
-            modules.requireModule("crypto", "extension:fetchcache")
-            modules.requireModule("url", "extension:fetchcache")
-            modules.requireModule("stream", "extension:fetchcache")
-        }
-        if (MODULE_AITOOLING in enabled) {
-            modules.requireModule("http", "extension:aitooling")
-            modules.requireModule("https", "extension:aitooling")
-            modules.requireModule("fetch", "extension:aitooling")
-            modules.requireModule("url", "extension:aitooling")
-            modules.requireModule("fs", "extension:aitooling")
-            modules.requireModule("path", "extension:aitooling")
-            modules.requireModule("os", "extension:aitooling")
-            modules.requireModule("crypto", "extension:aitooling")
-        }
-        if (MODULE_DAEMON in enabled) {
-            modules.requireModule("fs", "extension:daemon")
-            modules.requireModule("path", "extension:daemon")
-            modules.requireModule("os", "extension:daemon")
-        }
-        if (MODULE_WEBAUTHN in enabled) {
-            modules.requireModule("crypto", "extension:webauthn")
+        KNodeBuiltinExtensionCatalog.requiredBuiltinModulesFor(enabled) { builtinModule, label ->
+            modules.requireModule(builtinModule, label)
         }
     }
 
@@ -536,42 +459,7 @@ open class KNodeExtensionsConfig {
         /**
          * Maps shorthand extension names or Gradle paths to canonical `:extensions:*` paths.
          */
-        fun normalizeExtensionPath(rawPath: String): String {
-            val trimmed = rawPath.trim()
-            if (trimmed.isEmpty()) {
-                throw IllegalArgumentException("Extension modulePath must not be blank.")
-            }
-            return when (trimmed.lowercase()) {
-                "ipc" -> MODULE_IPC
-                "binarycodecs", "binary-codecs" -> MODULE_BINARY_CODECS
-                "htmlparser" -> MODULE_HTMLPARSER
-                "websockets", "websockets:client", "websockets-client" -> MODULE_WEBSOCKETS_CLIENT
-                "websockets:common" -> MODULE_WEBSOCKETS_COMMON
-                "websockets:server" -> MODULE_WEBSOCKETS_SERVER
-                "socket.io", "socketio", "socket.io:client" -> MODULE_SOCKETIO_CLIENT
-                "socket.io:common" -> MODULE_SOCKETIO_COMMON
-                "socket.io:server" -> MODULE_SOCKETIO_SERVER
-                "ftp", "ftp:client" -> MODULE_FTP_CLIENT
-                "ftp:common" -> MODULE_FTP_COMMON
-                "ftp:server" -> MODULE_FTP_SERVER
-                "mail", "mail:common" -> MODULE_MAIL_COMMON
-                "mail:smtp", "smtp" -> MODULE_MAIL_SMTP
-                "mail:imap", "imap" -> MODULE_MAIL_IMAP
-                "mail:pop3", "pop3" -> MODULE_MAIL_POP3
-                "mysql" -> MODULE_MYSQL
-                "webrtc" -> MODULE_WEBRTC
-                "gamepad" -> MODULE_GAMEPAD
-                "nulllogger" -> MODULE_NULLLOGGER
-                "fetchcache" -> MODULE_FETCHCACHE
-                "aitooling" -> MODULE_AITOOLING
-                "daemon" -> MODULE_DAEMON
-                "location", "geolocation" -> MODULE_LOCATION
-                "usb", "webusb" -> MODULE_USB
-                "bluetooth", "ble" -> MODULE_BLUETOOTH
-                "webauthn", "passkey", "fido2" -> MODULE_WEBAUTHN
-                "schema" -> MODULE_SCHEMA
-                else -> trimmed
-            }
-        }
+        fun normalizeExtensionPath(rawPath: String): String =
+            KNodeBuiltinExtensionCatalog.normalizeExtensionPath(rawPath)
     }
 }

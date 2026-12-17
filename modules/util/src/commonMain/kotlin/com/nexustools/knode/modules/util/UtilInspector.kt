@@ -432,23 +432,33 @@ object UtilInspector {
 
     private fun formatIntArg(arg: Any?): String = when (arg) {
         null -> "NaN"
-        is Byte -> arg.toString()
-        is Short -> arg.toString()
-        is Int -> arg.toString()
         is Long -> arg.toString()
-        is Float -> if (arg.isFinite()) arg.toLong().toString() else "NaN"
         is Double -> if (arg.isFinite()) arg.toLong().toString() else "NaN"
+        is Float -> if (arg.isFinite()) arg.toLong().toString() else "NaN"
+        is Int -> arg.toString()
+        is Short -> arg.toString()
+        is Byte -> arg.toString()
         is String -> arg.trim().toLongOrNull()?.toString() ?: "NaN"
         else -> "NaN"
     }
 
     private fun formatFloatArg(arg: Any?): String = when (arg) {
         null -> "NaN"
-        is Byte, is Short, is Int, is Long -> "${arg}.0"
-        is Float -> arg.toString()
-        is Double -> arg.toString()
-        is String -> arg.trim().toDoubleOrNull()?.toString() ?: "NaN"
+        is Long -> "${arg}.0"
+        is Double -> formatDoublePercentF(arg)
+        is Float -> formatDoublePercentF(arg.toDouble())
+        is Int, is Short, is Byte -> "${arg}.0"
+        is String -> arg.trim().toDoubleOrNull()?.let { formatDoublePercentF(it) } ?: "NaN"
         else -> "NaN"
+    }
+
+    private fun formatDoublePercentF(d: Double): String {
+        if (d.isNaN()) return "NaN"
+        if (d == Double.POSITIVE_INFINITY) return "Infinity"
+        if (d == Double.NEGATIVE_INFINITY) return "-Infinity"
+        if (d == 0.0 && d.toRawBits() == (-0.0).toRawBits()) return "-0.0"
+        val s = d.toString()
+        return if ('.' !in s && 'e' !in s && 'E' !in s) "$s.0" else s
     }
 
     private fun formatSimpleNumber(n: Any): String {
@@ -477,9 +487,10 @@ object UtilInspector {
         if (value == null || value is Unit) return "null"
         return when (value) {
             is Boolean -> value.toString()
-            is Byte, is Short, is Int, is Long -> value.toString()
+            is Long -> value.toString()
             is Float -> if (value.isFinite()) formatSimpleNumber(value) else "null"
             is Double -> if (value.isFinite()) formatSimpleNumber(value) else "null"
+            is Byte, is Short, is Int -> value.toString()
             is String -> jsonQuote(value)
             is Char -> jsonQuote(value.toString())
             is KNodeBuffer -> {

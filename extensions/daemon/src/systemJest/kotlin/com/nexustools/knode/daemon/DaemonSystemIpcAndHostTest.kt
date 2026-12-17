@@ -11,6 +11,7 @@ import com.nexustools.knode.modules.os.KNodeOs
 import com.nexustools.knode.modules.path.KNodePath
 import com.nexustools.knode.runtime.KNodeProcess
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
 
 private class SystemTestDaemonService(
@@ -208,6 +209,112 @@ val daemonSystemIpcAndHostSuite: JestSuiteNode = jestSuite("DaemonSystemIpcAndHo
             serverBridge.close()
             if (KNodeFs.existsSync(runtimeDir)) {
                 KNodeFs.rmSync(runtimeDir, KNodeFsRmOptions(recursive = true, force = true))
+            }
+        }
+    }
+
+    it("covers KNodeDaemonIpcTransport edge errors and PlatformDaemonHostMetadataSupport escaping", timeoutMs = 10_000L) {
+        val plat = KNodeOs.platform().trim().lowercase()
+        val transport = KNodeDaemonIpcTransport()
+        expect(transport.publishEvent(DaemonIpcEvent("ev"))).toBe(false)
+        expect(transport.sendRequest(DaemonIpcRequest(1L, DaemonIpcOp.PING)).ok).toBe(false)
+        transport.onResponseFlushed { _, _ -> }.invoke()
+
+        if (plat != "ios" && plat != "android") {
+            val suffix = "${KNodeProcess.pid}-meta"
+            val runtimeDir = KNodePath.join(KNodeOs.tmpdir(), "knode-daemon-meta-$suffix")
+            try {
+                val escapedContract = DaemonLaunchContract(
+                    endpointName = "ep\"\\line\n\r\t",
+                    runtimeDir = runtimeDir,
+                    supervised = true,
+                    parentPid = 42L
+                )
+                PlatformDaemonHostMetadataSupport.writeMetadata(escapedContract, "resolved\\ep", DaemonLifecycleState.RUNNING)
+                val statusJson = KNodeFs.readTextFileSync(KNodePath.join(runtimeDir, "daemon.status.json"))
+                expect(statusJson.contains("\\\"")).toBe(true)
+                expect(statusJson.contains("\\\\")).toBe(true)
+                expect(statusJson.contains("\\n")).toBe(true)
+                expect(statusJson.contains("\\r")).toBe(true)
+                expect(statusJson.contains("\\t")).toBe(true)
+                PlatformDaemonHostMetadataSupport.clearMetadata(escapedContract)
+                expect(KNodeFs.existsSync(KNodePath.join(runtimeDir, "daemon.pid"))).toBe(false)
+            } finally {
+                KNodeFs.rmSync(runtimeDir, KNodeFsRmOptions(recursive = true, force = true))
+            }
+        }
+        transport.close()
+    }
+
+    it("covers KNodeDaemonIpcTransport Unix socket path, timeouts, server errors, and default runtimeDir", timeoutMs = 10_000L) {
+        val plat = KNodeOs.platform().trim().lowercase()
+        if (plat != "win32" && plat != "windows" && plat != "ios" && plat != "android") {
+            val channel = "kd-${KNodeProcess.pid}"
+            val runDir = "/tmp/kd-ipc-${KNodeProcess.pid}"
+            val server = KNodeDaemonIpcTransport()
+            val client = KNodeDaemonIpcTransport()
+            var boundSockPath: String? = null
+            try {
+                expect(client.isClientConnected).toBe(false)
+                expect(client.connectClientAsync("/tmp/kd-missing-${KNodeProcess.pid}.sock", timeoutMs = 150)).toBe(false)
+
+                expect(
+                    server.startServerAsync(channel, runtimeDir = runDir) { req ->
+                        when (req.op) {
+                            "throw" -> throw IllegalStateException("ipc-server-boom")
+                            "slow" -> {
+                                delay(250)
+                                DaemonIpcResponse.ok(req.id)
+                            }
+                            else -> DaemonIpcResponse.ok(req.id, BinaryValue.ofString("ok"))
+                        }
+                    }
+                ).toBe(true)
+                expect(server.isServerRunning).toBe(true)
+                boundSockPath = server.resolvedEndpoint
+                expect(boundSockPath).toBeNotNull()
+                expect(boundSockPath!!.startsWith("$runDir/") && boundSockPath!!.endsWith(".sock")).toBe(true)
+
+                expect(client.connectClientAsync(boundSockPath!!, timeoutMs = 1_500)).toBe(true)
+                expect(client.isClientConnected).toBe(true)
+
+                val okResp = client.sendRequest(DaemonIpcRequest(1L, "ping"), timeoutMs = 2_000L)
+                expect(okResp.ok).toBe(true)
+                expect(okResp.payload.asString()).toBe("ok")
+
+                val errResp = client.sendRequest(DaemonIpcRequest(2L, "throw"), timeoutMs = 2_000L)
+                expect(errResp.ok).toBe(false)
+                expect(errResp.error).toContain("ipc-server-boom")
+
+                val timeoutResp = client.sendRequest(DaemonIpcRequest(3L, "slow"), timeoutMs = 50L)
+                expect(timeoutResp.ok).toBe(false)
+
+                client.disconnectClient()
+                expect(client.isClientConnected).toBe(false)
+            } finally {
+                client.close()
+                server.close()
+                boundSockPath?.let { KNodeFs.rmSync(it, KNodeFsRmOptions(force = true)) }
+                KNodeFs.rmSync(runDir, KNodeFsRmOptions(recursive = true, force = true))
+            }
+
+            // Short defaultRuntimeDir fallback when runtimeDir is blank
+            if (KNodeOs.tmpdir().length < 60) {
+                val ep = "kd${KNodeProcess.pid % 10000}"
+                val expectedDir = KNodePath.join(KNodeOs.tmpdir(), "knode-daemon-$ep")
+                val s = KNodeDaemonIpcTransport()
+                val c = KNodeDaemonIpcTransport()
+                try {
+                    expect(s.startServerAsync(ep) { DaemonIpcResponse.ok(it.id) }).toBe(true)
+                    expect(c.connectClientAsync(ep, timeoutMs = 1_500)).toBe(true)
+                    expect(c.sendRequest(DaemonIpcRequest(1L, DaemonIpcOp.PING), timeoutMs = 2_000L).ok).toBe(true)
+                } finally {
+                    c.close()
+                    s.close()
+                    if (KNodeFs.existsSync(expectedDir)) {
+                        KNodeFs.rmSync(expectedDir, KNodeFsRmOptions(recursive = true, force = true))
+                    }
+                }
             }
         }
     }

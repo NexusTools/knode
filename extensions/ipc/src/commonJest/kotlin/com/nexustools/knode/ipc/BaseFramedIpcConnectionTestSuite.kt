@@ -7,6 +7,7 @@ import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.runtime.KNodePlatformLock
 
 private class MockFramedIpcConnection(
     maxPacketBytes: Int = 1024,
@@ -14,7 +15,7 @@ private class MockFramedIpcConnection(
 ) : BaseFramedIpcConnection(maxPacketBytes = maxPacketBytes, initialState = initialState) {
 
     val outbound = mutableListOf<ByteArray>()
-    private val ioLock = IpcMutex()
+    private val ioLock = KNodePlatformLock()
     private val inboundStream = ArrayDeque<Byte>()
     var failNextWrite = false
     var closeTransportCount = 0

@@ -2,16 +2,24 @@
 
 package com.nexustools.knode.web
 
+import com.nexustools.knode.KNode
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.exception.KNodeAssertionError
 import com.nexustools.knode.exception.KNodeException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
+import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.loop.KNodeEventLoopHook
 import com.nexustools.knode.model.KNodeFetchRequestInit
 import com.nexustools.knode.model.KNodeParsedPath
 import com.nexustools.knode.model.KNodeQuerystringOptions
 import com.nexustools.knode.promise.KNodePromise
+import com.nexustools.knode.runtime.KNodeModuleRegistry
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Runnable
+import kotlin.coroutines.CoroutineContext
 import kotlin.js.ExperimentalWasmJsInterop
 
 @JestSuite("WebModulesUnit")
@@ -70,7 +78,8 @@ val webModulesUnitSuite = jestSuite("WebModulesUnit") {
 
             expect(posix.matchesGlob("src/com/App.kt", "src/**/*.kt")).toBe(true)
             expect(posix.matchesGlob("a1.txt", "a?.{txt,md}")).toBe(true)
-            expect(posix.matchesGlob("a/b.txt", "a/*.txt")).toBe(false)
+            expect(posix.matchesGlob("a/b.txt", "a/*.txt")).toBe(true)
+            expect(posix.matchesGlob("a/sub/b.txt", "a/*.txt")).toBe(false)
             expect(win32.matchesGlob("a\\b.kt", "a/*.kt")).toBe(true)
         }
 
@@ -215,6 +224,43 @@ val webModulesUnitSuite = jestSuite("WebModulesUnit") {
             expect(WebPlatformBridge.arrayLength(WebHelpers.toJsValue(listOf("a", "b"))!!)).toBe(2)
             expect(WebPlatformBridge.asString(WebPlatformBridge.getProp(WebHelpers.toJsValue(mapOf("k" to 1))!!, "k"))).toBe("1")
             expect(WebHelpers.formatArgs(arrayOf(null, KNodeBuffer.from("AB"), 5))).toBe("null <Buffer 4142> 5")
+
+            // Lossless Uint8Array <-> KNodeBuffer round-trip for all 0x00..0xFF bytes and multi-chunk sizes
+            val allBytes = ByteArray(256) { it.toByte() }
+            val allRaw = WebPlatformBridge.bytesToUint8Array(allBytes, 0, allBytes.size)
+            expect(WebPlatformBridge.fromUint8Array(allRaw).toByteArray()).toEqual(allBytes)
+
+            val subRaw = WebPlatformBridge.bytesToUint8Array(allBytes, 120, 32)
+            val destBuf = KNodeBuffer.alloc(40)
+            val copied = WebPlatformBridge.copyUint8ArrayInto(subRaw, destBuf, 4)
+            expect(copied).toBe(32)
+            expect(destBuf.subarray(4, 36).toByteArray()).toEqual(allBytes.copyOfRange(120, 152))
+
+            val emptyRaw = WebPlatformBridge.toUint8Array(KNodeBuffer.EMPTY)
+            expect(WebPlatformBridge.fromUint8Array(emptyRaw).length).toBe(0)
+            expect(WebPlatformBridge.copyUint8ArrayInto(emptyRaw, destBuf, 0)).toBe(0)
+            expect(WebPlatformBridge.copyUint8ArrayInto(allRaw, destBuf, destBuf.length)).toBe(0)
+            expect(WebPlatformBridge.copyUint8ArrayInto(allRaw, destBuf, 36)).toBe(4)
+
+            val mediumBytes = ByteArray(10_000) { idx -> ((idx * 17 + 3) and 0xFF).toByte() }
+            val mediumRaw = WebPlatformBridge.toUint8Array(KNodeBuffer.wrap(mediumBytes))
+            expect(WebPlatformBridge.fromUint8Array(mediumRaw).toByteArray()).toEqual(mediumBytes)
+
+            val largeBytes = ByteArray(70_000) { idx -> ((idx * 31 + 7) and 0xFF).toByte() }
+            val largeRaw = WebPlatformBridge.toUint8Array(KNodeBuffer.wrap(largeBytes))
+            expect(WebPlatformBridge.fromUint8Array(largeRaw).toByteArray()).toEqual(largeBytes)
+
+            val cryptoMod = WebCryptoModule()
+            expect(cryptoMod.randomBytes(0).length).toBe(0)
+            expect(cryptoMod.randomBytes(70_000).length).toBe(70_000)
+
+            val textEnc = WebUtilTextCodec.createTextEncoder()
+            val encDest = KNodeBuffer.alloc(16)
+            expect(textEnc.encodeInto("", encDest)).toEqual(0 to 0)
+            val (encRead, encWritten) = textEnc.encodeInto("hello", encDest)
+            expect(encRead).toBe(5)
+            expect(encWritten).toBe(5)
+            expect(encDest.subarray(0, 5).toString()).toBe("hello")
         }
 
         it("webFetchModuleValidatesAndForwardsCacheMode") {
@@ -258,6 +304,154 @@ val webModulesUnitSuite = jestSuite("WebModulesUnit") {
             } finally {
                 WebPlatformBridge.setProp(g, "fetch", prevFetch)
             }
+        }
+
+        it("webConformanceParityPathsWorkAcrossBrowserModules") {
+            // Assert: loose number/string equality + circular deepStrictEqual
+            WebAssertModule.equal(1, "1")
+            expect { WebAssertModule.equal(Double.NaN, Double.NaN) }.toThrow(KNodeAssertionError::class)
+            val aCyc = linkedMapOf<String, Any?>()
+            aCyc["self"] = aCyc
+            val bCyc = linkedMapOf<String, Any?>()
+            bCyc["self"] = bCyc
+            WebAssertModule.deepStrictEqual(aCyc, bCyc)
+
+            // Path: win32 case-insensitive glob
+            expect(WebPathModule().win32.matchesGlob("C:\\src\\Main.kt", "c:\\src\\*.kt")).toBe(true)
+
+            // Punycode: plain- delimiter, uppercase XN-- toUnicode, and email local-part
+            val puny = WebPunycodeModule()
+            expect(puny.encode("plain")).toBe("plain-")
+            expect(puny.decode("plain-")).toBe("plain")
+            expect(puny.toUnicode("XN--BCHER-KVA.example")).toBe("b\u00FCcher.example")
+            expect(puny.toASCII("user@b\u00FCcher.example")).toBe("user@xn--bcher-kva.example")
+            expect(puny.toUnicode("user@xn--bcher-kva.example")).toBe("user@b\u00FCcher.example")
+
+            // Querystring: RFC 3986 escape (!'()*) + plus/malformed unescape
+            val qs = WebQueryStringModule()
+            expect(qs.escape("hello world!&=\u00E9")).toBe("hello%20world%21%26%3D%C3%A9")
+            expect(qs.unescape("hello+world%21%26%3D%C3%A9")).toBe("hello world!&=\u00E9")
+            expect(qs.unescape("100%25+safe+%ZZ")).toBe("100% safe %ZZ")
+
+            // StringDecoder: Base64 3-byte quantum buffering
+            val b64 = WebStringDecoderModule().createDecoder(KNodeBufferEncoding.BASE64)
+            expect(b64.write(KNodeBuffer.from(listOf(0x4D)))).toBe("")
+            expect(b64.write(KNodeBuffer.from(listOf(0x61)))).toBe("")
+            expect(b64.write(KNodeBuffer.from(listOf(0x6E, 0x5A)))).toBe("TWFu")
+            expect(b64.end()).toBe("Wg==")
+
+            // Util: %j compact JSON, circular inspect & isDeepStrictEqual, NaN / -0.0
+            val util = WebUtilModule()
+            expect(util.format("hello %s %d %j", "knode", 20, mapOf("ok" to true)))
+                .toBe("hello knode 20 {\"ok\":true}")
+            expect(util.inspect(aCyc)).toContain("Circular")
+            expect(util.isDeepStrictEqual(aCyc, bCyc)).toBe(true)
+            expect(util.isDeepStrictEqual(Double.NaN, Double.NaN)).toBe(true)
+            expect(util.isDeepStrictEqual(0.0, -0.0)).toBe(false)
+
+            // DiagnosticsChannel: tracingChannel sync & promise result/error context
+            val tc = WebDiagnosticsChannelModule.tracingChannel("web.unit.trace")
+            val events = mutableListOf<String>()
+            val tcSub = tc.subscribe(
+                onStart = { ctx -> events.add("start:${ctx["op"]}") },
+                onEnd = { ctx -> events.add("end:${ctx["result"] ?: "err"}") },
+                onAsyncStart = { ctx -> events.add("asyncStart:${ctx["result"]}") },
+                onAsyncEnd = { ctx -> events.add("asyncEnd:${ctx["result"]}") },
+                onError = { ctx -> events.add("error:${(ctx["error"] as? Throwable)?.message}") }
+            )
+            try {
+                expect(tc.traceSync({ 21 * 2 }, linkedMapOf("op" to "mul"))).toBe(42)
+                expect { tc.traceSync({ error("boom") }, linkedMapOf("op" to "fail")) }.toThrow("boom")
+                val asyncVal = tc.tracePromise({ KNodePromise.resolve(88) }, linkedMapOf("op" to "promise")).await()
+                expect(asyncVal).toBe(88)
+                expect(events).toContain("start:mul")
+                expect(events).toContain("end:42")
+                expect(events).toContain("error:boom")
+                expect(events).toContain("asyncStart:88")
+                expect(events).toContain("asyncEnd:88")
+            } finally {
+                tcSub.dispose()
+            }
+
+            // Timers: scoped KNodeEventLoop setImmediate
+            val loopHook = object : KNodeEventLoopHook {
+                override val defaultDispatcher: CoroutineDispatcher = object : CoroutineDispatcher() {
+                    override fun dispatch(context: CoroutineContext, block: Runnable) = block.run()
+                }
+                override fun currentTimeMillis(): Long = 0L
+                override fun monotonicNanos(): Long = 0L
+                override fun wakeUp() {}
+            }
+            val scopedLoop = KNodeEventLoop(hook = loopHook)
+            val fired = mutableListOf<String>()
+            scopedLoop.withCurrent {
+                WebTimersModule().setImmediate { fired.add("imm") }
+            }
+            scopedLoop.runOnce()
+            expect(fired).toEqual(listOf("imm"))
+
+            // Module: builtinModules contains stream/web & createRequire resolves builtins
+            KNodeModuleRegistry.clear()
+            KNodeWebRuntime.install()
+            try {
+                val mod = WebUnsupportedCapabilityModules.module
+                expect(mod.builtinModules).toContain("stream/web")
+                val req = mod.createRequire("/index.js")
+                expect(req("node:path")).toBe(KNode.path)
+                expect { req("./missing.js") }.toThrow(KNodeUnsupportedCapabilityException::class)
+            } finally {
+                KNodeModuleRegistry.clear()
+            }
+
+            // VM: createContext / isContext work while eval throws
+            val vm = WebUnsupportedCapabilityModules.vm
+            val ctx = vm.createContext(mapOf("answer" to 42))
+            expect(vm.isContext(ctx)).toBe(true)
+            expect(vm.isContext(mapOf("answer" to 42))).toBe(false)
+            expect { vm.runInNewContext("1+1") }.toThrow(KNodeUnsupportedCapabilityException::class)
+
+            // Inspector: session state lifecycle & post rejection
+            val session = WebUnsupportedCapabilityModules.inspector.createSession()
+            expect(session.post("Runtime.evaluate", "{}")).rejects.toThrow()
+            session.connect()
+            expect { session.connect() }.toThrow(KNodeException::class)
+            session.disconnect()
+            session.dispose()
+            expect(session.isDisposed).toBe(true)
+
+            // WorkerThreads: bare entrypoint name rejects with KNodeUnsupportedCapabilityException
+            expect { WebWorkerThreadsModule().createWorker("missing-worker") }
+                .toThrow(KNodeUnsupportedCapabilityException::class)
+        }
+
+        it("webStreamModuleCreateMemoryWritableCommitsOnceOnEnd") {
+            val streamMod = WebStreamModule()
+            var commitCount = 0
+            var committedPayload: KNodeBuffer? = null
+            val writable = streamMod.createMemoryWritable { combined ->
+                commitCount++
+                committedPayload = combined
+                KNodePromise.resolve(Unit)
+            }
+            expect(writable.write(KNodeBuffer.from("scene1.gui\n"))).toBe(true)
+            expect(writable.write(KNodeBuffer.from("scene2.gui"))).toBe(true)
+            expect(commitCount).toBe(0)
+            writable.end().await()
+            expect(commitCount).toBe(1)
+            expect(committedPayload?.toString(KNodeBufferEncoding.UTF8)).toBe("scene1.gui\nscene2.gui")
+            expect(writable.isFinished).toBe(true)
+            expect(writable.isWritable).toBe(false)
+
+            var emptyCommitCount = 0
+            var emptyPayload: KNodeBuffer? = null
+            val emptyWritable = streamMod.createMemoryWritable { combined ->
+                emptyCommitCount++
+                emptyPayload = combined
+                KNodePromise.resolve(Unit)
+            }
+            emptyWritable.end().await()
+            expect(emptyCommitCount).toBe(1)
+            expect(emptyPayload?.length).toBe(0)
         }
     }
 }

@@ -1,7 +1,10 @@
 package com.nexustools.knode.jest.gradle
 
+import org.gradle.api.logging.Logger
 import java.io.File
+import java.io.IOException
 import java.net.URI
+import java.net.URISyntaxException
 import java.util.Base64
 import java.util.Locale
 
@@ -34,7 +37,8 @@ object KJestV8CoverageConverter {
     fun convertV8DirectoryToLcovAndCsv(
         rawDir: File,
         outputDir: File,
-        sourceRootDir: File? = null
+        sourceRootDir: File? = null,
+        logger: Logger? = null
     ) {
         outputDir.mkdirs()
         val jsonFiles = rawDir.listFiles()
@@ -46,7 +50,15 @@ object KJestV8CoverageConverter {
         val lineHitsByFile = linkedMapOf<String, MutableMap<Int, Long>>()
 
         for (jsonFile in jsonFiles) {
-            val parsed = runCatching { JsonParser(jsonFile.readText(Charsets.UTF_8)).parse() }.getOrNull()
+            val parsed = try {
+                KJestJsonParser.parse(jsonFile.readText(Charsets.UTF_8))
+            } catch (err: IOException) {
+                logger?.warn("Failed to read V8 coverage file ${jsonFile.absolutePath}: ${err.message}")
+                null
+            } catch (err: IllegalArgumentException) {
+                logger?.warn("Failed to parse V8 coverage JSON ${jsonFile.absolutePath}: ${err.message}")
+                null
+            }
             val rootObj = parsed as? Map<*, *> ?: continue
             val resultList = rootObj["result"] as? List<*> ?: continue
 
@@ -55,8 +67,13 @@ object KJestV8CoverageConverter {
                 val url = entry["url"] as? String ?: continue
                 if (!isInspectableScriptUrl(url)) continue
 
-                val jsFile = resolveScriptFile(url, sourceRootDir) ?: continue
-                val jsText = runCatching { jsFile.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+                val jsFile = resolveScriptFile(url, sourceRootDir, logger) ?: continue
+                val jsText = try {
+                    jsFile.readText(Charsets.UTF_8)
+                } catch (err: IOException) {
+                    logger?.warn("Failed to read covered script ${jsFile.absolutePath}: ${err.message}")
+                    null
+                } ?: continue
                 if (jsText.isEmpty()) continue
 
                 val functions = entry["functions"] as? List<*> ?: continue
@@ -67,7 +84,7 @@ object KJestV8CoverageConverter {
                 val jsLineCounts = computeJsLineCounts(jsText, lineStarts, ranges)
                 if (jsLineCounts.isEmpty()) continue
 
-                val sourceMap = loadSourceMap(jsFile, jsText)
+                val sourceMap = loadSourceMap(jsFile, jsText, logger)
                 if (sourceMap != null && sourceMap.mappingsByGenLine.isNotEmpty() && sourceMap.sources.isNotEmpty()) {
                     var mappedAny = false
                     for ((genLine1, hits) in jsLineCounts) {
@@ -107,13 +124,26 @@ object KJestV8CoverageConverter {
         return true
     }
 
-    private fun resolveScriptFile(url: String, sourceRootDir: File?): File? {
+    private fun resolveScriptFile(url: String, sourceRootDir: File?, logger: Logger? = null): File? {
         if (url.startsWith("file://", ignoreCase = true)) {
-            val fromUri = runCatching { File(URI(url)) }.getOrNull()
+            val fromUri = try {
+                File(URI(url))
+            } catch (err: URISyntaxException) {
+                logger?.warn("Malformed file URI in V8 coverage '$url': ${err.message}")
+                null
+            } catch (err: IllegalArgumentException) {
+                logger?.warn("Non-file URI in V8 coverage '$url': ${err.message}")
+                null
+            }
             if (fromUri != null && fromUri.isFile) return fromUri
         }
         if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) {
-            val uriPath = runCatching { URI(url).path }.getOrNull()?.trimStart('/') ?: return null
+            val uriPath = try {
+                URI(url).path?.trimStart('/')
+            } catch (err: URISyntaxException) {
+                logger?.warn("Malformed HTTP URI in V8 coverage '$url': ${err.message}")
+                null
+            } ?: return null
             if (uriPath.isNotEmpty() && sourceRootDir != null) {
                 val candidate = File(sourceRootDir, uriPath)
                 if (candidate.isFile) return candidate
@@ -199,7 +229,7 @@ object KJestV8CoverageConverter {
         return result
     }
 
-    private fun loadSourceMap(jsFile: File, jsText: String): ParsedSourceMap? {
+    private fun loadSourceMap(jsFile: File, jsText: String, logger: Logger? = null): ParsedSourceMap? {
         val tail = if (jsText.length > 2048) jsText.substring(jsText.length - 2048) else jsText
         val match = SOURCE_MAP_URL_REGEX.findAll(tail).lastOrNull()
         val ref = match?.groupValues?.get(1)?.trim()
@@ -210,24 +240,50 @@ object KJestV8CoverageConverter {
                 val idx = ref.indexOf(base64Marker, ignoreCase = true)
                 if (idx >= 0) {
                     val encoded = ref.substring(idx + base64Marker.length)
-                    runCatching {
+                    try {
                         String(Base64.getDecoder().decode(encoded), Charsets.UTF_8)
-                    }.getOrNull()
+                    } catch (err: IllegalArgumentException) {
+                        logger?.warn("Invalid base64 inline SourceMap in ${jsFile.absolutePath}: ${err.message}")
+                        null
+                    }
                 } else {
                     null
                 }
             }
             ref != null -> {
                 val candidate = File(jsFile.parentFile, ref)
-                if (candidate.isFile) runCatching { candidate.readText(Charsets.UTF_8) }.getOrNull() else null
+                if (candidate.isFile) {
+                    try {
+                        candidate.readText(Charsets.UTF_8)
+                    } catch (err: IOException) {
+                        logger?.warn("Failed to read SourceMap ${candidate.absolutePath}: ${err.message}")
+                        null
+                    }
+                } else {
+                    null
+                }
             }
             else -> {
                 val fallback = File(jsFile.parentFile, "${jsFile.name}.map")
-                if (fallback.isFile) runCatching { fallback.readText(Charsets.UTF_8) }.getOrNull() else null
+                if (fallback.isFile) {
+                    try {
+                        fallback.readText(Charsets.UTF_8)
+                    } catch (err: IOException) {
+                        logger?.warn("Failed to read fallback SourceMap ${fallback.absolutePath}: ${err.message}")
+                        null
+                    }
+                } else {
+                    null
+                }
             }
         } ?: return null
 
-        val root = runCatching { JsonParser(mapJsonText).parse() as? Map<*, *> }.getOrNull() ?: return null
+        val root = try {
+            KJestJsonParser.parse(mapJsonText) as? Map<*, *>
+        } catch (err: IllegalArgumentException) {
+            logger?.warn("Invalid SourceMap JSON for ${jsFile.absolutePath}: ${err.message}")
+            null
+        } ?: return null
         val sourceRoot = (root["sourceRoot"] as? String).orEmpty()
         val sources = (root["sources"] as? List<*>)?.mapNotNull { it as? String }.orEmpty()
         val mappingsStr = root["mappings"] as? String ?: return null
@@ -328,7 +384,13 @@ object KJestV8CoverageConverter {
         }
         val file = when {
             combined.startsWith("file://", ignoreCase = true) ->
-                runCatching { File(URI(combined)) }.getOrNull()
+                try {
+                    File(URI(combined))
+                } catch (_: URISyntaxException) {
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
             File(combined).isAbsolute -> File(combined)
             else -> File(jsFile.parentFile, combined)
         }?.normalize()
@@ -387,170 +449,6 @@ object KJestV8CoverageConverter {
 
         File(outputDir, "lcov.info").writeText(lcovBuilder.toString(), Charsets.UTF_8)
         File(outputDir, "coverage.csv").writeText(csvBuilder.toString(), Charsets.UTF_8)
-    }
-
-    /**
-     * Minimal zero-dependency recursive-descent JSON parser for V8 coverage and SourceMap JSON payloads.
-     */
-    private class JsonParser(private val text: String) {
-        private var pos = 0
-
-        fun parse(): Any? {
-            skipWhitespace()
-            val v = parseValue()
-            skipWhitespace()
-            return v
-        }
-
-        private fun parseValue(): Any? {
-            skipWhitespace()
-            if (pos >= text.length) throw IllegalArgumentException("Unexpected end of JSON")
-            return when (text[pos]) {
-                '{' -> parseObject()
-                '[' -> parseArray()
-                '"' -> parseString()
-                't', 'f' -> parseBoolean()
-                'n' -> parseNull()
-                '-', in '0'..'9' -> parseNumber()
-                else -> throw IllegalArgumentException("Unexpected character '${text[pos]}' at position $pos")
-            }
-        }
-
-        private fun parseObject(): Map<String, Any?> {
-            pos++ // '{'
-            skipWhitespace()
-            val map = linkedMapOf<String, Any?>()
-            if (pos < text.length && text[pos] == '}') {
-                pos++
-                return map
-            }
-            while (pos < text.length) {
-                skipWhitespace()
-                val key = parseString()
-                skipWhitespace()
-                if (pos >= text.length || text[pos] != ':') {
-                    throw IllegalArgumentException("Expected ':' at $pos")
-                }
-                pos++
-                val value = parseValue()
-                map[key] = value
-                skipWhitespace()
-                if (pos < text.length && text[pos] == ',') {
-                    pos++
-                } else if (pos < text.length && text[pos] == '}') {
-                    pos++
-                    return map
-                } else {
-                    throw IllegalArgumentException("Expected ',' or '}' at $pos")
-                }
-            }
-            throw IllegalArgumentException("Unterminated JSON object")
-        }
-
-        private fun parseArray(): List<Any?> {
-            pos++ // '['
-            skipWhitespace()
-            val list = mutableListOf<Any?>()
-            if (pos < text.length && text[pos] == ']') {
-                pos++
-                return list
-            }
-            while (pos < text.length) {
-                list.add(parseValue())
-                skipWhitespace()
-                if (pos < text.length && text[pos] == ',') {
-                    pos++
-                } else if (pos < text.length && text[pos] == ']') {
-                    pos++
-                    return list
-                } else {
-                    throw IllegalArgumentException("Expected ',' or ']' at $pos")
-                }
-            }
-            throw IllegalArgumentException("Unterminated JSON array")
-        }
-
-        private fun parseString(): String {
-            if (pos >= text.length || text[pos] != '"') {
-                throw IllegalArgumentException("Expected '\"' at $pos")
-            }
-            pos++
-            val sb = StringBuilder()
-            while (pos < text.length) {
-                val c = text[pos++]
-                when (c) {
-                    '"' -> return sb.toString()
-                    '\\' -> {
-                        if (pos >= text.length) throw IllegalArgumentException("Unterminated escape")
-                        when (val esc = text[pos++]) {
-                            '"' -> sb.append('"')
-                            '\\' -> sb.append('\\')
-                            '/' -> sb.append('/')
-                            'b' -> sb.append('\b')
-                            'f' -> sb.append('\u000C')
-                            'n' -> sb.append('\n')
-                            'r' -> sb.append('\r')
-                            't' -> sb.append('\t')
-                            'u' -> {
-                                if (pos + 4 > text.length) throw IllegalArgumentException("Invalid \\u escape")
-                                val hex = text.substring(pos, pos + 4)
-                                sb.append(hex.toInt(16).toChar())
-                                pos += 4
-                            }
-                            else -> sb.append(esc)
-                        }
-                    }
-                    else -> sb.append(c)
-                }
-            }
-            throw IllegalArgumentException("Unterminated JSON string")
-        }
-
-        private fun parseBoolean(): Boolean {
-            return if (text.startsWith("true", pos)) {
-                pos += 4
-                true
-            } else if (text.startsWith("false", pos)) {
-                pos += 5
-                false
-            } else {
-                throw IllegalArgumentException("Invalid boolean at $pos")
-            }
-        }
-
-        private fun parseNull(): Any? {
-            if (text.startsWith("null", pos)) {
-                pos += 4
-                return null
-            }
-            throw IllegalArgumentException("Invalid null at $pos")
-        }
-
-        private fun parseNumber(): Number {
-            val start = pos
-            if (text[pos] == '-') pos++
-            while (pos < text.length && text[pos].isDigit()) pos++
-            var isFloat = false
-            if (pos < text.length && text[pos] == '.') {
-                isFloat = true
-                pos++
-                while (pos < text.length && text[pos].isDigit()) pos++
-            }
-            if (pos < text.length && (text[pos] == 'e' || text[pos] == 'E')) {
-                isFloat = true
-                pos++
-                if (pos < text.length && (text[pos] == '+' || text[pos] == '-')) pos++
-                while (pos < text.length && text[pos].isDigit()) pos++
-            }
-            val raw = text.substring(start, pos)
-            return if (isFloat) raw.toDouble() else raw.toLong()
-        }
-
-        private fun skipWhitespace() {
-            while (pos < text.length && text[pos].isWhitespace()) {
-                pos++
-            }
-        }
     }
 
     private val SOURCE_MAP_URL_REGEX = Regex("""//[#@]\s*sourceMappingURL\s*=\s*(\S+)""")

@@ -70,7 +70,7 @@ class KNodeIoDispatcher(
             } finally {
                 decrementActive()
             }
-            eventLoop.dispatchCallback {
+            eventLoop.enqueuePendingCallback {
                 try {
                     outcome.fold(
                         onSuccess = { value -> resolvers.resolve(value) },
@@ -80,7 +80,6 @@ class KNodeIoDispatcher(
                     eventLoop.removeRef()
                 }
             }
-            eventLoop.hook.wakeUp()
         }
         return resolvers.promise
     }
@@ -102,14 +101,13 @@ class KNodeIoDispatcher(
             } finally {
                 decrementActive()
             }
-            eventLoop.dispatchCallback {
+            eventLoop.enqueuePendingCallback {
                 try {
                     onComplete(error)
                 } finally {
                     eventLoop.removeRef()
                 }
             }
-            eventLoop.hook.wakeUp()
         }
     }
 

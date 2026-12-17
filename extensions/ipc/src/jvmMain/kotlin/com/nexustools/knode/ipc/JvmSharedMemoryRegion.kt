@@ -1,5 +1,6 @@
 package com.nexustools.knode.ipc
 
+import java.io.IOException
 import java.lang.invoke.VarHandle
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
@@ -76,15 +77,25 @@ internal class JvmSharedMemoryRegion(
 
     override fun close(unlinkOnClose: Boolean) {
         if (!closedFlag.compareAndSet(false, true)) return
+        var closeFailure: IOException? = null
         try {
             channel.close()
-        } catch (_: Throwable) {
+        } catch (e: IOException) {
+            closeFailure = e
         }
         if (unlinkOnClose) {
             try {
                 Files.deleteIfExists(path)
-            } catch (_: Throwable) {
+            } catch (e: IOException) {
+                if (closeFailure != null) {
+                    closeFailure.addSuppressed(e)
+                } else {
+                    closeFailure = e
+                }
             }
+        }
+        if (closeFailure != null) {
+            throw IpcException("Failed to close shared memory region '$name'.", code = "EIO", cause = closeFailure)
         }
     }
 }

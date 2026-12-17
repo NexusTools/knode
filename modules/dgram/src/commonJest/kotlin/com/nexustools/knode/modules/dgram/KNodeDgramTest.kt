@@ -5,6 +5,7 @@ import com.nexustools.knode.api.KNodeDgramSocket
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.events.KNodeAbortController
 import com.nexustools.knode.exception.KNodeException
+import com.nexustools.knode.exception.KNodeModuleNotEnabledException
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
@@ -51,13 +52,6 @@ val knodeDgramSuite = jestSuite("KNodeDgram") {
             expect(KNode.dgram).toBe(KNodeDgram)
             expect(KNode.isModuleLoaded(KNodeModuleId.DGRAM)).toBe(true)
 
-            if (KNodeDgram.resolveBackend() == null) {
-                expect {
-                    KNodeDgram.createSocket(KNodeDgramSocketType.UDP4)
-                }.toThrow(KNodeUnsupportedCapabilityException::class)
-                return@it
-            }
-
             val loop = KNodeEventLoop()
             var reply = ""
             var remotePortSeen = -1
@@ -66,12 +60,18 @@ val knodeDgramSuite = jestSuite("KNodeDgram") {
             var listeningCount = 0
             var closeCount = 0
             var failure: Throwable? = null
+            var unsupported = false
 
             lateinit var server: KNodeDgramSocket
             lateinit var client: KNodeDgramSocket
             loop.withCurrent {
-                server = KNodeDgram.createSocket(KNodeDgramSocketType.UDP4)
-                client = KNodeDgram.createSocket(KNodeDgramSocketType.UDP4)
+                try {
+                    server = KNodeDgram.createSocket(KNodeDgramSocketType.UDP4)
+                    client = KNodeDgram.createSocket(KNodeDgramSocketType.UDP4)
+                } catch (_: KNodeUnsupportedCapabilityException) {
+                    unsupported = true
+                    return@withCurrent
+                }
 
                 expect { server.address() }.toThrow(KNodeException::class) // not bound yet
                 expect {
@@ -111,6 +111,7 @@ val knodeDgramSuite = jestSuite("KNodeDgram") {
                     0
                 }
             }
+            if (unsupported) return@it
             loop.run()
             failure?.let { throw it }
             expect(reply).toBe("udp-pong:ping")
@@ -144,14 +145,6 @@ val knodeDgramSuite = jestSuite("KNodeDgram") {
         }
 
         it("multicastOptionsAbortSignalAddressConflictAndIpv6ParserBranches") {
-            val backend = KNodeDgram.resolveBackend()
-            if (backend == null) {
-                val s = KNodeDgram.createSocket(KNodeDgramSocketType.UDP4)
-                expect { s.setBroadcast(true) }.toThrow(KNodeUnsupportedCapabilityException::class)
-                s.close()
-                return@it
-            }
-
             // Direct DgramIpParser coverage including non-empty left group in ::, IPv4 tail in IPv6, invalid total >= 8
             expect(DgramIpParser.parseIpv6("2001:db8::1"))
                 .toEqual(byteArrayOf(0x20, 0x01, 0x0d, 0xb8.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
@@ -167,19 +160,28 @@ val knodeDgramSuite = jestSuite("KNodeDgram") {
             var invalidSendErr: Throwable? = null
             var multicastInvalidErr: Throwable? = null
             var membershipRoundtripOk = false
+            var unsupported = false
 
             loop.withCurrent {
                 // Buffer size options + live AbortSignal close + unref when refHeld + idempotent dispose/close
                 val ctrl = KNodeAbortController()
-                val liveSock = KNodeDgram.createSocket(
-                    KNodeDgramSocketType.UDP4,
-                    KNodeDgramOptions(
-                        reuseAddr = true,
-                        recvBufferSize = 8192,
-                        sendBufferSize = 8192,
-                        signal = ctrl.signal
+                val liveSock = try {
+                    KNodeDgram.createSocket(
+                        KNodeDgramSocketType.UDP4,
+                        KNodeDgramOptions(
+                            reuseAddr = true,
+                            recvBufferSize = 8192,
+                            sendBufferSize = 8192,
+                            signal = ctrl.signal
+                        )
                     )
-                )
+                } catch (_: KNodeModuleNotEnabledException) {
+                    unsupported = true
+                    return@withCurrent
+                } catch (_: KNodeUnsupportedCapabilityException) {
+                    unsupported = true
+                    return@withCurrent
+                }
                 liveSock.onClose { liveAbortClosed = true }
                 liveSock.bind(0, "127.0.0.1").then {
                     val port = liveSock.address().port
@@ -235,6 +237,7 @@ val knodeDgramSuite = jestSuite("KNodeDgram") {
 
                 loop.run()
             }
+            if (unsupported) return@it
 
             expect(liveAbortClosed).toBe(true)
             expect(membershipRoundtripOk).toBe(true)
@@ -244,13 +247,20 @@ val knodeDgramSuite = jestSuite("KNodeDgram") {
         }
 
         it("sendWithoutErrorListenerRejectsPromiseWithoutUnhandledException") {
-            if (KNodeDgram.resolveBackend() == null) return@it
-
             val loop = KNodeEventLoop()
             var rejectedErr: Throwable? = null
             var sendResult: Int? = null
+            var unsupported = false
             loop.withCurrent {
-                val sock = KNodeDgram.createSocket(KNodeDgramSocketType.UDP4)
+                val sock = try {
+                    KNodeDgram.createSocket(KNodeDgramSocketType.UDP4)
+                } catch (_: KNodeModuleNotEnabledException) {
+                    unsupported = true
+                    return@withCurrent
+                } catch (_: KNodeUnsupportedCapabilityException) {
+                    unsupported = true
+                    return@withCurrent
+                }
                 sock.send(KNodeBuffer.from("bad"), 0, 3, 99999, "127.0.0.1").catchError { err ->
                     rejectedErr = err
                     -1
@@ -260,9 +270,64 @@ val knodeDgramSuite = jestSuite("KNodeDgram") {
                 }
                 loop.run()
             }
+            if (unsupported) return@it
 
             expect(rejectedErr).toBeNotNull()
             expect(sendResult).toBe(-1)
+        }
+
+        it("validatesSendSliceRangeUnboundAddressAndClosedSocketGuards") {
+            val loop = KNodeEventLoop()
+            val prev = KNodeEventLoop.setCurrent(loop)
+            try {
+                val sock = try {
+                    KNodeDgram.createSocket(KNodeDgramSocketType.UDP4)
+                } catch (_: KNodeModuleNotEnabledException) {
+                    return@it
+                } catch (_: KNodeUnsupportedCapabilityException) {
+                    return@it
+                }
+
+                // Out-of-bounds slice throws ERR_OUT_OF_RANGE
+                var rangeCode1: String? = null
+                var rangeCode2: String? = null
+                try {
+                    sock.send(KNodeBuffer.from("ab"), -1, 1, 8080, "127.0.0.1")
+                } catch (err: KNodeException) {
+                    rangeCode1 = err.code
+                }
+                try {
+                    sock.send(KNodeBuffer.from("ab"), 1, 5, 8080, "127.0.0.1")
+                } catch (err: KNodeException) {
+                    rangeCode2 = err.code
+                }
+                expect(rangeCode1).toBe("ERR_OUT_OF_RANGE")
+                expect(rangeCode2).toBe("ERR_OUT_OF_RANGE")
+
+                // Unbound address() throws EBADF
+                var unboundCode: String? = null
+                try {
+                    sock.address()
+                } catch (err: KNodeException) {
+                    unboundCode = err.code
+                }
+                expect(unboundCode).toBe("EBADF")
+
+                // Close & verify all closed-socket setters throw ERR_SOCKET_DGRAM_NOT_RUNNING
+                loop.withCurrent { sock.close() }
+                loop.run()
+                val closedCodes = listOf(
+                    try { sock.setBroadcast(true); null } catch (e: KNodeException) { e.code },
+                    try { sock.setTTL(10); null } catch (e: KNodeException) { e.code },
+                    try { sock.setMulticastTTL(1); null } catch (e: KNodeException) { e.code },
+                    try { sock.setMulticastLoopback(false); null } catch (e: KNodeException) { e.code },
+                    try { sock.addMembership("224.0.0.251"); null } catch (e: KNodeException) { e.code },
+                    try { sock.dropMembership("224.0.0.251"); null } catch (e: KNodeException) { e.code }
+                )
+                expect(closedCodes).toEqual(List(6) { "ERR_SOCKET_DGRAM_NOT_RUNNING" })
+            } finally {
+                KNodeEventLoop.setCurrent(prev)
+            }
         }
     }
 }

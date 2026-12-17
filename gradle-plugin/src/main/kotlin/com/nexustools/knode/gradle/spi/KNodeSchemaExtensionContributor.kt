@@ -83,10 +83,7 @@ open class KNodeSchemaExtensionContributor : KNodeExtensionContributor {
         wireGeneratedOutputIntoCommonMain(project, outDirFile)
 
         project.tasks.configureEach {
-            if (name.startsWith("compileKotlin") ||
-                name.startsWith("compileTestKotlin") ||
-                name.startsWith("compileCommon")
-            ) {
+            if (KNodeGradlePlugin.isKotlinCompileTask(this)) {
                 dependsOn(taskProvider)
             }
         }

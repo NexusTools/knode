@@ -70,7 +70,7 @@ internal object JvmUnixDomainSocketBridge {
         val socketPath = Paths.get(endpointAddress)
         val channel = openSocketChannel()
         var conn: JvmUnixSocketConnection? = null
-        var connectFailure: Throwable? = null
+        var primaryFailure: Throwable? = null
         return try {
             channel.configureBlocking(false)
             val unixAddress = unixSocketAddressOf(socketPath)
@@ -98,24 +98,34 @@ internal object JvmUnixDomainSocketBridge {
                     try {
                         selector.close()
                     } catch (e: IOException) {
-                        connectFailure = connectFailure ?: e
+                        val existing = primaryFailure
+                        if (existing != null) existing.addSuppressed(e) else primaryFailure = e
                     }
                 }
+            }
+            val selectorErr = primaryFailure
+            if (selectorErr != null) {
+                throw IpcException("Failed to close selector during AF_UNIX connect.", code = "EIO", cause = selectorErr)
             }
             conn = JvmUnixSocketConnection(channel, config.maxPacketBytes)
             conn
         } catch (e: IOException) {
-            connectFailure = connectFailure ?: e
+            primaryFailure = e
             null
         } catch (e: SecurityException) {
-            connectFailure = connectFailure ?: e
+            primaryFailure = e
             null
         } finally {
             if (conn == null && channel.isOpen) {
                 try {
                     channel.close()
                 } catch (e: IOException) {
-                    connectFailure = connectFailure ?: e
+                    val existing = primaryFailure
+                    if (existing != null) {
+                        existing.addSuppressed(e)
+                    } else {
+                        throw IpcException("Failed to close AF_UNIX channel after connect cancellation.", code = "EIO", cause = e)
+                    }
                 }
             }
         }
@@ -142,7 +152,7 @@ internal object JvmUnixDomainSocketBridge {
 
     fun isSocketAcceptingConnections(path: Path): Boolean {
         val channel = openSocketChannel()
-        var closeErr: IOException? = null
+        var primaryFailure: Throwable? = null
         try {
             channel.configureBlocking(false)
             val address = unixSocketAddressOf(path)
@@ -168,18 +178,19 @@ internal object JvmUnixDomainSocketBridge {
                 try {
                     selector.close()
                 } catch (e: IOException) {
-                    closeErr = closeErr ?: e
+                    primaryFailure = e
                 }
             }
         } catch (e: IOException) {
-            closeErr = closeErr ?: e
+            val existing = primaryFailure
+            if (existing != null) existing.addSuppressed(e) else primaryFailure = e
             return false
         } finally {
             if (channel.isOpen) {
                 try {
                     channel.close()
                 } catch (e: IOException) {
-                    closeErr = closeErr ?: e
+                    primaryFailure?.addSuppressed(e)
                 }
             }
         }
@@ -198,7 +209,7 @@ internal object JvmUnixDomainSocketBridge {
                 is IOException -> throw cause
                 is RuntimeException -> throw cause
                 is Error -> throw cause
-                else -> throw RuntimeException(cause ?: e)
+                else -> throw IpcException("AF_UNIX socket invocation failed.", code = "EIO", cause = cause ?: e)
             }
         }
     }

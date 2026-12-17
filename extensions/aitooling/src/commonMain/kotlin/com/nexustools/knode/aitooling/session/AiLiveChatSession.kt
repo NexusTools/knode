@@ -13,6 +13,7 @@ import com.nexustools.knode.aitooling.tools.ContextualToolRegistry
 import com.nexustools.knode.codecs.BinaryObjectCodec
 import com.nexustools.knode.codecs.BinaryValue
 import com.nexustools.knode.events.KNodeAbortController
+import kotlinx.coroutines.CancellationException
 
 /**
  * Headless multi-turn live chat session orchestrating streaming LLM completions, partial-JSON
@@ -250,6 +251,7 @@ class AiLiveChatSession<TContext>(
                         else -> BinaryObjectCodec.encodeToJson(sanitizedResult)
                     }
                 } catch (toolErr: Throwable) {
+                    if (toolErr is CancellationException) throw toolErr
                     val errMsg = toolErr.message ?: toolErr.toString()
                     listener?.onToolFailed(entry.id, entry.name, errMsg)
                     llmPayloadJson = BinaryObjectCodec.valueToJson(

@@ -2,6 +2,7 @@
 
 package com.nexustools.knode.usb
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.UIntVar
@@ -14,12 +15,15 @@ import kotlinx.cinterop.toKString
 import kotlinx.cinterop.value
 import platform.CoreFoundation.CFDictionaryGetValue
 import platform.CoreFoundation.CFDictionaryRef
+import platform.CoreFoundation.CFGetTypeID
 import platform.CoreFoundation.CFMutableDictionaryRefVar
+import platform.CoreFoundation.CFNumberGetTypeID
 import platform.CoreFoundation.CFNumberGetValue
 import platform.CoreFoundation.CFNumberRef
 import platform.CoreFoundation.CFRelease
 import platform.CoreFoundation.CFStringCreateWithCString
 import platform.CoreFoundation.CFStringGetCString
+import platform.CoreFoundation.CFStringGetTypeID
 import platform.CoreFoundation.CFStringRef
 import platform.CoreFoundation.kCFAllocatorDefault
 import platform.CoreFoundation.kCFNumberIntType
@@ -33,13 +37,15 @@ import platform.IOKit.IOServiceMatching
 import platform.IOKit.kIOMainPortDefault
 
 /**
- * macOS (`macosArm64`) [UsbProvider] enumerating genuine USB devices through `IOKit`
+ * macOS (`macosArm64`) [UsbProvider] enumerating USB devices through `IOKit`
  * (`IOUSBHostDevice` / `IOUSBDevice` registry entries and `CFDictionary` properties).
+ * Exclusive `IOUSBHostInterface` transfers are not yet wired, so [isSupported] reports `false`.
  */
 internal class MacosUsbProvider : UsbProvider {
     override val backendId: String = "macos-iokit-usb"
-    override val isSupported: Boolean = true
+    override val isSupported: Boolean = false
 
+    private val lock = KNodePlatformLock()
     private var onConnectListener: ((UsbDeviceInfo) -> Unit)? = null
     private var onDisconnectListener: ((UsbDeviceInfo) -> Unit)? = null
 
@@ -125,6 +131,7 @@ internal class MacosUsbProvider : UsbProvider {
         val cfKey = CFStringCreateWithCString(kCFAllocatorDefault, keyName, kCFStringEncodingUTF8) ?: return@memScoped null
         try {
             val raw = CFDictionaryGetValue(dict, cfKey) ?: return@memScoped null
+            if (CFGetTypeID(raw) != CFNumberGetTypeID()) return@memScoped null
             val numRef: CFNumberRef = interpretCPointer(raw.rawValue) ?: return@memScoped null
             val out = alloc<IntVar>()
             if (CFNumberGetValue(numRef, kCFNumberIntType, out.ptr)) out.value else null
@@ -137,6 +144,7 @@ internal class MacosUsbProvider : UsbProvider {
         val cfKey = CFStringCreateWithCString(kCFAllocatorDefault, keyName, kCFStringEncodingUTF8) ?: return@memScoped null
         try {
             val raw = CFDictionaryGetValue(dict, cfKey) ?: return@memScoped null
+            if (CFGetTypeID(raw) != CFStringGetTypeID()) return@memScoped null
             val strRef: CFStringRef = interpretCPointer(raw.rawValue) ?: return@memScoped null
             val buf = allocArray<ByteVar>(512)
             if (CFStringGetCString(strRef, buf, 512L, kCFStringEncodingUTF8)) {
@@ -147,66 +155,71 @@ internal class MacosUsbProvider : UsbProvider {
         }
     }
 
-    override suspend fun scanDevices(filters: List<UsbDeviceFilter>): List<UsbDeviceInfo> = getDevices()
-
-    override suspend fun open(deviceId: String): UsbDeviceInfo {
-        getDevices().firstOrNull { it.id == deviceId }
-            ?: throw UsbException(UsbException.NOT_FOUND_ERROR, "USB device '$deviceId' not found.")
-        throw UsbException(
-            UsbException.SECURITY_ERROR,
-            "Opening exclusive IOUSBHostInterface handle for '$deviceId' requires macOS USB entitlement or codeless kext."
-        )
+    override suspend fun scanDevices(filters: List<UsbDeviceFilter>): List<UsbDeviceInfo> {
+        throw UsbUnsupportedException("IOUSBHostInterface transfer operations are not supported on macOS without a driver extension/entitlement.")
     }
 
-    override suspend fun close(deviceId: String) {}
+    override suspend fun open(deviceId: String): UsbDeviceInfo {
+        throw UsbUnsupportedException("Opening exclusive IOUSBHostInterface handle for '$deviceId' is not supported.")
+    }
+
+    override suspend fun close(deviceId: String) {
+        throw UsbUnsupportedException("Closing IOUSBHostInterface handle for '$deviceId' is not supported.")
+    }
 
     override suspend fun selectConfiguration(deviceId: String, configurationValue: Int): UsbDeviceInfo {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB configuration selection is not supported.")
     }
 
     override suspend fun claimInterface(deviceId: String, interfaceNumber: Int): UsbDeviceInfo {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB interface claiming is not supported.")
     }
 
     override suspend fun releaseInterface(deviceId: String, interfaceNumber: Int): UsbDeviceInfo {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB interface release is not supported.")
     }
 
     override suspend fun selectAlternateInterface(deviceId: String, interfaceNumber: Int, alternateSetting: Int): UsbDeviceInfo {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB alternate interface selection is not supported.")
     }
 
     override suspend fun controlTransferIn(deviceId: String, setup: UsbControlTransferParams, length: Int): UsbTransferResult {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB controlTransferIn is not supported.")
     }
 
     override suspend fun controlTransferOut(deviceId: String, setup: UsbControlTransferParams, data: ByteArray?): UsbTransferResult {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB controlTransferOut is not supported.")
     }
 
     override suspend fun transferIn(deviceId: String, endpointNumber: Int, length: Int): UsbTransferResult {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB transferIn is not supported.")
     }
 
     override suspend fun transferOut(deviceId: String, endpointNumber: Int, data: ByteArray): UsbTransferResult {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB transferOut is not supported.")
     }
 
     override suspend fun clearHalt(deviceId: String, direction: String, endpointNumber: Int) {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB clearHalt is not supported.")
     }
 
     override suspend fun reset(deviceId: String) {
-        throw UsbException(UsbException.INVALID_STATE_ERROR, "USB device '$deviceId' is not open.")
+        throw UsbUnsupportedException("macOS IOUSB reset is not supported.")
     }
 
     override fun setConnectionListener(onConnect: ((UsbDeviceInfo) -> Unit)?, onDisconnect: ((UsbDeviceInfo) -> Unit)?) {
-        onConnectListener = onConnect
-        onDisconnectListener = onDisconnect
+        lock.withLock {
+            onConnectListener = onConnect
+            onDisconnectListener = onDisconnect
+        }
     }
 
     override fun dispose() {
-        onConnectListener = null
-        onDisconnectListener = null
+        lock.withLock {
+            onConnectListener = null
+            onDisconnectListener = null
+        }
     }
 }
+
+internal actual fun createPlatformUsbProvider(): UsbProvider = MacosUsbProvider()

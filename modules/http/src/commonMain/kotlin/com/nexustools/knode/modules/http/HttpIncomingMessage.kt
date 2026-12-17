@@ -64,4 +64,8 @@ open class HttpIncomingMessage internal constructor(
         stateLock.withLock { completeFlag = true }
         push(null)
     }
+
+    internal fun failFromTransport(error: Throwable) {
+        failQuietlyIfUnhandled(error)
+    }
 }

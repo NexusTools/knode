@@ -73,6 +73,18 @@ private fun buildResponsePacket(query: KNodeDnsPacket): ByteArray {
             )
         )
     }
+    if (host.startsWith("cname.") && q.type == KNodeDnsRecordType.A) {
+        return KNodeDnsWireCodec.encodePacket(
+            KNodeDnsPacket(
+                id = query.id,
+                isResponse = true,
+                recursionDesired = true,
+                recursionAvailable = true,
+                questions = query.questions,
+                answers = listOf(KNodeDnsRecord(q.name, 5, ttl = 60, data = KNodeDnsNameRecordData("target.example.com")))
+            )
+        )
+    }
     if (host.startsWith("empty-soa.") && q.type == KNodeDnsRecordType.SOA) {
         return KNodeDnsWireCodec.encodePacket(
             KNodeDnsPacket(
@@ -159,6 +171,17 @@ val jvmWireDnsSuite = jestSuite("JvmWireDns") {
                                 answers = emptyList()
                             )
                         )
+                    } else if (q.name.lowercase().startsWith("badid.")) {
+                        KNodeDnsWireCodec.encodePacket(
+                            KNodeDnsPacket(
+                                id = query.id xor 1,
+                                isResponse = true,
+                                recursionDesired = true,
+                                recursionAvailable = true,
+                                questions = query.questions,
+                                answers = emptyList()
+                            )
+                        )
                     } else {
                         buildResponsePacket(query)
                     }
@@ -190,8 +213,19 @@ val jvmWireDnsSuite = jestSuite("JvmWireDns") {
                             framed[0] = ((respBody.size ushr 8) and 0xFF).toByte()
                             framed[1] = (respBody.size and 0xFF).toByte()
                             respBody.copyInto(framed, 2)
-                            sock.getOutputStream().write(framed)
-                            sock.getOutputStream().flush()
+                            val out = sock.getOutputStream()
+                            if (query.questions.first().name.lowercase() == "tcp.split.example.com") {
+                                out.write(framed, 0, 1)
+                                out.flush()
+                                Thread.sleep(10)
+                                out.write(framed, 1, 5)
+                                out.flush()
+                                Thread.sleep(10)
+                                out.write(framed, 6, framed.size - 6)
+                            } else {
+                                out.write(framed)
+                            }
+                            out.flush()
                         }
                     }
                 }
@@ -204,6 +238,7 @@ val jvmWireDnsSuite = jestSuite("JvmWireDns") {
                 KNodeDns.setServers(listOf("127.0.0.1:$port"))
                 val loop = KNodeEventLoop()
                 var aRecs: List<KNodeDnsRecordWithTtl>? = null
+                var aViaCname: List<KNodeDnsRecordWithTtl>? = null
                 var aaaaRecs: List<KNodeDnsRecordWithTtl>? = null
                 var tcpRecs: List<KNodeDnsRecordWithTtl>? = null
                 var mxRecs: List<KNodeDnsMxRecord>? = null
@@ -223,6 +258,7 @@ val jvmWireDnsSuite = jestSuite("JvmWireDns") {
 
                 loop.nextTick {
                     KNodeDns.resolve4("example.com", ttl = true).then { aRecs = it }
+                    KNodeDns.resolve4("cname.example.com", ttl = false).then { aViaCname = it }
                     KNodeDns.resolve6("example.com", ttl = true).then { aaaaRecs = it }
                     KNodeDns.resolve4("tcp.example.com", ttl = false).then { tcpRecs = it }
                     KNodeDns.resolveMx("example.com").then { mxRecs = it }
@@ -250,8 +286,29 @@ val jvmWireDnsSuite = jestSuite("JvmWireDns") {
                 loop.run()
 
                 expect(aRecs).toEqual(listOf(KNodeDnsRecordWithTtl("93.184.216.34", 60)))
+                expect(aViaCname).toEqual(listOf(KNodeDnsRecordWithTtl("93.184.216.34", null)))
                 expect(aaaaRecs).toEqual(listOf(KNodeDnsRecordWithTtl("2001:db8::42", 75)))
                 expect(tcpRecs).toEqual(listOf(KNodeDnsRecordWithTtl("93.184.216.34", null)))
+                val tcpSplitRecs = JvmCommonDnsSupport.queryWire("127.0.0.1", port, "tcp.split.example.com", "A", 1000)
+                expect(tcpSplitRecs.firstOrNull()?.address).toBe("93.184.216.34")
+                expect(captureJvmDnsCode {
+                    JvmCommonDnsSupport.queryWire("127.0.0.1", port, "badid.example.com", "A", 1000)
+                }).toBe("EBADRESP")
+                KNodeDns.setServers(emptyList())
+                expect(captureJvmDnsCode {
+                    val l2 = KNodeEventLoop()
+                    val prev = KNodeEventLoop.setCurrent(l2)
+                    var emptySrvErr: Throwable? = null
+                    try {
+                        l2.withCurrent {
+                            KNodeDns.resolve4("example.com").catchError { emptySrvErr = it; emptyList() }
+                        }
+                        l2.run()
+                    } finally {
+                        KNodeEventLoop.setCurrent(prev)
+                    }
+                    throw (emptySrvErr ?: AssertionError("Expected ESERVFAIL"))
+                }).toBe("ESERVFAIL")
                 expect(mxRecs).toEqual(listOf(KNodeDnsMxRecord("mail.example.com", 10)))
                 expect(txtRecs).toEqual(listOf(listOf("v=spf1 -all")))
                 expect(srvRecs).toEqual(listOf(KNodeDnsSrvRecord("srv.example.com", 443, 1, 5)))
@@ -308,30 +365,32 @@ val jvmWireDnsSuite = jestSuite("JvmWireDns") {
                 }
             ).toBe("ENOTFOUND")
 
-            // lookupService standard ports + custom fallback + bounds errors
-            val expectedPorts = mapOf(
-                21 to "ftp",
-                22 to "ssh",
-                25 to "smtp",
-                53 to "domain",
-                80 to "http",
-                110 to "pop3",
-                143 to "imap",
-                443 to "https",
-                587 to "submission",
-                993 to "imaps",
-                995 to "pop3s",
-                3306 to "mysql",
-                5432 to "postgresql",
-                6379 to "redis",
-                8080 to "http-alt",
-                12345 to "12345"
-            )
-            for ((p, expectedName) in expectedPorts) {
-                val info = JvmCommonDnsSupport.lookupService("127.0.0.1", p)
-                expect(info.service).toBe(expectedName)
-                expect(info.hostname.isNotBlank()).toBe(true)
+            // lookupService queries OS services database + numeric fallback + bounds errors
+            val servicesFile = listOfNotNull(
+                java.io.File("/etc/services"),
+                System.getenv("SystemRoot")?.let { java.io.File(it, "System32/drivers/etc/services") }
+            ).firstOrNull { it.isFile && it.canRead() }
+            if (servicesFile != null) {
+                expect(JvmCommonDnsSupport.lookupService("127.0.0.1", 22).service).toBe("ssh")
+                expect(JvmCommonDnsSupport.lookupService("127.0.0.1", 80).service).toBe("http")
+                expect(JvmCommonDnsSupport.lookupService("127.0.0.1", 443).service).toBe("https")
             }
+            val unassignedPort = if (servicesFile != null) {
+                val lines = servicesFile.readLines()
+                (59000..65000).firstOrNull { candidate ->
+                    val sp = " $candidate/"
+                    val tab = "\t$candidate/"
+                    lines.none { line ->
+                        val body = line.substringBefore('#')
+                        body.contains(sp) || body.contains(tab)
+                    }
+                } ?: 59999
+            } else {
+                59999
+            }
+            val customInfo = JvmCommonDnsSupport.lookupService("127.0.0.1", unassignedPort)
+            expect(customInfo.service).toBe(unassignedPort.toString())
+            expect(customInfo.hostname.isNotBlank()).toBe(true)
             expect(
                 captureJvmDnsCode {
                     JvmCommonDnsSupport.lookupService("127.0.0.1", -1)
@@ -343,7 +402,146 @@ val jvmWireDnsSuite = jestSuite("JvmWireDns") {
                 }
             ).toBe("ERR_OUT_OF_RANGE")
 
-            expect(JvmDnsBackend().defaultServers().isNotEmpty()).toBe(true)
+            expect(PlatformDns.defaultServers().isNotEmpty()).toBe(true)
+        }
+
+        it("resolverClassAndKNodeDnsPromisesCoverAllResolveOverloadsAndScopedServers") {
+            val (udpServer, tcpServer) = bindMatchedUdpAndTcp()
+            val stopFlag = AtomicBoolean(false)
+            val udpThread = Thread {
+                val buf = ByteArray(1500)
+                while (!stopFlag.get()) {
+                    try {
+                        val packet = DatagramPacket(buf, buf.size)
+                        udpServer.soTimeout = 50
+                        udpServer.receive(packet)
+                        val reqBytes = packet.data.copyOf(packet.length)
+                        val query = KNodeDnsWireCodec.decodePacket(reqBytes)
+                        val respBytes = buildResponsePacket(query)
+                        udpServer.send(DatagramPacket(respBytes, respBytes.size, packet.address, packet.port))
+                    } catch (_: SocketTimeoutException) {
+                    } catch (_: SocketException) {
+                        break
+                    }
+                }
+            }.apply { isDaemon = true; start() }
+
+            val prevServers = KNodeDns.getServers()
+            val serverEndpoint = "127.0.0.1:${udpServer.localPort}"
+            try {
+                // Set global servers to [serverEndpoint, serverEndpoint] so Resolver's scoped server
+                // differs from prev (triggering both branches of Resolver.withScopedServers) while both stay local.
+                KNodeDns.setServers(listOf(serverEndpoint, serverEndpoint))
+                val resolver = Resolver(listOf(serverEndpoint))
+                expect(resolver.getServers()).toEqual(listOf(serverEndpoint))
+                expect(captureJvmDnsCode { resolver.setServers(listOf("[bad")) }).toBe("ERR_INVALID_ARG_VALUE")
+                resolver.setServers(listOf(serverEndpoint))
+
+                val loop = KNodeEventLoop()
+                val prevLoop = KNodeEventLoop.setCurrent(loop)
+                var resAny: List<Any>? = null
+                var res4: List<KNodeDnsRecordWithTtl>? = null
+                var res6: List<KNodeDnsRecordWithTtl>? = null
+                var resMx: List<KNodeDnsMxRecord>? = null
+                var resTxt: List<List<String>>? = null
+                var resSrv: List<KNodeDnsSrvRecord>? = null
+                var resCname: List<String>? = null
+                var resNs: List<String>? = null
+                var resPtr: List<String>? = null
+                var resSoa: KNodeDnsSoaRecord? = null
+                var resRev: List<String>? = null
+                var promA: List<Any>? = null
+                var prom4: List<KNodeDnsRecordWithTtl>? = null
+                var prom6: List<KNodeDnsRecordWithTtl>? = null
+                var promMx: List<KNodeDnsMxRecord>? = null
+                var promTxt: List<List<String>>? = null
+                var promSrv: List<KNodeDnsSrvRecord>? = null
+                var promCname: List<String>? = null
+                var promNs: List<String>? = null
+                var promPtr: List<String>? = null
+                var promSoa: KNodeDnsSoaRecord? = null
+                var promRev: List<String>? = null
+                var promLookup: List<KNodeDnsLookupAddress>? = null
+                var promLookupAll: List<KNodeDnsLookupAddress>? = null
+                var promSvc: com.nexustools.knode.model.KNodeDnsServiceInfo? = null
+                var failure: Throwable? = null
+                try {
+                    loop.withCurrent {
+                        resolver.resolve("example.test", "A").then { resAny = it }.catchError { failure = it }
+                        resolver.resolve4("example.test", ttl = true).then { res4 = it }.catchError { failure = it }
+                        resolver.resolve6("example.test", ttl = true).then { res6 = it }.catchError { failure = it }
+                        resolver.resolveMx("example.test").then { resMx = it }.catchError { failure = it }
+                        resolver.resolveTxt("example.test").then { resTxt = it }.catchError { failure = it }
+                        resolver.resolveSrv("example.test").then { resSrv = it }.catchError { failure = it }
+                        resolver.resolveCname("example.test").then { resCname = it }.catchError { failure = it }
+                        resolver.resolveNs("example.test").then { resNs = it }.catchError { failure = it }
+                        resolver.resolvePtr("example.test").then { resPtr = it }.catchError { failure = it }
+                        resolver.resolveSoa("example.test").then { resSoa = it }.catchError { failure = it }
+                        resolver.reverse("192.0.2.10").then { resRev = it }.catchError { failure = it }
+                    }
+                    loop.run()
+                    // Verify Resolver restored KNodeDns global servers after scoped calls
+                    expect(KNodeDns.getServers()).toEqual(listOf(serverEndpoint, serverEndpoint))
+
+                    KNodeDnsPromises.setServers(listOf(serverEndpoint))
+                    expect(KNodeDnsPromises.getServers()).toEqual(listOf(serverEndpoint))
+                    loop.withCurrent {
+                        KNodeDnsPromises.lookup("localhost").then { promLookup = it }.catchError { failure = it }
+                        KNodeDnsPromises.lookup("localhost", KNodeDnsLookupOptions(all = true)).then { promLookupAll = it }.catchError { failure = it }
+                        KNodeDnsPromises.lookupService("127.0.0.1", 80).then { promSvc = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolve("example.test", "A").then { promA = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolve4("example.test", ttl = true).then { prom4 = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolve6("example.test", ttl = true).then { prom6 = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolveMx("example.test").then { promMx = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolveTxt("example.test").then { promTxt = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolveSrv("example.test").then { promSrv = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolveCname("example.test").then { promCname = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolveNs("example.test").then { promNs = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolvePtr("example.test").then { promPtr = it }.catchError { failure = it }
+                        KNodeDnsPromises.resolveSoa("example.test").then { promSoa = it }.catchError { failure = it }
+                        KNodeDnsPromises.reverse("192.0.2.10").then { promRev = it }.catchError { failure = it }
+                    }
+                    loop.run()
+                } finally {
+                    KNodeEventLoop.setCurrent(prevLoop)
+                }
+                failure?.let { throw it }
+
+                expect(resAny?.isNotEmpty()).toBe(true)
+                expect(res4?.first()?.address).toBe("93.184.216.34")
+                expect(res6?.first()?.address).toBe("2001:db8::42")
+                expect(resMx?.first()?.exchange).toBe("mail.example.com")
+                expect(resTxt?.first()).toEqual(listOf("v=spf1 -all"))
+                expect(resSrv?.first()?.name).toBe("srv.example.com")
+                expect(resCname).toEqual(listOf("alias.example.com"))
+                expect(resNs).toEqual(listOf("ns1.example.com"))
+                expect(resPtr).toEqual(listOf("ptr.example.com"))
+                expect(resSoa?.nsname).toBe("ns1.example.com")
+                expect(resRev).toEqual(listOf("ptr.example.com"))
+
+                expect(promLookup?.firstOrNull()?.address).toBe("127.0.0.1")
+                expect(promLookupAll?.isNotEmpty()).toBe(true)
+                expect(promSvc?.hostname?.isNotBlank()).toBe(true)
+                expect(promA?.isNotEmpty()).toBe(true)
+                expect(prom4?.first()?.address).toBe("93.184.216.34")
+                expect(prom6?.first()?.address).toBe("2001:db8::42")
+                expect(promMx?.first()?.priority).toBe(10)
+                expect(promTxt?.first()).toEqual(listOf("v=spf1 -all"))
+                expect(promSrv?.first()?.port).toBe(443)
+                expect(promCname).toEqual(listOf("alias.example.com"))
+                expect(promNs).toEqual(listOf("ns1.example.com"))
+                expect(promPtr).toEqual(listOf("ptr.example.com"))
+                expect(promSoa?.hostmaster).toBe("hostmaster.example.com")
+                expect(promRev).toEqual(listOf("ptr.example.com"))
+
+                resolver.cancel()
+            } finally {
+                stopFlag.set(true)
+                udpServer.close()
+                tcpServer.close()
+                KNodeDns.setServers(prevServers)
+                udpThread.join(2000)
+            }
         }
     }
 }

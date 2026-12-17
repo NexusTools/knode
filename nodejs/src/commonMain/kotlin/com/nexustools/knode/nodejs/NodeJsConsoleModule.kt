@@ -3,7 +3,6 @@
 package com.nexustools.knode.nodejs
 
 import com.nexustools.knode.api.KNodeConsoleModule
-import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.io.KNodeWritable
 import kotlin.js.ExperimentalWasmJsInterop
 import kotlin.js.JsAny
@@ -12,126 +11,107 @@ import kotlin.js.JsAny
  * 1:1 lazy wrapper over Node.js `node:console`.
  */
 class NodeJsConsoleModule private constructor(
-    private val consoleInstanceOverride: JsAny?
+    private val consoleInstanceOverride: NodeConsoleExternal?
 ) : KNodeConsoleModule {
     constructor() : this(consoleInstanceOverride = null)
 
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:console")
-    }
+    private var cachedModule: NodeConsoleExternal? = null
 
-    private val targetConsole: JsAny by lazy {
-        consoleInstanceOverride ?: rawModule
-    }
+    private inline fun rawModule(): NodeConsoleExternal =
+        cachedModule ?: loadNodeBuiltin<NodeConsoleExternal>("node:console").also { cachedModule = it }
+
+    private inline fun target(): NodeConsoleExternal =
+        consoleInstanceOverride ?: rawModule()
 
     override fun log(vararg args: Any?) {
-        callVariadic("log", args)
+        consoleCallVariadic(target(), "log", args)
     }
 
     override fun info(vararg args: Any?) {
-        callVariadic("info", args)
+        consoleCallVariadic(target(), "info", args)
     }
 
     override fun warn(vararg args: Any?) {
-        callVariadic("warn", args)
+        consoleCallVariadic(target(), "warn", args)
     }
 
     override fun error(vararg args: Any?) {
-        callVariadic("error", args)
+        consoleCallVariadic(target(), "error", args)
     }
 
     override fun debug(vararg args: Any?) {
-        callVariadic("debug", args)
+        consoleCallVariadic(target(), "debug", args)
     }
 
     override fun trace(vararg args: Any?) {
-        callVariadic("trace", args)
+        consoleCallVariadic(target(), "trace", args)
     }
 
     override fun assert(condition: Boolean, vararg args: Any?) {
-        val arr = NodeJsModuleBridge.newArray()
-        NodeJsModuleBridge.arrayPush(arr, NodeJsModuleBridge.fromBoolean(condition))
+        val arr = newJsArray()
+        jsArrayPush(arr, jsFromBoolean(condition))
         for (a in args) {
-            NodeJsModuleBridge.arrayPush(arr, NodeJsHelpers.toJsValue(a))
+            jsArrayPush(arr, NodeJsHelpers.toJsValue(a))
         }
-        NodeJsModuleBridge.callApply(targetConsole, "assert", arr)
+        jsCallMethodApply(target(), "assert", arr)
     }
 
     override fun time(label: String) {
-        NodeJsModuleBridge.call1(targetConsole, "time", NodeJsModuleBridge.fromString(label))
+        target().time(label)
     }
 
     override fun timeLog(label: String, vararg args: Any?) {
-        val arr = NodeJsModuleBridge.newArray()
-        NodeJsModuleBridge.arrayPush(arr, NodeJsModuleBridge.fromString(label))
+        val arr = newJsArray()
+        jsArrayPush(arr, jsFromString(label))
         for (a in args) {
-            NodeJsModuleBridge.arrayPush(arr, NodeJsHelpers.toJsValue(a))
+            jsArrayPush(arr, NodeJsHelpers.toJsValue(a))
         }
-        NodeJsModuleBridge.callApply(targetConsole, "timeLog", arr)
+        jsCallMethodApply(target(), "timeLog", arr)
     }
 
     override fun timeEnd(label: String) {
-        NodeJsModuleBridge.call1(targetConsole, "timeEnd", NodeJsModuleBridge.fromString(label))
+        target().timeEnd(label)
     }
 
     override fun count(label: String) {
-        NodeJsModuleBridge.call1(targetConsole, "count", NodeJsModuleBridge.fromString(label))
+        target().count(label)
     }
 
     override fun countReset(label: String) {
-        NodeJsModuleBridge.call1(targetConsole, "countReset", NodeJsModuleBridge.fromString(label))
+        target().countReset(label)
     }
 
     override fun group(vararg labels: Any?) {
-        callVariadic("group", labels)
+        consoleCallVariadic(target(), "group", labels)
     }
 
     override fun groupEnd() {
-        NodeJsModuleBridge.call0(targetConsole, "groupEnd")
+        target().groupEnd()
     }
 
     override fun clear() {
-        NodeJsModuleBridge.call0(targetConsole, "clear")
+        target().clear()
     }
 
     override fun createConsole(stdout: KNodeWritable, stderr: KNodeWritable): KNodeConsoleModule {
         val rawOut = wrapWritableAsNodeStream(stdout)
         val rawErr = if (stderr === stdout) rawOut else wrapWritableAsNodeStream(stderr)
-        val instance = NodeJsModuleBridge.construct2(rawModule, "Console", rawOut, rawErr)
+        val instance = castJsAny<NodeConsoleExternal>(jsConstruct2(rawModule().Console, rawOut, rawErr))
         return NodeJsConsoleModule(instance)
     }
 
     private fun wrapWritableAsNodeStream(writable: KNodeWritable): JsAny {
         if (writable is NodeJsNativeStreamOwner) return writable.rawStream
-        val streamMod = NodeJsModuleBridge.requireBuiltin("node:stream")
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(
-            opts,
-            "write",
-            NodeJsModuleBridge.fn3 { chunk, _, cb ->
-                try {
-                    writable.write(NodeJsHelpers.toKNodeBufferAny(chunk))
-                    invokeCb(cb, null)
-                } catch (t: Throwable) {
-                    invokeCb(cb, NodeJsModuleBridge.toJsError(t))
-                }
+        val streamMod = loadNodeBuiltin<NodeStreamModuleExternal>("node:stream")
+        val opts = newJsObjectAs<NodeStreamOptionsExternal>()
+        opts.write = jsFn3 { chunk, _, cb ->
+            try {
+                writable.write(NodeJsHelpers.toKNodeBufferAny(chunk))
+                cb?.let { jsCallFn0(it) }
+            } catch (t: Throwable) {
+                cb?.let { jsCallFn1(it, toJsError(t)) }
             }
-        )
-        return NodeJsModuleBridge.construct1(streamMod, "Writable", opts)
-    }
-
-    private fun invokeCb(cb: JsAny?, arg: JsAny?) {
-        if (cb == null) return
-        val w = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(w, "fn", cb)
-        if (arg == null) NodeJsModuleBridge.call0(w, "fn") else NodeJsModuleBridge.call1(w, "fn", arg)
-    }
-
-    private fun callVariadic(method: String, args: Array<out Any?>) {
-        val arr = NodeJsModuleBridge.newArray()
-        for (a in args) {
-            NodeJsModuleBridge.arrayPush(arr, NodeJsHelpers.toJsValue(a))
         }
-        NodeJsModuleBridge.callApply(targetConsole, method, arr)
+        return jsConstruct1(streamMod.Writable, opts)
     }
 }

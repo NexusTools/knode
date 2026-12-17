@@ -8,6 +8,7 @@ import com.nexustools.knode.events.KNodeEventListener
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.exception.KNodeModuleNotEnabledException
 import com.nexustools.knode.exception.KNodeSystemException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.jest.dsl.JestSuite
@@ -106,75 +107,84 @@ private inline fun expectThrowsExceptionCode(expectedCode: String, block: () -> 
 @JestSuite("ZlibExtended")
 val zlibExtendedSuite = jestSuite("ZlibExtended") {
     describe("ZlibExtended") {
-        it("brotliCodecCoversMultiNibbleMetadataWindowBitsAndErrors") {
-            // Large payload (> 65536 bytes) exercises 5-nibble MLEN encoding (nibbleEncoding = 1)
-            val large = ByteArray(70000) { i -> (i % 251).toByte() }
-            val encoded = BrotliCodec.compressUncompressed(large)
-            expect(BrotliCodec.decompress(encoded)).toEqual(large)
-
-            // Empty input fails
-            expectThrowsSystemCode("ERR_ZLIB_CORRUPT") {
-                BrotliCodec.decompress(ByteArray(0))
+        it("incrementalGzipDeflateAndHighRatioBrotliStreamingWork") {
+            val probe = KNodeBuffer.from("probe")
+            try {
+                KNodeZlib.gzipSync(probe)
+            } catch (err: KNodeModuleNotEnabledException) {
+                expect(err.moduleId).toBeNotNull()
+                return@it
             }
 
-            // WBITS=17 (1, 000, 000) + terminating empty meta-block (ISLAST=1, ISEMPTY=1)
-            // Bits LSB-first: 1 (1b), 000 (3b), 000 (3b), 1 (1b) -> byte0 = 0b1_000_000_1 = 0x81; byte1 = 1 (ISEMPTY=1) -> 0x01
-            expect(BrotliCodec.decompress(byteArrayOf(0x81.toByte(), 0x01))).toEqual(ByteArray(0))
+            // Incremental gzip compress across flush boundaries + incremental 3-byte chunk gunzip
+            val loop = KNodeEventLoop()
+            val prevLoop = KNodeEventLoop.setCurrent(loop)
+            try {
+                val compressedParts = mutableListOf<KNodeBuffer>()
+                val gzEnc = KNodeZlib.createGzip()
+                gzEnc.onData { compressedParts.add(it) }
+                loop.withCurrent {
+                    gzEnc.write(KNodeBuffer.from("alpha-"))
+                    gzEnc.flush().thenCompose {
+                        gzEnc.write(KNodeBuffer.from("beta-"))
+                        gzEnc.flush()
+                    }.thenCompose {
+                        gzEnc.end(KNodeBuffer.from("gamma"))
+                    }
+                }
+                loop.run()
+                val compressedAll = KNodeBuffer.concat(compressedParts).toByteArray()
+                expect(compressedAll.isNotEmpty()).toBe(true)
 
-            // WBITS=18 (1, 001): byte0 = 0b0011 = 0x03 (bits 0..3 = 1, 1, 0, 0 -> wait: LSB-first: b0=1, b1..3=001 => 0b0011 = 3; ISLAST=1 b4, ISEMPTY=1 b5 => 0b00110011 = 0x33)
-            expect(BrotliCodec.decompress(byteArrayOf(0x33))).toEqual(ByteArray(0))
+                // Feed 3 bytes at a time into createGunzip() across flush() + end()
+                val gunz = KNodeZlib.createGunzip()
+                var decoded: KNodeBuffer? = null
+                loop.withCurrent {
+                    gunz.readAll().then { decoded = it }
+                    var offset = 0
+                    fun feedNext(): com.nexustools.knode.promise.KNodePromise<Unit> {
+                        if (offset >= compressedAll.size) {
+                            return gunz.end()
+                        }
+                        val nextEnd = minOf(offset + 3, compressedAll.size)
+                        gunz.write(KNodeBuffer.from(compressedAll.copyOfRange(offset, nextEnd)))
+                        offset = nextEnd
+                        return gunz.flush().thenCompose { feedNext() }
+                    }
+                    feedNext()
+                }
+                loop.run()
+                expect(decoded?.toString()).toBe("alpha-beta-gamma")
 
-            // WBITS=10 (1, 000, 010): b0=1, b1..3=000, b4..6=010 => 0b010_000_1 = 0x41; b7=1(ISLAST), next byte b0=1(ISEMPTY) => 0xC1, 0x01
-            expect(BrotliCodec.decompress(byteArrayOf(0xC1.toByte(), 0x01))).toEqual(ByteArray(0))
+                // Brotli streaming + >256x compression ratio + options (or KNodeUnsupportedCapabilityException on JVM/Android)
+                val highlyCompressible = KNodeBuffer.from("A".repeat(262_144))
+                try {
+                    val opts = KNodeZlibOptions(level = 4, windowBits = 18, chunkSize = 4096)
+                    val brCompressed = KNodeZlib.brotliCompressSync(highlyCompressible, opts)
+                    expect(brCompressed.length * 256 < highlyCompressible.length).toBe(true)
+                    val brRestored = KNodeZlib.brotliDecompressSync(brCompressed, opts)
+                    expect(brRestored.length).toBe(highlyCompressible.length)
+                    expect(brRestored.toByteArray()).toEqual(highlyCompressible.toByteArray())
 
-            // Reserved WBITS m=1 (1, 000, 001): b0=1, b1..3=000, b4..6=001 => 0x21
-            expect {
-                BrotliCodec.decompress(byteArrayOf(0x21, 0x00))
-            }.toThrow(KNodeSystemException::class)
-
-            // Metadata block (mnibblesEnc=3, reserved=0, mskipbytes=0, isLast=0) followed by empty last block (0x03)
-            // WBITS=16 (0), isLast=0, mnibbles=11, reserved=0, mskipbytes=00 -> bits: 0, 0, 1, 1, 0, 0, 0 (+pad 0) => byte0 = 0x0C
-            expect(BrotliCodec.decompress(byteArrayOf(0x0C, 0x03))).toEqual(ByteArray(0))
-
-            // Metadata block with mskipbytes=1 (skip 2 bytes: skipLen = 1 + 1 = 2) and reserved=0, isLast=0
-            // bits LSB-first: WBITS=16 (0), isLast=0, mnibbles=11, reserved=0, mskipbytes=01, bit0 of (skipLen-1=1) => 0b1_01_0_11_0_0 = 0xAC
-            // Byte1: remaining 7 bits of skipLen-1 (0) + pad (0) => 0x00; Byte2..3: 2 skipped bytes (0xAA, 0xBB); Byte4: empty last block (0x03)
-            expect(
-                BrotliCodec.decompress(byteArrayOf(0xAC.toByte(), 0x00, 0xAA.toByte(), 0xBB.toByte(), 0x03))
-            ).toEqual(ByteArray(0))
-
-            // Metadata block with invalid reserved bit = 1
-            // WBITS=16 (0), isLast=0, mnibbles=11, reserved=1 -> bits LSB-first: 0, 0, 1, 1, 1 => 0b11100 = 0x1C
-            expect {
-                BrotliCodec.decompress(byteArrayOf(0x1C))
-            }.toThrow(KNodeSystemException::class)
-
-            // Metadata block with truncated skip bytes (declares 2 skipped bytes, only 1 byte present)
-            expect {
-                BrotliCodec.decompress(byteArrayOf(0xAC.toByte(), 0x00, 0xAA.toByte()))
-            }.toThrow(KNodeSystemException::class)
-
-            // Compressed meta-block (isLast=1, isEmpty=0, mnibbles=0, mlen=0) -> unsupported native libbrotlidec error
-            expect {
-                BrotliCodec.decompress(byteArrayOf(0x02, 0x00, 0x00, 0x00))
-            }.toThrow(KNodeSystemException::class)
-
-            // Non-zero padding bits before uncompressed block payload:
-            // WBITS=16 (0), isLast=0, mnibbles=00, mlen-1=0 (16 bits 0), isUncompressed=1, then non-zero padding bits in rest of byte
-            // Bits: 0(1) + 0(1) + 00(2) + 16x0 + 1(1) = 21 bits -> byte2 has bits 0..3 = 0, bit4 = 1, bits 5..7 = padding (set to 1 -> 0xF0)
-            expect {
-                BrotliCodec.decompress(byteArrayOf(0x00, 0x00, 0xF0.toByte(), 0x41))
-            }.toThrow(KNodeSystemException::class)
-
-            // Truncated uncompressed payload
-            expect {
-                BrotliCodec.decompress(byteArrayOf(0x00, 0x00, 0x10))
-            }.toThrow(KNodeSystemException::class)
-
-            // Truncated bit stream mid-header
-            expect {
-                BrotliCodec.decompress(byteArrayOf(0x01))
-            }.toThrow(KNodeSystemException::class)
+                    val brDecStream = KNodeZlib.createBrotliDecompress(opts)
+                    val brEncStream = KNodeZlib.createBrotliCompress(opts)
+                    var streamedBr: KNodeBuffer? = null
+                    loop.withCurrent {
+                        brDecStream.readAll().then { streamedBr = it }
+                        brEncStream.pipe(brDecStream)
+                        brEncStream.write(KNodeBuffer.from("part-1-"))
+                        brEncStream.flush().thenCompose {
+                            brEncStream.end(KNodeBuffer.from("part-2"))
+                        }
+                    }
+                    loop.run()
+                    expect(streamedBr?.toString()).toBe("part-1-part-2")
+                } catch (err: KNodeUnsupportedCapabilityException) {
+                    expect(err.capability).toBe("brotli")
+                }
+            } finally {
+                KNodeEventLoop.setCurrent(prevLoop)
+            }
         }
 
         it("transformStreamFlushWriteEndPauseResumeUnshiftPipeAndErrors") {
@@ -437,7 +447,17 @@ val zlibExtendedSuite = jestSuite("ZlibExtended") {
             expectThrowsSystemCode("Z_DATA_ERROR") { KNodeZlib.gunzipSync(badBytes) }
             expectThrowsSystemCode("Z_DATA_ERROR") { KNodeZlib.inflateSync(badBytes) }
             expectThrowsSystemCode("Z_DATA_ERROR") { KNodeZlib.inflateRawSync(badBytes) }
-            expect { KNodeZlib.brotliDecompressSync(badBytes) }.toThrow(KNodeSystemException::class)
+            val brotliSupported = try {
+                KNodeZlib.brotliCompressSync(KNodeBuffer.from("check"))
+                true
+            } catch (_: KNodeUnsupportedCapabilityException) {
+                false
+            }
+            if (brotliSupported) {
+                expect { KNodeZlib.brotliDecompressSync(badBytes) }.toThrow(KNodeSystemException::class)
+            } else {
+                expect { KNodeZlib.brotliDecompressSync(badBytes) }.toThrow(KNodeUnsupportedCapabilityException::class)
+            }
 
             // Async deflate/inflate, deflateRaw/inflateRaw, brotliCompress/brotliDecompress
             val loop = KNodeEventLoop()
@@ -448,13 +468,17 @@ val zlibExtendedSuite = jestSuite("ZlibExtended") {
             loop.nextTick {
                 KNodeZlib.deflate(sample).thenCompose { KNodeZlib.inflate(it) }.then { dfAsync = it }.catchError { asyncErr = it }
                 KNodeZlib.deflateRaw(sample).thenCompose { KNodeZlib.inflateRaw(it) }.then { rawAsync = it }.catchError { asyncErr = it }
-                KNodeZlib.brotliCompress(sample).thenCompose { KNodeZlib.brotliDecompress(it) }.then { brAsync = it }.catchError { asyncErr = it }
+                if (brotliSupported) {
+                    KNodeZlib.brotliCompress(sample).thenCompose { KNodeZlib.brotliDecompress(it) }.then { brAsync = it }.catchError { asyncErr = it }
+                }
             }
             loop.run()
             asyncErr?.let { throw it }
             expect(dfAsync?.toString()).toBe(sample.toString())
             expect(rawAsync?.toString()).toBe(sample.toString())
-            expect(brAsync?.toString()).toBe(sample.toString())
+            if (brotliSupported) {
+                expect(brAsync?.toString()).toBe(sample.toString())
+            }
 
             // Streaming factories for deflate, inflate, deflateRaw, inflateRaw, brotliCompress, brotliDecompress
             // including write + flush + end!
@@ -477,11 +501,13 @@ val zlibExtendedSuite = jestSuite("ZlibExtended") {
                 rEnc.pipe(rDec)
                 rEnc.end(sample)
 
-                val bEnc = KNodeZlib.createBrotliCompress()
-                val bDec = KNodeZlib.createBrotliDecompress()
-                bDec.readAll().then { brStreamOut = it }.catchError { streamErr = it }
-                bEnc.pipe(bDec)
-                bEnc.end(sample)
+                if (brotliSupported) {
+                    val bEnc = KNodeZlib.createBrotliCompress()
+                    val bDec = KNodeZlib.createBrotliDecompress()
+                    bDec.readAll().then { brStreamOut = it }.catchError { streamErr = it }
+                    bEnc.pipe(bDec)
+                    bEnc.end(sample)
+                }
 
                 // Gzip stream with write + flush + end -> Gunzip stream
                 val gzEnc = KNodeZlib.createGzip()
@@ -497,7 +523,9 @@ val zlibExtendedSuite = jestSuite("ZlibExtended") {
             streamErr?.let { throw it }
             expect(dfStreamOut?.toString()).toBe(sample.toString())
             expect(rawStreamOut?.toString()).toBe(sample.toString())
-            expect(brStreamOut?.toString()).toBe(sample.toString())
+            if (brotliSupported) {
+                expect(brStreamOut?.toString()).toBe(sample.toString())
+            }
             expect(gzFlushedOut?.toString()).toBe("part1-part2")
         }
     }

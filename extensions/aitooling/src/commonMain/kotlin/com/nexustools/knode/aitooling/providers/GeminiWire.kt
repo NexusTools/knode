@@ -120,12 +120,7 @@ internal object GeminiWire {
                     }
                 }
                 msg.role == "tool" -> {
-                    val parsedResp = try {
-                        val v = BinaryObjectCodec.jsonToValue(msg.content?.ifBlank { "{}" } ?: "{}")
-                        if (v.isObject || v.isMap) v else BinaryValue.ofObject(mapOf("result" to v))
-                    } catch (_: Throwable) {
-                        BinaryValue.ofObject(mapOf("result" to BinaryValue.ofString(msg.content.orEmpty())))
-                    }
+                    val parsedResp = WireJsonSupport.parseToolResponseObject(msg.content, msg.name ?: "tool")
                     contents.add(
                         BinaryValue.ofObject(
                             linkedMapOf(
@@ -154,12 +149,7 @@ internal object GeminiWire {
                         parts.add(BinaryValue.ofObject(mapOf("text" to BinaryValue.ofString(msg.content))))
                     }
                     for (tc in msg.toolCalls) {
-                        val argsObj = try {
-                            val v = BinaryObjectCodec.jsonToValue(tc.function.arguments.ifBlank { "{}" })
-                            if (v.isObject || v.isMap) v else BinaryValue.ofObject(emptyMap())
-                        } catch (_: Throwable) {
-                            BinaryValue.ofObject(emptyMap())
-                        }
+                        val argsObj = WireJsonSupport.parseToolArgumentsObject(tc.function.arguments, tc.function.name)
                         parts.add(
                             BinaryValue.ofObject(
                                 mapOf(

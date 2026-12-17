@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+
 package com.nexustools.knode.system.io
 
 import com.nexustools.knode.exception.KNodeException
@@ -5,6 +7,12 @@ import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.system.loop.KNodeSystemEventLoopDriver
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicInt
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.startCoroutine
 
 @JestSuite("KNodeIoDispatcherAndLoopDriver")
 val knodeIoDispatcherAndLoopDriverSuite = jestSuite("KNodeIoDispatcherAndLoopDriver") {
@@ -58,19 +66,31 @@ val knodeIoDispatcherAndLoopDriverSuite = jestSuite("KNodeIoDispatcherAndLoopDri
             var submitErr: Throwable? = null
             var execSuccessErr: Throwable? = IllegalStateException("sentinel")
             var execFailErr: Throwable? = null
+            var remaining = 3
+
+            fun completeOne() {
+                remaining--
+                if (remaining == 0) {
+                    loop.stop(0)
+                }
+            }
 
             loop.withCurrent {
                 dispatcher.submit<String>(loop) {
                     throw IllegalStateException("io-boom")
                 }.catchError { err ->
                     submitErr = err
+                    completeOne()
                     "recovered"
                 }
 
                 dispatcher.execute(
                     eventLoop = loop,
                     work = { },
-                    onComplete = { err -> execSuccessErr = err }
+                    onComplete = { err ->
+                        execSuccessErr = err
+                        completeOne()
+                    }
                 )
 
                 dispatcher.execute(
@@ -78,7 +98,7 @@ val knodeIoDispatcherAndLoopDriverSuite = jestSuite("KNodeIoDispatcherAndLoopDri
                     work = { throw IllegalArgumentException("exec-fail") },
                     onComplete = { err ->
                         execFailErr = err
-                        loop.stop(0)
+                        completeOne()
                     }
                 )
             }
@@ -93,6 +113,41 @@ val knodeIoDispatcherAndLoopDriverSuite = jestSuite("KNodeIoDispatcherAndLoopDri
             expect(dispatcher.isClosed).toBe(true)
             expect { dispatcher.submit(loop) { 1 } }.toThrow(KNodeException::class)
             expect { dispatcher.execute(loop, {}, {}) }.toThrow(KNodeException::class)
+
+            // Default dispatcher constructor + suspend run() + driver awaitWakeUp
+            val defaultDisp = KNodeIoDispatcher()
+            expect(defaultDisp.maxWorkers).toBe(KNodeIoDispatcher.DEFAULT_MAX_WORKERS)
+            val runOutcome = AtomicInt(0)
+            val suspRun: suspend () -> Int = { defaultDisp.run { 42 } }
+            suspRun.startCoroutine(object : Continuation<Int> {
+                override val context = EmptyCoroutineContext
+                override fun resumeWith(result: Result<Int>) { runOutcome.store(result.getOrThrow()) }
+            })
+            val suspDriver = KNodeSystemEventLoopDriver()
+            expect(suspDriver.awaitWakeUp(0L)).toBe(false)
+            suspDriver.wakeUp()
+            var woken = false
+            val suspAwait: suspend () -> Boolean = { suspDriver.awaitWakeUp() }
+            suspAwait.startCoroutine(object : Continuation<Boolean> {
+                override val context = EmptyCoroutineContext
+                override fun resumeWith(result: Result<Boolean>) { woken = result.getOrThrow() }
+            })
+            expect(woken).toBe(true)
+            val timedOut = AtomicBoolean(true)
+            val timeoutDone = AtomicBoolean(false)
+            val suspTimeout: suspend () -> Boolean = { suspDriver.awaitWakeUp(5L) }
+            suspTimeout.startCoroutine(object : Continuation<Boolean> {
+                override val context = EmptyCoroutineContext
+                override fun resumeWith(result: Result<Boolean>) {
+                    timedOut.store(result.getOrThrow())
+                    timeoutDone.store(true)
+                }
+            })
+            val waitLoop = KNodeEventLoop()
+            waitLoop.runUntil(timeoutMs = 2_000L) { runOutcome.load() == 42 && timeoutDone.load() }
+            expect(runOutcome.load()).toBe(42)
+            expect(timedOut.load()).toBe(false)
+            defaultDisp.close()
         }
     }
 }

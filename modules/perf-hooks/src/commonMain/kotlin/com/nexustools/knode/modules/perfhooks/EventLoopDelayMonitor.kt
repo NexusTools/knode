@@ -26,7 +26,7 @@ class EventLoopDelayMonitor(
 
     private val lock = KNodePlatformLock()
     private val resolutionNanos: Long = resolutionMs.toLong() * 1_000_000L
-    private val samples = mutableListOf<Long>()
+    private val histogramCounts = LongArray(HISTOGRAM_SLOT_COUNT)
     private var timerHandle: KNodeTimerHandle? = null
     private var expectedTickNanos: Long = 0L
     private var minVal: Long = 0L
@@ -73,7 +73,7 @@ class EventLoopDelayMonitor(
 
     override fun reset() {
         lock.withLock {
-            samples.clear()
+            histogramCounts.fill(0L)
             minVal = 0L
             maxVal = 0L
             sampleCount = 0L
@@ -93,10 +93,20 @@ class EventLoopDelayMonitor(
             )
         }
         return lock.withLock {
-            if (samples.isEmpty()) return@withLock 0L
-            val sorted = samples.sorted()
-            val rank = ceil((percentile / 100.0) * sorted.size).toInt().coerceIn(1, sorted.size)
-            sorted[rank - 1]
+            if (sampleCount == 0L) return@withLock 0L
+            val targetCount = ceil((percentile / 100.0) * sampleCount.toDouble())
+                .toLong()
+                .coerceIn(1L, sampleCount)
+            var running = 0L
+            for (index in histogramCounts.indices) {
+                val count = histogramCounts[index]
+                if (count == 0L) continue
+                running += count
+                if (running >= targetCount) {
+                    return@withLock slotHighestValue(index).coerceIn(minVal, maxVal)
+                }
+            }
+            maxVal
         }
     }
 
@@ -114,7 +124,7 @@ class EventLoopDelayMonitor(
             if (timerHandle == null) return@withLock
             val delay = (now - expectedTickNanos).coerceAtLeast(0L)
             expectedTickNanos = now + resolutionNanos
-            samples.add(delay)
+            histogramCounts[slotIndex(delay)]++
             if (sampleCount == 0L || delay < minVal) minVal = delay
             if (sampleCount == 0L || delay > maxVal) maxVal = delay
             sampleCount++
@@ -122,6 +132,38 @@ class EventLoopDelayMonitor(
             meanVal += delta / sampleCount.toDouble()
             val delta2 = delay.toDouble() - meanVal
             m2Val += delta * delta2
+        }
+    }
+
+    private companion object {
+        private const val SUB_BUCKET_HALF_COUNT_MAGNITUDE = 8
+        private const val SUB_BUCKET_HALF_COUNT = 1 shl SUB_BUCKET_HALF_COUNT_MAGNITUDE
+        private const val SUB_BUCKET_COUNT = SUB_BUCKET_HALF_COUNT shl 1
+        private const val MAX_BUCKET_INDEX = 36
+        private const val HISTOGRAM_SLOT_COUNT = (MAX_BUCKET_INDEX + 2) * SUB_BUCKET_HALF_COUNT
+
+        private fun slotIndex(value: Long): Int {
+            val v = value.coerceAtLeast(0L)
+            if (v < SUB_BUCKET_COUNT) {
+                return v.toInt()
+            }
+            val highestBit = 63 - v.countLeadingZeroBits()
+            val bucket = highestBit - SUB_BUCKET_HALF_COUNT_MAGNITUDE
+            if (bucket > MAX_BUCKET_INDEX) {
+                return HISTOGRAM_SLOT_COUNT - 1
+            }
+            val subBucket = (v ushr bucket).toInt()
+            return bucket * SUB_BUCKET_HALF_COUNT + subBucket
+        }
+
+        private fun slotHighestValue(index: Int): Long {
+            if (index < SUB_BUCKET_COUNT) {
+                return index.toLong()
+            }
+            val shifted = index - SUB_BUCKET_HALF_COUNT
+            val bucket = shifted / SUB_BUCKET_HALF_COUNT
+            val subBucket = SUB_BUCKET_HALF_COUNT + (shifted % SUB_BUCKET_HALF_COUNT)
+            return (((subBucket + 1).toLong()) shl bucket) - 1L
         }
     }
 }

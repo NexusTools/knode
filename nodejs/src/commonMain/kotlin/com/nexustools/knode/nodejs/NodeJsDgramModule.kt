@@ -5,45 +5,80 @@ package com.nexustools.knode.nodejs
 import com.nexustools.knode.api.KNodeDgramModule
 import com.nexustools.knode.api.KNodeDgramSocket
 import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.io.KNodeDisposable
-import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeDgramOptions
 import com.nexustools.knode.model.KNodeDgramRemoteInfo
 import com.nexustools.knode.model.KNodeDgramSocketType
 import com.nexustools.knode.model.KNodeSocketAddress
 import com.nexustools.knode.promise.KNodePromise
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:dgram`.
  */
 class NodeJsDgramModule : KNodeDgramModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:dgram")
-    }
+    private var cached: NodeDgramExternal? = null
+
+    private inline fun raw(): NodeDgramExternal =
+        cached ?: loadNodeBuiltin<NodeDgramExternal>("node:dgram").also { cached = it }
 
     override fun createSocket(type: KNodeDgramSocketType, options: KNodeDgramOptions): KNodeDgramSocket {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "type", NodeJsModuleBridge.fromString(type.value))
-        NodeJsModuleBridge.setProp(opts, "reuseAddr", NodeJsModuleBridge.fromBoolean(options.reuseAddr))
-        NodeJsModuleBridge.setProp(opts, "ipv6Only", NodeJsModuleBridge.fromBoolean(options.ipv6Only))
-        options.recvBufferSize?.let { NodeJsModuleBridge.setProp(opts, "recvBufferSize", NodeJsModuleBridge.fromInt(it)) }
-        options.sendBufferSize?.let { NodeJsModuleBridge.setProp(opts, "sendBufferSize", NodeJsModuleBridge.fromInt(it)) }
+        val opts = newJsObjectAs<NodeDgramOptionsExternal>()
+        opts.type = type.value
+        opts.reuseAddr = options.reuseAddr
+        opts.ipv6Only = options.ipv6Only
+        options.recvBufferSize?.let { opts.recvBufferSize = it }
+        options.sendBufferSize?.let { opts.sendBufferSize = it }
         val (jsSig, sigDisp) = NodeJsHelpers.attachAbortSignal(options.signal) {}
-        if (jsSig != null) NodeJsModuleBridge.setProp(opts, "signal", jsSig)
-        val raw = NodeJsModuleBridge.call1(rawModule, "createSocket", opts)!!
-        return NativeDgramSocket(raw, sigDisp)
+        if (jsSig != null) opts.signal = jsSig
+        return NativeDgramSocket(mapNodeError { raw().createSocket(opts) }, sigDisp)
     }
 
     private class NativeDgramSocket(
-        private val raw: JsAny,
+        private val raw: NodeDgramSocketExternal,
         private val sigDisp: KNodeDisposable?
     ) : KNodeDgramSocket {
         private var disposedFlag = false
+        private var socketBound = false
+        private val pendingOptions = mutableListOf<() -> Unit>()
+        private var listeningFlushDisp: KNodeDisposable? = null
 
         override val isDisposed: Boolean
             get() = disposedFlag
+
+        private fun flushPendingOptions() {
+            socketBound = true
+            listeningFlushDisp?.dispose()
+            listeningFlushDisp = null
+            if (pendingOptions.isEmpty()) return
+            val queued = pendingOptions.toList()
+            pendingOptions.clear()
+            for (op in queued) {
+                mapNodeError(op)
+            }
+        }
+
+        private fun applyOrDeferOption(op: () -> Unit) {
+            try {
+                mapNodeError(op)
+            } catch (e: KNodeException) {
+                if (!disposedFlag && !socketBound && e.code == "EBADF") {
+                    pendingOptions.add(op)
+                    if (listeningFlushDisp == null) {
+                        var disp: KNodeDisposable? = null
+                        val listener = jsFn0 {
+                            disp?.dispose()
+                            flushPendingOptions()
+                        }
+                        disp = NodeJsHelpers.emitterListenerDisposable(raw, "listening", listener)
+                        listeningFlushDisp = disp
+                    }
+                    return
+                }
+                throw e
+            }
+        }
 
         override fun bind(port: Int, address: String?): KNodePromise<KNodeSocketAddress> {
             val resolvers = KNodePromise.withResolvers<KNodeSocketAddress>(NodeJsHelpers.activeEventLoop())
@@ -56,17 +91,20 @@ class NodeJsDgramModule : KNodeDgramModule {
                     resolvers.reject(err)
                 }
             }
-            val cb = NodeJsModuleBridge.fn0 {
+            val cb = jsFn0 {
+                flushPendingOptions()
                 if (!settled) {
                     settled = true
                     dErr?.dispose()
                     resolvers.resolve(address())
                 }
             }
-            if (address != null) {
-                NodeJsModuleBridge.call3(raw, "bind", NodeJsModuleBridge.fromInt(port), NodeJsModuleBridge.fromString(address), cb)
-            } else {
-                NodeJsModuleBridge.call2(raw, "bind", NodeJsModuleBridge.fromInt(port), cb)
+            mapNodeError {
+                if (address != null) {
+                    raw.bind(port, address, cb)
+                } else {
+                    raw.bind(port, cb)
+                }
             }
             return resolvers.promise
         }
@@ -79,83 +117,71 @@ class NodeJsDgramModule : KNodeDgramModule {
             address: String
         ): KNodePromise<Int> {
             val slice = message.subarray(offset, offset + length)
-            val u8 = NodeJsModuleBridge.toUint8Array(slice)
-            return NodeJsModuleBridge.callbackPromise(
-                invoke = { cb ->
-                    val args = NodeJsModuleBridge.newArray()
-                    NodeJsModuleBridge.arrayPush(args, u8)
-                    NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.fromInt(0))
-                    NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.fromInt(slice.length))
-                    NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.fromInt(port))
-                    NodeJsModuleBridge.arrayPush(args, NodeJsModuleBridge.fromString(address))
-                    NodeJsModuleBridge.arrayPush(args, cb)
-                    NodeJsModuleBridge.callApply(raw, "send", args)
-                },
-                mapper = { NodeJsModuleBridge.asInt(it) ?: slice.length }
+            val u8 = kBufferToJsView(slice)
+            return jsCallbackPromise(
+                invoke = { cb -> raw.send(u8, 0, slice.length, port, address, cb) },
+                mapper = { jsAsInt(it) ?: slice.length }
             )
         }
 
         override fun close(): KNodePromise<Unit> {
             disposedFlag = true
+            listeningFlushDisp?.dispose()
+            listeningFlushDisp = null
+            pendingOptions.clear()
             sigDisp?.dispose()
             val resolvers = KNodePromise.withResolvers<Unit>(NodeJsHelpers.activeEventLoop())
-            NodeJsModuleBridge.call1(raw, "close", NodeJsModuleBridge.fn0 { resolvers.resolve(Unit) })
+            raw.close(jsFn0 { resolvers.resolve(Unit) })
             return resolvers.promise
         }
 
         override fun address(): KNodeSocketAddress =
-            NodeJsHelpers.mapSocketAddress(NodeJsModuleBridge.call0(raw, "address"))
+            NodeJsHelpers.mapSocketAddress(raw.address())
                 ?: KNodeSocketAddress("", "IPv4", 0)
 
         override fun setBroadcast(flag: Boolean) {
-            NodeJsModuleBridge.call1(raw, "setBroadcast", NodeJsModuleBridge.fromBoolean(flag))
+            applyOrDeferOption { raw.setBroadcast(flag) }
         }
 
         override fun setTTL(ttl: Int) {
-            NodeJsModuleBridge.call1(raw, "setTTL", NodeJsModuleBridge.fromInt(ttl))
+            applyOrDeferOption { raw.setTTL(ttl) }
         }
 
         override fun setMulticastTTL(ttl: Int) {
-            NodeJsModuleBridge.call1(raw, "setMulticastTTL", NodeJsModuleBridge.fromInt(ttl))
+            applyOrDeferOption { raw.setMulticastTTL(ttl) }
         }
 
         override fun setMulticastLoopback(flag: Boolean) {
-            NodeJsModuleBridge.call1(raw, "setMulticastLoopback", NodeJsModuleBridge.fromBoolean(flag))
+            applyOrDeferOption { raw.setMulticastLoopback(flag) }
         }
 
         override fun addMembership(multicastAddress: String, multicastInterface: String?) {
-            if (multicastInterface != null) {
-                NodeJsModuleBridge.call2(
-                    raw,
-                    "addMembership",
-                    NodeJsModuleBridge.fromString(multicastAddress),
-                    NodeJsModuleBridge.fromString(multicastInterface)
-                )
-            } else {
-                NodeJsModuleBridge.call1(raw, "addMembership", NodeJsModuleBridge.fromString(multicastAddress))
+            applyOrDeferOption {
+                if (multicastInterface != null) {
+                    raw.addMembership(multicastAddress, multicastInterface)
+                } else {
+                    raw.addMembership(multicastAddress)
+                }
             }
         }
 
         override fun dropMembership(multicastAddress: String, multicastInterface: String?) {
-            if (multicastInterface != null) {
-                NodeJsModuleBridge.call2(
-                    raw,
-                    "dropMembership",
-                    NodeJsModuleBridge.fromString(multicastAddress),
-                    NodeJsModuleBridge.fromString(multicastInterface)
-                )
-            } else {
-                NodeJsModuleBridge.call1(raw, "dropMembership", NodeJsModuleBridge.fromString(multicastAddress))
+            mapNodeError {
+                if (multicastInterface != null) {
+                    raw.dropMembership(multicastAddress, multicastInterface)
+                } else {
+                    raw.dropMembership(multicastAddress)
+                }
             }
         }
 
         override fun ref(): KNodeDgramSocket {
-            NodeJsModuleBridge.call0(raw, "ref")
+            raw.ref()
             return this
         }
 
         override fun unref(): KNodeDgramSocket {
-            NodeJsModuleBridge.call0(raw, "unref")
+            raw.unref()
             return this
         }
 
@@ -163,38 +189,38 @@ class NodeJsDgramModule : KNodeDgramModule {
             NodeJsHelpers.emitterListenerDisposable(
                 raw,
                 "message",
-                NodeJsModuleBridge.fn2 { msg, rinfo ->
-                    val info = rinfo!!
+                jsFn2 { msg, rinfo ->
+                    val info = castJsAny<NodeDgramRemoteInfoExternal>(rinfo!!)
                     listener(
                         NodeJsHelpers.toKNodeBufferAny(msg),
                         KNodeDgramRemoteInfo(
-                            address = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(info, "address")) ?: "",
-                            family = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(info, "family")) ?: "IPv4",
-                            port = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(info, "port")) ?: 0,
-                            size = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(info, "size")) ?: 0
+                            address = info.address ?: "",
+                            family = info.family ?: "IPv4",
+                            port = jsAsInt(info.port) ?: 0,
+                            size = jsAsInt(info.size) ?: 0
                         )
                     )
                 }
             )
 
         override fun onListening(listener: () -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(raw, "listening", NodeJsModuleBridge.fn0(listener))
+            NodeJsHelpers.emitterListenerDisposable(raw, "listening", jsFn0(listener))
 
         override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
             NodeJsHelpers.emitterListenerDisposable(
                 raw,
                 "error",
-                NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
+                jsFn1 { err -> listener(mapJsFailure(err)) }
             )
 
         override fun onClose(listener: () -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(raw, "close", NodeJsModuleBridge.fn0(listener))
+            NodeJsHelpers.emitterListenerDisposable(raw, "close", jsFn0(listener))
 
         override fun dispose() {
             if (!disposedFlag) {
                 disposedFlag = true
                 sigDisp?.dispose()
-                NodeJsModuleBridge.call0(raw, "close")
+                raw.close()
             }
         }
     }

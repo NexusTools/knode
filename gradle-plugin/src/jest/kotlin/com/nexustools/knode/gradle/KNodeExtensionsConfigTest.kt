@@ -60,6 +60,7 @@ val kNodeExtensionsConfigSuite = jestSuite("KNodeExtensionsConfig") {
             expect(modNames).toContain("net")
             expect(modNames).toContain("tls")
             expect(modNames).toContain("http")
+            expect(modNames).toContain("stream")
             expect(modNames).toContain("fs")
         }
 

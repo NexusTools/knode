@@ -70,10 +70,7 @@ open class AndroidServiceIpcBinder(
         val recipient = synchronized(callbackLock) {
             callbacks.remove(callback)
         } ?: return false
-        try {
-            callback.unlinkToDeath(recipient, 0)
-        } catch (_: NoSuchElementException) {
-        }
+        unlinkDeathRecipient(callback, recipient)
         return true
     }
 
@@ -124,12 +121,15 @@ open class AndroidServiceIpcBinder(
             entries
         }
         for ((binder, recipient) in snapshot) {
-            try {
-                binder.unlinkToDeath(recipient, 0)
-            } catch (_: NoSuchElementException) {
-            }
+            unlinkDeathRecipient(binder, recipient)
         }
         inboundAssembler.clear()
+    }
+
+    private fun unlinkDeathRecipient(binder: IBinder, recipient: IBinder.DeathRecipient): Boolean = try {
+        binder.unlinkToDeath(recipient, 0)
+    } catch (_: NoSuchElementException) {
+        false
     }
 
     protected open fun handlePacket(packet: IpcPacket): IpcPacket? =

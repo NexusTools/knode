@@ -169,6 +169,30 @@ val knodeDnsWireCodecSuite = jestSuite("KNodeDnsWireCodec") {
                 .toEqual(byteArrayOf(0, 12, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0))
             expect(KNodeDnsWireCodec.encodeTcpPacket(KNodeDnsPacket(id = 0, recursionDesired = false)))
                 .toEqual(byteArrayOf(0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+
+            // Truncated RR header / RDATA / MX / TXT / SOA / CAA / name boundaries
+            val qDefault = KNodeDnsQuestion("a.com", KNodeDnsRecordType.A.code)
+            expect(qDefault.typeCode).toBe(KNodeDnsRecordType.A.code)
+            val recDefault = KNodeDnsRecord("a.com", KNodeDnsRecordType.A.code, data = KNodeDnsRawRecordData(ByteArray(0)))
+            expect(recDefault.ttl).toBe(0L)
+            expect(KNodeDnsResponseCode.fromCode(99)).toBe(KNodeDnsResponseCode.SERVFAIL)
+
+            // Truncated RR after name
+            expect { KNodeDnsWireCodec.decodePacket(byteArrayOf(0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1)) }.toThrow(KNodeException::class)
+            // Truncated RR RDATA
+            expect { KNodeDnsWireCodec.decodePacket(byteArrayOf(0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 10, 1)) }.toThrow(KNodeException::class)
+            // Truncated MX RDATA (len=2 < 3)
+            expect { KNodeDnsWireCodec.decodePacket(byteArrayOf(0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 15, 0, 1, 0, 0, 0, 1, 0, 2, 0, 10)) }.toThrow(KNodeException::class)
+            // Truncated TXT RDATA
+            expect { KNodeDnsWireCodec.decodePacket(byteArrayOf(0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 16, 0, 1, 0, 0, 0, 1, 0, 2, 5, 65)) }.toThrow(KNodeException::class)
+            // Truncated SOA RDATA
+            expect { KNodeDnsWireCodec.decodePacket(byteArrayOf(0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 6, 0, 1, 0, 0, 0, 1, 0, 4, 0, 0, 1, 2)) }.toThrow(KNodeException::class)
+            // Truncated CAA RDATA
+            expect { KNodeDnsWireCodec.decodePacket(byteArrayOf(0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1, 0, 3, 0, 9, 65)) }.toThrow(KNodeException::class)
+            // Truncated compression pointer (0xC0 without second byte) and truncated label
+            expect { KNodeDnsWireCodec.decodePacket(byteArrayOf(0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xC0.toByte())) }.toThrow(KNodeException::class)
+            expect { KNodeDnsWireCodec.decodePacket(byteArrayOf(0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 5, 65)) }.toThrow(KNodeException::class)
+            expect { KNodeDnsWireCodec.decodePacket(byteArrayOf(0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0)) }.toThrow(KNodeException::class)
         }
     }
 }

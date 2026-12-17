@@ -6,6 +6,7 @@ import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
+import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeHttpRequestOptions
 import com.nexustools.knode.model.KNodeHttpsRequestOptions
 import com.nexustools.knode.model.KNodeHttpsServerOptions
@@ -100,6 +101,34 @@ val httpsConformanceSpec = jestSuite("HttpsConformance") {
     }
 }
 
+private fun formatUtcTimeFromEpochMillis(epochMillis: Long): String {
+    val totalSeconds = epochMillis / 1000L
+    val daysSinceEpoch = totalSeconds.floorDiv(86_400L)
+    val secOfDay = totalSeconds.mod(86_400L).toInt()
+    val z = daysSinceEpoch + 719_468L
+    val era = (if (z >= 0L) z else z - 146_096L) / 146_097L
+    val doe = (z - era * 146_097L).toInt()
+    val yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    val y = yoe + era.toInt() * 400
+    val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    val mp = (5 * doy + 2) / 153
+    val day = doy - (153 * mp + 2) / 5 + 1
+    val month = mp + (if (mp < 10) 3 else -9)
+    val year = y + (if (month <= 2) 1 else 0)
+    val hour = secOfDay / 3600
+    val minute = (secOfDay % 3600) / 60
+    val second = secOfDay % 60
+    fun two(v: Int): String = v.toString().padStart(2, '0')
+    return "${two(year % 100)}${two(month)}${two(day)}${two(hour)}${two(minute)}${two(second)}Z"
+}
+
+private fun defaultTestCertValidityWindow(): Pair<String, String> {
+    val nowMs = KNodeEventLoop.current().hook.currentTimeMillis()
+    val dayMs = 86_400_000L
+    return formatUtcTimeFromEpochMillis(nowMs - 7L * dayMs) to
+        formatUtcTimeFromEpochMillis(nowMs + 365L * dayMs)
+}
+
 private suspend fun generateConformanceCert(commonName: String): Pair<String, String> {
     val kp = ConformanceLoopHelper.awaitPromise {
         KNode.crypto.generateKeyPair("rsa", KNodeKeyPairOptions(modulusLength = 2048))
@@ -114,15 +143,18 @@ private suspend fun generateConformanceCert(commonName: String): Pair<String, St
     val serial = derTlv(0x02, byteArrayOf(0x01, 0x11, 0x22, 0x33))
     val rdnCn = derTlv(0x31, derTlv(0x30, derTlv(0x06, byteArrayOf(0x55, 0x04, 0x03)) + derTlv(0x0C, commonName.encodeToByteArray())))
     val name = derTlv(0x30, rdnCn)
+    val (defaultFrom, defaultTo) = defaultTestCertValidityWindow()
     val validity = derTlv(
         0x30,
-        derTlv(0x17, "250101000000Z".encodeToByteArray()) +
-            derTlv(0x17, "350101000000Z".encodeToByteArray())
+        derTlv(0x17, defaultFrom.encodeToByteArray()) +
+            derTlv(0x17, defaultTo.encodeToByteArray())
     )
     val sanVal = derTlv(0x30, derTlv(0x82, commonName.encodeToByteArray()) + derTlv(0x87, byteArrayOf(127, 0, 0, 1)))
     val sanExt = derTlv(0x30, derTlv(0x06, byteArrayOf(0x55, 0x1D, 0x11)) + derTlv(0x04, sanVal))
     val basicExt = derTlv(0x30, derTlv(0x06, byteArrayOf(0x55, 0x1D, 0x13)) + derTlv(0x01, byteArrayOf(0xFF.toByte())) + derTlv(0x04, derTlv(0x30, byteArrayOf(0x01, 0x01, 0xFF.toByte()))))
-    val extensions = derTlv(0xA3, derTlv(0x30, basicExt + sanExt))
+    val ekuVal = derTlv(0x30, derTlv(0x06, byteArrayOf(0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01)))
+    val ekuExt = derTlv(0x30, derTlv(0x06, byteArrayOf(0x55, 0x1D, 0x25)) + derTlv(0x04, ekuVal))
+    val extensions = derTlv(0xA3, derTlv(0x30, basicExt + ekuExt + sanExt))
     val tbs = derTlv(0x30, version + serial + algSha256Rsa + name + validity + name + spkiDer + extensions)
     val sig = KNode.crypto.sign("sha256", KNodeBuffer.wrap(tbs), kp.privateKeyPem).toByteArray()
     val certDer = derTlv(0x30, tbs + algSha256Rsa + derTlv(0x03, byteArrayOf(0x00) + sig))

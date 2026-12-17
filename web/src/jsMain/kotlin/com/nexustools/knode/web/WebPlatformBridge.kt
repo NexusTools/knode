@@ -395,6 +395,8 @@ internal actual object WebPlatformBridge {
     actual fun navigatorPlatform(): String =
         js("(typeof globalThis.navigator !== 'undefined' && typeof globalThis.navigator.platform === 'string') ? globalThis.navigator.platform : 'web'") as String
 
+    actual fun currentArch(): String = "js"
+
     actual fun performanceMemoryInfo(): Pair<Long, Long>? {
         val hasMem = js("typeof globalThis.performance !== 'undefined' && globalThis.performance.memory != null") as Boolean
         if (!hasMem) return null

@@ -2,6 +2,7 @@
 
 package com.nexustools.knode.gamepad
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.CPointer
@@ -71,11 +72,13 @@ actual object PlatformGamepadBackend {
     private var joyGetDevCapsWFn: CPointer<CFunction<(ULong, CPointer<tagJOYCAPSW>, UInt) -> UInt>>? = null
     private var winmmInitialized: Boolean = false
 
-    private fun ensureWinMmLoaded() {
-        if (winmmInitialized) return
+    private val stateLock = KNodePlatformLock()
+
+    private fun ensureWinMmLoaded() = stateLock.withLock {
+        if (winmmInitialized) return@withLock
         winmmInitialized = true
         winmmModule = LoadLibraryA("winmm.dll")
-        val mod = winmmModule ?: return
+        val mod = winmmModule ?: return@withLock
         GetProcAddress(mod, "joyGetPosEx")?.let {
             joyGetPosExFn = interpretCPointer<CFunction<(UInt, CPointer<JOYINFOEX>) -> UInt>>(it.rawValue)
         }
@@ -88,13 +91,13 @@ actual object PlatformGamepadBackend {
     private val slotProducts = IntArray(GamepadManager.MAX_PLAYERS)
     private var switchPacketCounter: Byte = 0
 
-    private fun ensureXInputLoaded() {
-        if (xinputInitialized) return
+    private fun ensureXInputLoaded() = stateLock.withLock {
+        if (xinputInitialized) return@withLock
         xinputInitialized = true
         xinputModule = LoadLibraryA("xinput1_4.dll")
             ?: LoadLibraryA("xinput1_3.dll")
             ?: LoadLibraryA("xinput9_1_0.dll")
-        val mod = xinputModule ?: return
+        val mod = xinputModule ?: return@withLock
         GetProcAddress(mod, "XInputGetState")?.let {
             xinputGetStateFn = interpretCPointer<CFunction<(UInt, CPointer<ByteVar>) -> UInt>>(it.rawValue)
         }
@@ -103,11 +106,11 @@ actual object PlatformGamepadBackend {
         }
     }
 
-    private fun ensureHidLoaded() {
-        if (hidInitialized) return
+    private fun ensureHidLoaded() = stateLock.withLock {
+        if (hidInitialized) return@withLock
         hidInitialized = true
         hidModule = LoadLibraryA("hid.dll")
-        val mod = hidModule ?: return
+        val mod = hidModule ?: return@withLock
         GetProcAddress(mod, "HidD_SetOutputReport")?.let {
             hidSetOutputReportFn = interpretCPointer<CFunction<(HANDLE?, CPointer<ByteVar>, UInt) -> Int>>(it.rawValue)
         }
@@ -116,7 +119,7 @@ actual object PlatformGamepadBackend {
     actual fun pollControllers(
         maxPlayers: Int,
         previousSnapshots: List<GamepadFrameSnapshot>
-    ): List<GamepadFrameSnapshot> {
+    ): List<GamepadFrameSnapshot> = stateLock.withLock {
         ensureXInputLoaded()
         val result = mutableListOf<GamepadFrameSnapshot>()
         val usedSlots = BooleanArray(maxPlayers)
@@ -239,10 +242,10 @@ actual object PlatformGamepadBackend {
                 }
             }
         }
-        return result
+        return@withLock result
     }
 
-    actual fun setRumble(playerIndex: Int, request: GamepadRumbleRequest): Boolean {
+    actual fun setRumble(playerIndex: Int, request: GamepadRumbleRequest): Boolean = stateLock.withLock {
         ensureXInputLoaded()
         val setState = xinputSetStateFn
         val clamped = request.clamped()
@@ -255,17 +258,17 @@ actual object PlatformGamepadBackend {
                 vib[1] = ((leftMotor ushr 8) and 0xFF).toByte()
                 vib[2] = (rightMotor and 0xFF).toByte()
                 vib[3] = ((rightMotor ushr 8) and 0xFF).toByte()
-                if (setState(playerIndex.toUInt(), vib) == ERROR_SUCCESS.toUInt()) return true
+                if (setState(playerIndex.toUInt(), vib) == ERROR_SUCCESS.toUInt()) return@withLock true
             }
         }
         val vid = slotVendors.getOrElse(playerIndex) { 0 }
         if (vid == GamepadLayoutMapper.VENDOR_SONY) {
-            return writeDualSenseOutputReport(
+            return@withLock writeDualSenseOutputReport(
                 leftRumble = (clamped.lowFrequency * 255f).toInt(),
                 rightRumble = (clamped.highFrequency * 255f).toInt()
             )
         }
-        return false
+        return@withLock false
     }
 
     actual fun setPlayStationLightbar(playerIndex: Int, r: Int, g: Int, b: Int): Boolean =
@@ -305,7 +308,7 @@ actual object PlatformGamepadBackend {
         val clamped = command.clamped()
         val packet = ByteArray(49)
         packet[0] = 0x10
-        packet[1] = (switchPacketCounter++.toInt() and 0x0F).toByte()
+        packet[1] = nextSwitchPacketCounter()
         encodeSwitchRumbleHalf(packet, 2, clamped.leftHighFreqHz, clamped.leftHighAmp, clamped.leftLowFreqHz, clamped.leftLowAmp)
         encodeSwitchRumbleHalf(packet, 6, clamped.rightHighFreqHz, clamped.rightHighAmp, clamped.rightLowFreqHz, clamped.rightLowAmp)
         return writeHidOutputReport(GamepadLayoutMapper.VENDOR_NINTENDO, packet)
@@ -314,7 +317,7 @@ actual object PlatformGamepadBackend {
     actual fun setSwitchPlayerLeds(playerIndex: Int, mask: Int): Boolean {
         val packet = ByteArray(49)
         packet[0] = 0x01
-        packet[1] = (switchPacketCounter++.toInt() and 0x0F).toByte()
+        packet[1] = nextSwitchPacketCounter()
         packet[10] = 0x30
         packet[11] = (mask and 0x0F).toByte()
         return writeHidOutputReport(GamepadLayoutMapper.VENDOR_NINTENDO, packet)
@@ -324,7 +327,7 @@ actual object PlatformGamepadBackend {
         val p = pattern.clamped()
         val packet = ByteArray(49)
         packet[0] = 0x01
-        packet[1] = (switchPacketCounter++.toInt() and 0x0F).toByte()
+        packet[1] = nextSwitchPacketCounter()
         packet[10] = 0x38
         val miniCycleDur = ((1f / p.pulseRateHz.coerceAtLeast(0.5f)) * 4f).toInt().coerceIn(0, 15)
         val ledLevel = (p.maxIntensity * 15f).toInt().coerceIn(0, 15)
@@ -333,6 +336,12 @@ actual object PlatformGamepadBackend {
         packet[12] = ((startIntensity shl 4) or p.cycleCount).toByte()
         packet[13] = ((ledLevel shl 4) or 0x04).toByte()
         return writeHidOutputReport(GamepadLayoutMapper.VENDOR_NINTENDO, packet)
+    }
+
+    private fun nextSwitchPacketCounter(): Byte = stateLock.withLock {
+        val v = switchPacketCounter.toInt() and 0x0F
+        switchPacketCounter = ((v + 1) and 0x0F).toByte()
+        v.toByte()
     }
 
     private fun writeDualSenseOutputReport(

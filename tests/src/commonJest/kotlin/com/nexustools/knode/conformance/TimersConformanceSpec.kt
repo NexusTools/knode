@@ -50,6 +50,58 @@ val timersConformanceSpec = jestSuite("TimersConformance") {
         it("supports setTimeout, clearTimeout, setInterval, clearInterval, setImmediate, ref/unref, and refresh") {
             expect(KNode.require(KNodeModuleId.TIMERS.specifier)).toBe(KNode.timers)
 
+            if (ConformancePlatformSupport.isNodeJs) {
+                val timers = KNode.timers
+                val fired = mutableListOf<String>()
+                ConformanceLoopHelper.runCallbacks { _, finish ->
+                    var immDone = false
+                    var timeoutDone = false
+                    var intervalDone = false
+                    fun maybeFinish() {
+                        if (immDone && timeoutDone && intervalDone) {
+                            finish(null)
+                        }
+                    }
+
+                    val cancelled = timers.setTimeout(5) { fired.add("never") }
+                    timers.clearTimeout(cancelled)
+
+                    val refCheck = timers.setTimeout(5) {
+                        fired.add("timeout")
+                        timeoutDone = true
+                        maybeFinish()
+                    }
+                    refCheck.unref()
+                    expect(refCheck.isRef).toBe(false)
+                    refCheck.ref()
+                    expect(refCheck.isRef).toBe(true)
+
+                    timers.setImmediate {
+                        fired.add("imm")
+                        immDone = true
+                        maybeFinish()
+                    }
+
+                    var ticks = 0
+                    lateinit var interval: KNodeTimerHandle
+                    interval = timers.setInterval(5) {
+                        ticks++
+                        fired.add("tick-$ticks")
+                        if (ticks >= 2) {
+                            timers.clearInterval(interval)
+                            intervalDone = true
+                            maybeFinish()
+                        }
+                    }
+                }
+                expect(fired).not.toContain("never")
+                expect(fired).toContain("imm")
+                expect(fired).toContain("timeout")
+                expect(fired).toContain("tick-1")
+                expect(fired).toContain("tick-2")
+                return@it
+            }
+
             val clock = TimerTestClockHook()
             val loop = KNodeEventLoop(hook = clock)
             val fired = mutableListOf<String>()
@@ -91,6 +143,21 @@ val timersConformanceSpec = jestSuite("TimersConformance") {
         }
 
         it("resolves timers/promises setTimeout, scheduler.wait, and aborts via AbortSignal") {
+            if (ConformancePlatformSupport.isNodeJs) {
+                ConformanceLoopHelper.awaitPromise {
+                    KNode.timers.setTimeoutPromise(5)
+                }
+                val controller = KNodeAbortController()
+                expect.suspending {
+                    ConformanceLoopHelper.awaitPromise {
+                        val promise = KNode.timers.setTimeoutPromise(50, signal = controller.signal)
+                        controller.abort(KNodeAbortError("timer-aborted"))
+                        promise
+                    }
+                }.rejects.toThrow()
+                return@it
+            }
+
             val clock = TimerTestClockHook()
             val loop = KNodeEventLoop(hook = clock)
             var valueOut: String? = null

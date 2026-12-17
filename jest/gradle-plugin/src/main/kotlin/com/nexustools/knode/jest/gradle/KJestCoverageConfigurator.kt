@@ -1,5 +1,6 @@
 package com.nexustools.knode.jest.gradle
 
+import org.gradle.api.GradleException
 import org.gradle.api.Project
 import org.gradle.api.file.FileCollection
 import org.gradle.api.file.RegularFile
@@ -201,9 +202,15 @@ object KJestCoverageConfigurator {
         if (!enableJs && !enableNative) return
 
         val konanHomeProvider = if (enableNative) {
-            val konanHomeDefault = runCatching {
+            val konanHomeDefault = try {
                 NativeCompilerDownloader(project).compilerDirectory.absolutePath
-            }.getOrNull()
+            } catch (err: GradleException) {
+                project.logger.warn("Unable to locate default Kotlin/Native home via NativeCompilerDownloader: ${err.message}")
+                null
+            } catch (err: IllegalStateException) {
+                project.logger.warn("Unable to locate default Kotlin/Native home via NativeCompilerDownloader: ${err.message}")
+                null
+            }
             val base = project.providers.gradleProperty("kotlin.native.home")
             if (konanHomeDefault != null) base.orElse(konanHomeDefault) else base
         } else {

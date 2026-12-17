@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+
 package com.nexustools.knode.events
 
 import com.nexustools.knode.exception.KNodeAbortError
@@ -5,10 +7,12 @@ import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.promise.KNodePromise
-import com.nexustools.knode.runtime.KNodePlatformLock
+import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
 
 /**
- * Node.js-compatible event emitter with thread-safe listener management,
+ * Node.js-compatible event emitter with lock-free copy-on-write listener management,
  * `newListener`/`removeListener` lifecycle events, `'error'` fast-fail semantics,
  * `once`/`prependListener`/`prependOnceListener`, and [KNodePromise]-based [once].
  */
@@ -24,9 +28,10 @@ open class KNodeEventEmitter {
         }
     }
 
-    private val lock = KNodePlatformLock()
-    private val listenerMap = linkedMapOf<String, MutableList<KNodeEventListener>>()
-    private var maxListenersOverride: Int? = null
+    private val listenersRef = AtomicReference<Map<String, Array<KNodeEventListener>>>(emptyMap())
+
+    @Volatile
+    private var maxListenersOverride: Int = -1
 
     fun setMaxListeners(n: Int): KNodeEventEmitter {
         if (n < 0) {
@@ -35,14 +40,13 @@ open class KNodeEventEmitter {
                 code = "ERR_OUT_OF_RANGE"
             )
         }
-        lock.withLock {
-            maxListenersOverride = n
-        }
+        maxListenersOverride = n
         return this
     }
 
-    fun getMaxListeners(): Int = lock.withLock {
-        maxListenersOverride ?: defaultMaxListeners
+    fun getMaxListeners(): Int {
+        val override = maxListenersOverride
+        return if (override >= 0) override else defaultMaxListeners
     }
 
     fun addListener(event: String, listener: KNodeEventListener): KNodeEventEmitter =
@@ -53,20 +57,13 @@ open class KNodeEventEmitter {
 
     fun subscribe(event: String, listener: KNodeEventListener): KNodeDisposable {
         on(event, listener)
-        var disposedFlag = false
+        val disposedFlag = AtomicBoolean(false)
         return object : KNodeDisposable {
             override val isDisposed: Boolean
-                get() = lock.withLock { disposedFlag }
+                get() = disposedFlag.load()
 
             override fun dispose() {
-                val shouldRemove = lock.withLock {
-                    if (disposedFlag) false
-                    else {
-                        disposedFlag = true
-                        true
-                    }
-                }
-                if (shouldRemove) {
+                if (disposedFlag.compareAndSet(false, true)) {
                     removeListener(event, listener)
                 }
             }
@@ -89,22 +86,36 @@ open class KNodeEventEmitter {
     fun removeListener(event: String, listener: KNodeEventListener): KNodeEventEmitter {
         var removed: KNodeEventListener? = null
         var emitRemoveEvent = false
-        lock.withLock {
-            val list = listenerMap[event] ?: return@withLock
-            for (i in list.size - 1 downTo 0) {
-                val entry = list[i]
-                val matches = entry === listener ||
-                    (entry is OnceListenerWrapper && entry.original === listener)
-                if (matches) {
-                    removed = if (entry is OnceListenerWrapper) entry.original else entry
-                    list.removeAt(i)
-                    if (list.isEmpty()) {
-                        listenerMap.remove(event)
-                    }
-                    emitRemoveEvent = listenerMap.containsKey("removeListener")
+        var cur = listenersRef.load()
+        while (true) {
+            val existing = cur[event] ?: return this
+            var matchIdx = -1
+            for (i in existing.size - 1 downTo 0) {
+                val entry = existing[i]
+                if (entry === listener || (entry is OnceListenerWrapper && entry.original === listener)) {
+                    matchIdx = i
                     break
                 }
             }
+            if (matchIdx < 0) return this
+            val target = unwrapListener(existing[matchIdx])
+            val nextMap = LinkedHashMap<String, Array<KNodeEventListener>>(cur.size)
+            nextMap.putAll(cur)
+            if (existing.size == 1) {
+                nextMap.remove(event)
+            } else {
+                nextMap[event] = Array(existing.size - 1) { idx ->
+                    if (idx < matchIdx) existing[idx] else existing[idx + 1]
+                }
+            }
+            val hasRemoveListener = nextMap.containsKey("removeListener")
+            val witness = listenersRef.compareAndExchange(cur, nextMap)
+            if (witness === cur) {
+                removed = target
+                emitRemoveEvent = hasRemoveListener
+                break
+            }
+            cur = witness
         }
         val target = removed
         if (target != null && emitRemoveEvent) {
@@ -117,46 +128,78 @@ open class KNodeEventEmitter {
         removeListener(event, listener)
 
     fun removeAllListeners(event: String? = null): KNodeEventEmitter {
-        val removedPairs = mutableListOf<Pair<String, List<KNodeEventListener>>>()
+        var removedPairs: List<Pair<String, Array<KNodeEventListener>>>? = null
         var hasRemoveListener = false
-        lock.withLock {
-            hasRemoveListener = listenerMap.containsKey("removeListener")
+        var cur = listenersRef.load()
+        while (true) {
+            if (cur.isEmpty()) return this
+            hasRemoveListener = cur.containsKey("removeListener")
             if (event == null) {
-                val keys = listenerMap.keys.toList()
-                for (key in keys) {
-                    if (key == "removeListener") continue
-                    val list = listenerMap.remove(key) ?: continue
-                    removedPairs.add(key to list.asReversed().map { unwrapListener(it) })
+                val nextMap = LinkedHashMap<String, Array<KNodeEventListener>>(1)
+                val removeArr = cur["removeListener"]
+                if (removeArr != null) {
+                    nextMap["removeListener"] = removeArr
                 }
+                val pairs = if (hasRemoveListener) {
+                    ArrayList<Pair<String, Array<KNodeEventListener>>>(cur.size)
+                } else {
+                    null
+                }
+                if (pairs != null) {
+                    for ((k, arr) in cur) {
+                        if (k != "removeListener") {
+                            pairs.add(k to arr)
+                        }
+                    }
+                }
+                val witness = listenersRef.compareAndExchange(cur, nextMap)
+                if (witness === cur) {
+                    removedPairs = pairs
+                    break
+                }
+                cur = witness
             } else {
-                val list = listenerMap.remove(event)
-                if (list != null) {
-                    removedPairs.add(event to list.asReversed().map { unwrapListener(it) })
+                val arr = cur[event] ?: return this
+                val nextMap = LinkedHashMap<String, Array<KNodeEventListener>>(cur.size)
+                nextMap.putAll(cur)
+                nextMap.remove(event)
+                val pairs = if (hasRemoveListener && event != "removeListener") {
+                    listOf(event to arr)
+                } else {
+                    null
                 }
+                val witness = listenersRef.compareAndExchange(cur, nextMap)
+                if (witness === cur) {
+                    removedPairs = pairs
+                    break
+                }
+                cur = witness
             }
         }
-        if (hasRemoveListener) {
-            for ((evt, listeners) in removedPairs) {
-                if (evt == "removeListener") continue
-                for (listener in listeners) {
-                    emit("removeListener", evt, listener)
+        if (hasRemoveListener && removedPairs != null) {
+            for ((evt, arr) in removedPairs) {
+                for (i in arr.size - 1 downTo 0) {
+                    emit("removeListener", evt, unwrapListener(arr[i]))
                 }
             }
         }
         if (event == null) {
-            lock.withLock {
-                // Node.js removes removeListener listeners last without emitting recursively on them.
-                listenerMap.remove("removeListener")
+            var tail = listenersRef.load()
+            while (tail.containsKey("removeListener")) {
+                val nextMap = LinkedHashMap<String, Array<KNodeEventListener>>(tail.size)
+                nextMap.putAll(tail)
+                nextMap.remove("removeListener")
+                val witness = listenersRef.compareAndExchange(tail, nextMap)
+                if (witness === tail) break
+                tail = witness
             }
         }
         return this
     }
 
     fun emit(event: String, vararg args: Any?): Boolean {
-        val snapshot = lock.withLock {
-            listenerMap[event]?.toList()
-        }
-        if (snapshot.isNullOrEmpty()) {
+        val snapshot = listenersRef.load()[event]
+        if (snapshot == null || snapshot.isEmpty()) {
             if (event == "error") {
                 val err = args.firstOrNull()
                 if (err is Throwable) throw err
@@ -173,21 +216,17 @@ open class KNodeEventEmitter {
         return true
     }
 
-    fun listeners(event: String): List<KNodeEventListener> = lock.withLock {
-        listenerMap[event]?.map { unwrapListener(it) } ?: emptyList()
-    }
+    fun listeners(event: String): List<KNodeEventListener> =
+        listenersRef.load()[event]?.map { unwrapListener(it) } ?: emptyList()
 
-    fun rawListeners(event: String): List<KNodeEventListener> = lock.withLock {
-        listenerMap[event]?.toList() ?: emptyList()
-    }
+    fun rawListeners(event: String): List<KNodeEventListener> =
+        listenersRef.load()[event]?.toList() ?: emptyList()
 
-    fun listenerCount(event: String): Int = lock.withLock {
-        listenerMap[event]?.size ?: 0
-    }
+    fun listenerCount(event: String): Int =
+        listenersRef.load()[event]?.size ?: 0
 
-    fun eventNames(): List<String> = lock.withLock {
-        listenerMap.keys.toList()
-    }
+    fun eventNames(): List<String> =
+        listenersRef.load().keys.toList()
 
     private fun appendListener(
         event: String,
@@ -195,32 +234,37 @@ open class KNodeEventEmitter {
         prepend: Boolean,
         unwrapTarget: KNodeEventListener
     ): KNodeEventEmitter {
-        val shouldEmitNewListener = lock.withLock {
-            listenerMap.containsKey("newListener")
-        }
-        if (shouldEmitNewListener) {
+        if (listenersRef.load().containsKey("newListener")) {
             emit("newListener", event, unwrapTarget)
         }
-        lock.withLock {
-            val list = listenerMap.getOrPut(event) { mutableListOf() }
-            if (prepend) {
-                list.add(0, entry)
+        var cur = listenersRef.load()
+        while (true) {
+            val existing = cur[event]
+            val updatedArray = if (existing == null) {
+                arrayOf(entry)
+            } else if (prepend) {
+                Array(existing.size + 1) { idx -> if (idx == 0) entry else existing[idx - 1] }
             } else {
-                list.add(entry)
+                Array(existing.size + 1) { idx -> if (idx < existing.size) existing[idx] else entry }
             }
+            val nextMap = LinkedHashMap<String, Array<KNodeEventListener>>(cur.size + 1)
+            nextMap.putAll(cur)
+            nextMap[event] = updatedArray
+            val witness = listenersRef.compareAndExchange(cur, nextMap)
+            if (witness === cur) return this
+            cur = witness
         }
-        return this
     }
 
     private fun unwrapListener(entry: KNodeEventListener): KNodeEventListener =
         if (entry is OnceListenerWrapper) entry.original else entry
 
     companion object {
-        private val defaultMaxLock = KNodePlatformLock()
+        @Volatile
         private var backingDefaultMaxListeners: Int = 10
 
         var defaultMaxListeners: Int
-            get() = defaultMaxLock.withLock { backingDefaultMaxListeners }
+            get() = backingDefaultMaxListeners
             set(value) {
                 if (value < 0) {
                     throw KNodeException(
@@ -228,9 +272,7 @@ open class KNodeEventEmitter {
                         code = "ERR_OUT_OF_RANGE"
                     )
                 }
-                defaultMaxLock.withLock {
-                    backingDefaultMaxListeners = value
-                }
+                backingDefaultMaxListeners = value
             }
 
         fun once(
@@ -246,8 +288,7 @@ open class KNodeEventEmitter {
                 )
             }
             val resolvers = KNodePromise.withResolvers<List<Any?>>(eventLoop)
-            val stateLock = KNodePlatformLock()
-            var finished = false
+            val finished = AtomicBoolean(false)
             var eventListener: KNodeEventListener? = null
             var errorListener: KNodeEventListener? = null
             var abortDisposable: KNodeDisposable? = null
@@ -258,13 +299,7 @@ open class KNodeEventEmitter {
                 abortDisposable?.dispose()
             }
 
-            fun claimFinish(): Boolean = stateLock.withLock {
-                if (finished) false
-                else {
-                    finished = true
-                    true
-                }
-            }
+            fun claimFinish(): Boolean = finished.compareAndSet(false, true)
 
             val onTarget = KNodeEventListener { args ->
                 if (claimFinish()) {

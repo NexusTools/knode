@@ -13,9 +13,10 @@ import com.nexustools.knode.runtime.KNodePlatformLock
 class ReadableStreamDefaultReader internal constructor(
     private var ownerStream: ReadableStream?
 ) : KNodeWebReadableStreamReader {
+    private val eventLoop = ownerStream?.eventLoop
     private val lock = KNodePlatformLock()
     private val pendingReads = ArrayDeque<KNodePromiseResolvers<KNodeWebStreamReadResult>>()
-    private var closedResolvers: KNodePromiseResolvers<Unit> = KNodePromise.withResolvers()
+    private var closedResolvers: KNodePromiseResolvers<Unit> = KNodePromise.withResolvers(eventLoop)
 
     init {
         ownerStream?.attachDefaultReader(this)
@@ -27,7 +28,8 @@ class ReadableStreamDefaultReader internal constructor(
     override fun read(): KNodePromise<KNodeWebStreamReadResult> {
         val stream = lock.withLock { ownerStream }
             ?: return KNodePromise.reject(
-                KNodeException("ReadableStreamDefaultReader has been released", code = "ERR_INVALID_STATE")
+                KNodeException("ReadableStreamDefaultReader has been released", code = "ERR_INVALID_STATE"),
+                eventLoop
             )
         return stream.readFromDefaultReader(this)
     }
@@ -35,7 +37,8 @@ class ReadableStreamDefaultReader internal constructor(
     override fun cancel(reason: Throwable?): KNodePromise<Unit> {
         val stream = lock.withLock { ownerStream }
             ?: return KNodePromise.reject(
-                KNodeException("ReadableStreamDefaultReader has been released", code = "ERR_INVALID_STATE")
+                KNodeException("ReadableStreamDefaultReader has been released", code = "ERR_INVALID_STATE"),
+                eventLoop
             )
         return stream.cancelInternal(reason)
     }

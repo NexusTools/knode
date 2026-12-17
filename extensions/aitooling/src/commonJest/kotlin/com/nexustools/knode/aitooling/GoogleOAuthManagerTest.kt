@@ -139,4 +139,40 @@ val googleOAuthManagerSuite: JestSuiteNode = jestSuite("GoogleOAuthManagerTest")
         expect(tokens.refreshToken).toBe("ref-tok-1")
         expect(refreshed).toBe("refreshed-tok")
     }
+
+    it("HTML-escapes error parameters in OAuth callback responses", timeoutMs = 20_000L) {
+        ensureAiToolingTestPlatformInstalled()
+        if (PlatformAiTooling.isBrowserEnvironment()) {
+            return@it
+        }
+
+        val (status, htmlBody, errCode) = runOnDefaultLoop {
+            val mgr = GoogleOAuthManager("test-cid", "test-csec", redirectPort = 0)
+            val authUrlReady = CompletableDeferred<String>()
+            coroutineScope {
+                val flowJob = async {
+                    try {
+                        mgr.startOAuthFlow { url -> authUrlReady.complete(url) }
+                        null
+                    } catch (err: KNodeException) {
+                        err.code
+                    }
+                }
+                val generatedUrl = authUrlReady.await()
+                val redirectParam = generatedUrl.substringAfter("redirect_uri=").substringBefore("&")
+                    .replace("%3A", ":").replace("%2F", "/")
+                val resp = KNodeFetch.fetch(
+                    "$redirectParam?error=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+                    KNodeFetchRequestInit(method = "GET")
+                ).await()
+                val text = resp.text().await()
+                Triple(resp.status, text, flowJob.await())
+            }
+        }
+
+        expect(status).toBe(400)
+        expect(htmlBody.contains("<script>")).toBe(false)
+        expect(htmlBody.contains("&lt;script&gt;alert(1)&lt;/script&gt;")).toBe(true)
+        expect(errCode).toBe("ERR_OAUTH_FAILED")
+    }
 }

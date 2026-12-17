@@ -22,8 +22,7 @@ private inline fun captureJvmCryptoCode(block: () -> Unit): String? {
 val jvmCryptoExtendedSuite = jestSuite("JvmCryptoExtended") {
     describe("JvmCryptoExtended") {
         it("jvmBackendCoversChaCha20Poly1305AllAesModesAndKeyFormats") {
-            val backend = JvmCryptoBackend()
-            val module = BasePlatformCryptoModule(backend)
+            val module = KNodeCrypto
 
             // ChaCha20-Poly1305 when JCE provides it (Java 11+)
             val chaChaSupported = try {
@@ -65,7 +64,7 @@ val jvmCryptoExtendedSuite = jestSuite("JvmCryptoExtended") {
             // Unsupported PBKDF2 digest
             expect(
                 captureJvmCryptoCode {
-                    backend.pbkdf2Sync(KNodeBuffer.from("p"), KNodeBuffer.from("s"), 1, 16, "md5")
+                    PlatformCrypto.pbkdf2Sync(KNodeBuffer.from("p"), KNodeBuffer.from("s"), 1, 16, "md5")
                 }
             ).toBe("ERR_CRYPTO_INVALID_DIGEST")
 
@@ -137,6 +136,65 @@ val jvmCryptoExtendedSuite = jestSuite("JvmCryptoExtended") {
             val badPem = PemDerCodec.formatPem("CERTIFICATE", byteArrayOf(0x30, 0x00))
             expect(captureJvmCryptoCode { module.sign("sha256", msg, badPem) }).toBe("ERR_CRYPTO_INVALID_KEY")
             expect(captureJvmCryptoCode { module.verify("sha256", msg, badPem, rsaSig) }).toBe("ERR_CRYPTO_INVALID_KEY")
+
+            // Non-ASCII PBKDF2 password fallback & empty salt fallback, Hash.copy(), Hash/Hmac encoding overloads, and PKCS#1 RSA sign/verify
+            val nonAsciiPbkdf2 = PlatformCrypto.pbkdf2Sync(
+                KNodeBuffer.from("pässwörd-🔑"),
+                KNodeBuffer.EMPTY,
+                2,
+                32,
+                "sha256"
+            )
+            expect(nonAsciiPbkdf2.length).toBe(32)
+            expect(module.pbkdf2Sync(KNodeBuffer.from("pässwörd-🔑"), KNodeBuffer.EMPTY, 2, 32, "sha256").toByteArray().contentEquals(nonAsciiPbkdf2.toByteArray())).toBe(true)
+
+            val h1 = module.createHash("sha256")
+            h1.update("part1", com.nexustools.knode.buffer.KNodeBufferEncoding.UTF8)
+            val h2 = h1.copy()
+            h1.update(KNodeBuffer.from("-A"))
+            h2.update(KNodeBuffer.from("-B"))
+            expect(h1.digest(com.nexustools.knode.buffer.KNodeBufferEncoding.HEX) != h2.digest(com.nexustools.knode.buffer.KNodeBufferEncoding.HEX)).toBe(true)
+
+            val hm = module.createHmac("sha256", KNodeBuffer.from("hmac-secret"))
+            hm.update("payload", com.nexustools.knode.buffer.KNodeBufferEncoding.UTF8)
+            val hmacHex = hm.digest(com.nexustools.knode.buffer.KNodeBufferEncoding.HEX)
+            expect(hmacHex.length).toBe(64)
+
+            // RSA PKCS#1 "RSA PRIVATE KEY" and "RSA PUBLIC KEY" PEMs extracted cleanly from SPKI/PKCS#8 DER
+            fun derBounds(data: ByteArray, offset: Int): Pair<Int, Int> {
+                val lenByte = data[offset + 1].toInt() and 0xFF
+                val start: Int
+                val len: Int
+                if (lenByte < 0x80) {
+                    len = lenByte
+                    start = offset + 2
+                } else {
+                    val count = lenByte and 0x7F
+                    var acc = 0
+                    for (i in 0 until count) {
+                        acc = (acc shl 8) or (data[offset + 2 + i].toInt() and 0xFF)
+                    }
+                    len = acc
+                    start = offset + 2 + count
+                }
+                return start to (start + len)
+            }
+            val spkiDer = PemDerCodec.parsePem(resolvedRsa.publicKeyPem).der
+            val (spkiStart, _) = derBounds(spkiDer, 0)
+            val (_, algEnd) = derBounds(spkiDer, spkiStart)
+            val (bitStart, bitEnd) = derBounds(spkiDer, algEnd)
+            val pkcs1PubDer = spkiDer.copyOfRange(bitStart + 1, bitEnd)
+            val pkcs1PubPem = PemDerCodec.formatPem("RSA PUBLIC KEY", pkcs1PubDer)
+
+            val (p8Start, _) = derBounds(pkcs8Bytes, 0)
+            val (_, verEnd) = derBounds(pkcs8Bytes, p8Start)
+            val (_, privAlgEnd) = derBounds(pkcs8Bytes, verEnd)
+            val (octStart, octEnd) = derBounds(pkcs8Bytes, privAlgEnd)
+            val pkcs1PrivDer = pkcs8Bytes.copyOfRange(octStart, octEnd)
+            val pkcs1PrivPem = PemDerCodec.formatPem("RSA PRIVATE KEY", pkcs1PrivDer)
+
+            val pkcs1Sig = module.sign("sha256", msg, pkcs1PrivPem)
+            expect(module.verify("sha256", msg, pkcs1PubPem, pkcs1Sig)).toBe(true)
         }
     }
 }

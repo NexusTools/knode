@@ -1,5 +1,7 @@
 package com.nexustools.knode.modules.workerthreads
 
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
+
 internal actual object WorkerThreadRuntime {
     private var jsWorkerContext: WorkerContextState? = null
 
@@ -10,9 +12,9 @@ internal actual object WorkerThreadRuntime {
     }
 
     actual fun startWorkerThread(name: String, block: () -> Unit): WorkerThreadHandle {
-        block()
-        return object : WorkerThreadHandle {
-            override fun close() {}
-        }
+        throw KNodeUnsupportedCapabilityException(
+            capability = "worker_threads.Worker",
+            message = "Synchronous JS/Wasm worker threads are unsupported; use a registered JS/Node worker runtime"
+        )
     }
 }

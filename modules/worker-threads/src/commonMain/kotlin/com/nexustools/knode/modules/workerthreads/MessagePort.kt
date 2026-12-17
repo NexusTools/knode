@@ -167,23 +167,15 @@ open class MessagePort internal constructor(
     }
 
     private fun onPeerClosed() {
-        val (loopRef, shouldClose) = lock.withLock {
+        val loopRef = lock.withLock {
             peer = null
-            if (closed) {
-                null to false
+            if (!closed && refHeld) {
+                refHeld = false
+                targetLoop
             } else {
-                val rel = if (refHeld) {
-                    refHeld = false
-                    targetLoop
-                } else {
-                    null
-                }
-                rel to false
+                null
             }
         }
         loopRef?.removeRef()
-        if (shouldClose) {
-            close()
-        }
     }
 }

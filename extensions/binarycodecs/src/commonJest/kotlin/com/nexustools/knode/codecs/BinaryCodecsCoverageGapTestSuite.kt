@@ -130,13 +130,15 @@ val binaryCodecsCoverageGapSuite = jestSuite("BinaryCodecsCoverageGap") {
     describe("BinaryJson, BinaryObjectCodec, BinaryValue, ByteBuffer, and StreamAdapter edge paths") {
         it("exercises BinaryObjectCodec adapters/factories failures, primitive targets, and BinaryValue coercions") {
             BinaryObjectCodec.registerTypeAdapter(FailingAdapter)
-            expect(BinaryObjectCodec.fromValue(BinaryValue.ofString("x"), GapRecord::class, GapRecord(1, "def")))
-                .toEqual(GapRecord(1, "def"))
+            expect {
+                BinaryObjectCodec.fromValue(BinaryValue.ofString("x"), GapRecord::class, GapRecord(1, "def"))
+            }.toThrow(IllegalStateException::class)
             BinaryObjectCodec.unregisterTypeAdapter(GapRecord::class)
 
             BinaryObjectCodec.registerObjectFactory<GapRecord> { throw IllegalStateException("bad-factory") }
-            expect(BinaryObjectCodec.fromValue(BinaryValue.ofObject(emptyMap()), GapRecord::class, GapRecord(2, "f")))
-                .toEqual(GapRecord(2, "f"))
+            expect {
+                BinaryObjectCodec.fromValue(BinaryValue.ofObject(emptyMap()), GapRecord::class, GapRecord(2, "f"))
+            }.toThrow(IllegalStateException::class)
             BinaryObjectCodec.clearRegistrations()
 
             val bv = BinaryValue.ofInt32(9)

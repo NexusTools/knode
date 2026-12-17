@@ -50,6 +50,10 @@ val gamepadManagerAndDeadzoneSuite: JestSuiteNode = jestSuite("GamepadManagerAnd
         GamepadLayoutMapper.clearCustomMappings()
         expect(GamepadLayoutMapper.parseSdlMappingString("# comment")).toBeNull()
         expect(GamepadLayoutMapper.parseSdlMappingString("short")).toBeNull()
+
+        // Unsupported/disconnected hardware ops return honest false without throwing
+        expect(PlatformGamepadBackend.setPlayStationAdaptiveTrigger(99, AdaptiveTriggerSide.BOTH, AdaptiveTriggerEffect.Off)).toBe(false)
+        expect(PlatformGamepadBackend.setPlayStationMuteLed(99, MuteLedState.SOLID)).toBe(false)
     }
 
     it("buttonTransitionsConnectDisconnectListenersRawReportAndMotionResetWork") {

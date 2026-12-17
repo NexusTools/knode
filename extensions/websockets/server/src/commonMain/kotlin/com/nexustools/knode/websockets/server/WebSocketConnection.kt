@@ -20,7 +20,8 @@ import com.nexustools.knode.websockets.common.WsMessageAssembler
 import com.nexustools.knode.websockets.common.WsOpcode
 import com.nexustools.knode.websockets.common.WsPerMessageDeflate
 import com.nexustools.knode.websockets.common.WsReadyState
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Server-side connected RFC 6455 WebSocket session managed by [WebSocketServer].
@@ -462,9 +463,9 @@ open class WebSocketConnection internal constructor(
                 return@setInterval
             }
             ping(ByteArray(0))
-            if (options.pingTimeoutMs > 0L) {
-                cancelPingTimeoutTimer()
+            if (options.pingTimeoutMs > 0L && pingTimeoutTimer == null) {
                 pingTimeoutTimer = eventLoop.setTimeout(options.pingTimeoutMs) {
+                    pingTimeoutTimer = null
                     if (state == WsReadyState.OPEN) {
                         val err = WsException(
                             message = "Server WebSocket client ping timeout after ${options.pingTimeoutMs}ms",
@@ -494,22 +495,30 @@ open class WebSocketConnection internal constructor(
         if (eventLoop.isRunning) {
             return promise.await()
         }
-        var settled = false
+        val settledSignal = CompletableDeferred<Unit>()
         var resultValue: T? = null
         var resultError: Throwable? = null
         promise.then(
             onFulfilled = { v ->
                 resultValue = v
-                settled = true
+                settledSignal.complete(Unit)
             },
             onRejected = { err ->
                 resultError = err
-                settled = true
+                settledSignal.complete(Unit)
             }
         )
-        while (!settled) {
+        while (!settledSignal.isCompleted) {
             if (!eventLoop.runOnce()) {
-                delay(2)
+                val nextDelayMs = eventLoop.nextTimerDelayMs()
+                if (nextDelayMs == null && eventLoop.isAutoPumpEnabled) {
+                    settledSignal.await()
+                } else {
+                    val waitMs = nextDelayMs?.coerceIn(1L, 50L) ?: 50L
+                    withTimeoutOrNull(waitMs) {
+                        settledSignal.await()
+                    }
+                }
             }
         }
         resultError?.let { throw it }

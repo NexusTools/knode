@@ -179,7 +179,7 @@ object WebAssertModule : KNodeAssertModule {
     }
 
     private fun isTruthy(value: Any?): Boolean = when (value) {
-        null -> false
+        null, Unit -> false
         is Boolean -> value
         is Number -> {
             val d = value.toDouble()
@@ -190,58 +190,102 @@ object WebAssertModule : KNodeAssertModule {
     }
 
     private fun looseEquals(a: Any?, b: Any?): Boolean {
-        if (sameValue(a, b)) return true
-        if (a == null || b == null) return false
+        if (a == null || b == null) return a === b
+        if (a is Double && a.isNaN()) return false
+        if (b is Double && b.isNaN()) return false
+        if (a is Float && a.isNaN()) return false
+        if (b is Float && b.isNaN()) return false
         if (a is Number && b is Number) {
+            if (a is Long && b is Long) return a == b
+            if ((a is Int || a is Short || a is Byte) && (b is Int || b is Short || b is Byte)) {
+                return a.toLong() == b.toLong()
+            }
             return a.toDouble() == b.toDouble()
         }
+        if (a is Number && b is String) {
+            val parsed = b.trim().toDoubleOrNull() ?: return false
+            return a.toDouble() == parsed
+        }
+        if (a is String && b is Number) {
+            val parsed = a.trim().toDoubleOrNull() ?: return false
+            return parsed == b.toDouble()
+        }
+        if (a is Boolean && b is Number) return (if (a) 1.0 else 0.0) == b.toDouble()
+        if (a is Number && b is Boolean) return a.toDouble() == (if (b) 1.0 else 0.0)
+        if (a is Boolean && b is String) {
+            val parsed = b.trim().toDoubleOrNull() ?: return false
+            return (if (a) 1.0 else 0.0) == parsed
+        }
+        if (a is String && b is Boolean) {
+            val parsed = a.trim().toDoubleOrNull() ?: return false
+            return parsed == (if (b) 1.0 else 0.0)
+        }
+        if (a === b) return true
         return a == b
     }
 
     private fun sameValue(a: Any?, b: Any?): Boolean {
-        if (a === b) return true
-        if (a == null || b == null) return false
+        if (a == null || b == null) return a === b
         if (a is Double && b is Double) {
             if (a.isNaN() && b.isNaN()) return true
-            return a.toBits() == b.toBits()
+            if (a == 0.0 && b == 0.0) return (1.0 / a) == (1.0 / b)
+            return a == b
         }
         if (a is Float && b is Float) {
             if (a.isNaN() && b.isNaN()) return true
-            return a.toBits() == b.toBits()
+            if (a == 0.0f && b == 0.0f) return (1.0f / a) == (1.0f / b)
+            return a == b
         }
+        if (a === b) return true
         return a == b
     }
 
-    private fun deepEquals(a: Any?, b: Any?): Boolean {
-        if (sameValue(a, b)) return true
-        if (a == null || b == null) return false
-        return when {
-            a is KNodeBuffer && b is KNodeBuffer -> a.toByteArray().contentEquals(b.toByteArray())
-            a is ByteArray && b is ByteArray -> a.contentEquals(b)
-            a is IntArray && b is IntArray -> a.contentEquals(b)
-            a is LongArray && b is LongArray -> a.contentEquals(b)
-            a is FloatArray && b is FloatArray -> {
-                a.size == b.size && a.indices.all { i -> sameValue(a[i], b[i]) }
-            }
-            a is DoubleArray && b is DoubleArray -> {
-                a.size == b.size && a.indices.all { i -> sameValue(a[i], b[i]) }
-            }
-            a is BooleanArray && b is BooleanArray -> a.contentEquals(b)
-            a is Array<*> && b is Array<*> -> {
-                a.size == b.size && a.indices.all { i -> deepEquals(a[i], b[i]) }
-            }
-            a is List<*> && b is List<*> -> {
-                a.size == b.size && a.indices.all { i -> deepEquals(a[i], b[i]) }
-            }
-            a is Set<*> && b is Set<*> -> {
-                a.size == b.size && a.all { itemA -> b.any { itemB -> deepEquals(itemA, itemB) } }
-            }
-            a is Map<*, *> && b is Map<*, *> -> {
-                a.size == b.size && a.entries.all { (k, v) ->
-                    b.containsKey(k) && deepEquals(v, b[k])
+    private fun deepEquals(
+        a: Any?,
+        b: Any?,
+        seen: MutableList<Pair<Any, Any>> = mutableListOf()
+    ): Boolean {
+        if (a == null || b == null) return a === b
+        if ((a is Double && b is Double) || (a is Float && b is Float)) {
+            return sameValue(a, b)
+        }
+        if (a === b) return true
+        if (a is KNodeBuffer && b is KNodeBuffer) return a.compare(b) == 0
+        if (a is ByteArray && b is ByteArray) return a.contentEquals(b)
+        if (a is IntArray && b is IntArray) return a.contentEquals(b)
+        if (a is LongArray && b is LongArray) return a.contentEquals(b)
+        if (a is FloatArray && b is FloatArray) {
+            return a.size == b.size && a.indices.all { i -> sameValue(a[i], b[i]) }
+        }
+        if (a is DoubleArray && b is DoubleArray) {
+            return a.size == b.size && a.indices.all { i -> sameValue(a[i], b[i]) }
+        }
+        if (a is BooleanArray && b is BooleanArray) return a.contentEquals(b)
+
+        for ((x, y) in seen) {
+            if ((x === a && y === b) || (x === b && y === a)) return true
+        }
+        seen.add(a to b)
+        try {
+            return when {
+                a is Array<*> && b is Array<*> -> {
+                    a.size == b.size && a.indices.all { i -> deepEquals(a[i], b[i], seen) }
                 }
+                a is List<*> && b is List<*> -> {
+                    a.size == b.size && a.indices.all { i -> deepEquals(a[i], b[i], seen) }
+                }
+                a is Set<*> && b is Set<*> -> {
+                    a.size == b.size && a.all { itemA -> b.any { itemB -> deepEquals(itemA, itemB, seen) } }
+                }
+                a is Map<*, *> && b is Map<*, *> -> {
+                    a.size == b.size && a.entries.all { (k, v) ->
+                        b.containsKey(k) && deepEquals(v, b[k], seen)
+                    }
+                }
+                else -> sameValue(a, b)
             }
-            else -> sameValue(a, b)
+        } finally {
+            seen.removeAt(seen.size - 1)
         }
     }
 }

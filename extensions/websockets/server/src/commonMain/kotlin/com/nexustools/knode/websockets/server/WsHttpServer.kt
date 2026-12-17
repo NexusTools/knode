@@ -135,6 +135,18 @@ open class WsHttpServer(
             closeSub?.dispose()
         }
 
+        fun rejectHeaderOverflow() {
+            finished = true
+            cleanupSniffer()
+            rawSocket.write(
+                KNodeBuffer.from(
+                    "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+                    KNodeBufferEncoding.UTF8
+                )
+            )
+            rawSocket.end()
+        }
+
         dataSub = rawSocket.onData { chunk ->
             if (finished) return@onData
             val chunkBytes = chunk.toByteArray()
@@ -146,23 +158,19 @@ open class WsHttpServer(
             val headSep = findHttpHeadEnd(accumulated)
             if (headSep == null) {
                 if (accumulated.size > httpOptions.maxHeaderSize) {
-                    finished = true
-                    cleanupSniffer()
-                    rawSocket.write(
-                        KNodeBuffer.from(
-                            "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-                            KNodeBufferEncoding.UTF8
-                        )
-                    )
-                    rawSocket.end()
+                    rejectHeaderOverflow()
                 }
+                return@onData
+            }
+
+            val headEnd = headSep.first
+            if (headEnd > httpOptions.maxHeaderSize) {
+                rejectHeaderOverflow()
                 return@onData
             }
 
             finished = true
             cleanupSniffer()
-
-            val headEnd = headSep.first
             val bodyStart = headSep.second
             val headText = accumulated.copyOfRange(0, headEnd).decodeToString()
             val remainder = if (bodyStart < accumulated.size) {

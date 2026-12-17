@@ -177,8 +177,6 @@ open class KNodeKonanCompilerShim {
                 }
                 if (javaFeature >= 24) {
                     add("--enable-native-access=ALL-UNNAMED")
-                }
-                if (javaFeature == 24) {
                     add("--sun-misc-unsafe-memory-access=allow")
                 }
                 add("-cp")
@@ -260,7 +258,7 @@ open class KNodeKonanCompilerShim {
             raf.channel.lock().use {
                 val existingStamp = try {
                     if (stampFile.isFile) stampFile.readText(Charsets.UTF_8) else null
-                } catch (_: Throwable) {
+                } catch (_: java.io.IOException) {
                     null
                 }
                 if (shimJar.isFile && existingStamp == expectedStamp) {

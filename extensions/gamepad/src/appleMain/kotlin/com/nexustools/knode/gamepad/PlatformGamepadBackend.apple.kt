@@ -2,6 +2,7 @@
 
 package com.nexustools.knode.gamepad
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.interpretObjCPointer
 import kotlinx.cinterop.objcPtr
 import kotlinx.cinterop.useContents
@@ -44,6 +45,7 @@ import kotlin.time.TimeSource
 actual object PlatformGamepadBackend {
     actual val isHardwarePollingSupported: Boolean = true
 
+    private val stateLock = KNodePlatformLock()
     private val hapticEngines = mutableMapOf<String, CHHapticEngine>()
     private val slotControllers = arrayOfNulls<GCController>(GamepadManager.MAX_PLAYERS)
     private val sensorFusions = Array(GamepadManager.MAX_PLAYERS) { SixAxisSensorFusion() }
@@ -55,10 +57,17 @@ actual object PlatformGamepadBackend {
         previousSnapshots: List<GamepadFrameSnapshot>
     ): List<GamepadFrameSnapshot> {
         val rawControllers = GCController.controllers()
-        for (i in slotControllers.indices) {
-            slotControllers[i] = null
+        val prevSlots = stateLock.withLock {
+            slotControllers.copyOf().also {
+                for (i in slotControllers.indices) {
+                    slotControllers[i] = null
+                }
+            }
         }
-        if (rawControllers.isEmpty()) return emptyList()
+        if (rawControllers.isEmpty()) {
+            cleanupDisconnectedSlots(prevSlots, slotControllers)
+            return emptyList()
+        }
 
         val result = mutableListOf<GamepadFrameSnapshot>()
         val usedSlots = BooleanArray(maxPlayers)
@@ -67,7 +76,9 @@ actual object PlatformGamepadBackend {
             val ctrl = raw as? GCController ?: continue
             val assignedSlot = resolveSlot(ctrl, usedSlots, maxPlayers) ?: continue
             usedSlots[assignedSlot] = true
-            slotControllers[assignedSlot] = ctrl
+            stateLock.withLock {
+                slotControllers[assignedSlot] = ctrl
+            }
 
             val name = (ctrl.vendorName ?: ctrl.productCategory).ifEmpty { "Apple GameController" }
             val (vid, pid) = inferVendorProduct(ctrl, name)
@@ -192,11 +203,37 @@ actual object PlatformGamepadBackend {
                 )
             }
         }
+        val currentSlots = stateLock.withLock { slotControllers.copyOf() }
+        cleanupDisconnectedSlots(prevSlots, currentSlots)
         return result
     }
 
+    private fun cleanupDisconnectedSlots(
+        previous: Array<GCController?>,
+        current: Array<GCController?>
+    ) {
+        val enginesToStop = mutableListOf<CHHapticEngine>()
+        stateLock.withLock {
+            for (slot in current.indices) {
+                val cur = current[slot]
+                val prev = previous[slot]
+                if (cur == null || (prev != null && cur !== prev)) {
+                    lastMotionSampleMs[slot] = 0L
+                    val prefix = "$slot:"
+                    val keys = hapticEngines.keys.filter { it.startsWith(prefix) }
+                    for (k in keys) {
+                        hapticEngines.remove(k)?.let { enginesToStop.add(it) }
+                    }
+                }
+            }
+        }
+        for (engine in enginesToStop) {
+            engine.stopWithCompletionHandler(null)
+        }
+    }
+
     actual fun setRumble(playerIndex: Int, request: GamepadRumbleRequest): Boolean {
-        val ctrl = slotControllers.getOrNull(playerIndex) ?: return false
+        val ctrl = stateLock.withLock { slotControllers.getOrNull(playerIndex) } ?: return false
         val clamped = request.clamped()
         var triggered = false
         val mainStrength = maxOf(clamped.lowFrequency, clamped.highFrequency)
@@ -235,7 +272,7 @@ actual object PlatformGamepadBackend {
     }
 
     actual fun setPlayStationLightbar(playerIndex: Int, r: Int, g: Int, b: Int): Boolean {
-        val ctrl = slotControllers.getOrNull(playerIndex) ?: return false
+        val ctrl = stateLock.withLock { slotControllers.getOrNull(playerIndex) } ?: return false
         val light = ctrl.light ?: return false
         light.color = GCColor(
             red = r.coerceIn(0, 255) / 255f,
@@ -246,7 +283,7 @@ actual object PlatformGamepadBackend {
     }
 
     actual fun setPlayStationPlayerLedMask(playerIndex: Int, mask: Int): Boolean {
-        val ctrl = slotControllers.getOrNull(playerIndex) ?: return false
+        val ctrl = stateLock.withLock { slotControllers.getOrNull(playerIndex) } ?: return false
         ctrl.playerIndex = when {
             (mask and 0x01) != 0 -> GCControllerPlayerIndex1
             (mask and 0x02) != 0 -> GCControllerPlayerIndex2
@@ -258,8 +295,8 @@ actual object PlatformGamepadBackend {
     }
 
     actual fun setPlayStationMuteLed(playerIndex: Int, state: MuteLedState): Boolean {
-        // Apple's public GameController framework does not expose DualSense mute LED control separately.
-        return slotControllers.getOrNull(playerIndex)?.extendedGamepad is GCDualSenseGamepad
+        // Apple's public GameController framework does not expose DualSense mute LED control.
+        return false
     }
 
     actual fun setPlayStationAdaptiveTrigger(
@@ -267,7 +304,7 @@ actual object PlatformGamepadBackend {
         side: AdaptiveTriggerSide,
         effect: AdaptiveTriggerEffect
     ): Boolean {
-        val ctrl = slotControllers.getOrNull(playerIndex) ?: return false
+        val ctrl = stateLock.withLock { slotControllers.getOrNull(playerIndex) } ?: return false
         val ds = ctrl.extendedGamepad as? GCDualSenseGamepad ?: return false
         var applied = false
         if (side == AdaptiveTriggerSide.LEFT || side == AdaptiveTriggerSide.BOTH) {
@@ -304,7 +341,7 @@ actual object PlatformGamepadBackend {
         setPlayStationPlayerLedMask(playerIndex, mask)
 
     actual fun setSwitchHomeLedPattern(playerIndex: Int, pattern: SwitchHomeLedPattern): Boolean {
-        val ctrl = slotControllers.getOrNull(playerIndex) ?: return false
+        val ctrl = stateLock.withLock { slotControllers.getOrNull(playerIndex) } ?: return false
         val light = ctrl.light ?: return false
         val level = pattern.clamped().maxIntensity
         light.color = GCColor(red = 0f, green = level * 0.45f, blue = level)
@@ -492,9 +529,11 @@ actual object PlatformGamepadBackend {
         durationSec: Double
     ): Boolean {
         val haptics = ctrl.haptics ?: return false
-        val engine = hapticEngines.getOrPut(engineKey) {
-            val rawEngine = haptics.createEngineWithLocality(locality) ?: return false
-            interpretObjCPointer<CHHapticEngine>(rawEngine.objcPtr())
+        val engine = stateLock.withLock {
+            hapticEngines.getOrPut(engineKey) {
+                val rawEngine = haptics.createEngineWithLocality(locality) ?: return false
+                interpretObjCPointer<CHHapticEngine>(rawEngine.objcPtr())
+            }
         }
         engine.startAndReturnError(null)
         if (intensity <= 0.001f || durationSec <= 0.0) {

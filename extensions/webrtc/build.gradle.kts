@@ -83,6 +83,8 @@ kotlin {
         commonMain.dependencies {
             api(project(":common"))
             api(project(":modules:dgram"))
+            api(project(":modules:dns"))
+            api(project(":modules:os"))
             api(project(":modules:tls"))
             api(project(":modules:crypto"))
             api(libs.kotlinx.coroutines.core)
@@ -103,5 +105,8 @@ kotlin {
         maybeCreate("mingwJest").apply { dependsOn(nativeDesktopJest) }
         maybeCreate("linuxJest").apply { dependsOn(nativeDesktopJest) }
         maybeCreate("macosJest").apply { dependsOn(nativeDesktopJest) }
+        val webJest = maybeCreate("webJest").apply { dependsOn(commonJest) }
+        maybeCreate("jsJest").apply { dependsOn(webJest) }
+        maybeCreate("wasmJsJest").apply { dependsOn(webJest) }
     }
 }

@@ -22,6 +22,7 @@ import org.gradle.api.tasks.TaskAction
 import org.gradle.process.ExecOperations
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.URI
@@ -32,12 +33,17 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.net.http.WebSocket
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.time.Duration
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipFile
 import javax.inject.Inject
@@ -247,23 +253,93 @@ abstract class KJestExecTask : DefaultTask() {
         } else {
             null
         }
-        execOperations.exec {
-            executable = bin.absolutePath
-            this.args = args
-            if (extraEnv.isNotEmpty()) {
-                environment(extraEnv)
+        if (isIosSimulatorExecutable(bin)) {
+            val simUdid = resolveOrBootIosSimulatorUdid()
+            val simChildEnv = LinkedHashMap<String, String>(extraEnv.size)
+            for ((k, v) in extraEnv) {
+                simChildEnv["SIMCTL_CHILD_$k"] = v
             }
-            if (workDir != null) {
-                workingDir = workDir
+            execOperations.exec {
+                executable = "xcrun"
+                this.args = listOf("simctl", "spawn", simUdid, bin.absolutePath) + args
+                if (simChildEnv.isNotEmpty()) {
+                    environment(simChildEnv)
+                }
+                if (workDir != null) {
+                    workingDir = workDir
+                }
+            }
+        } else {
+            execOperations.exec {
+                executable = bin.absolutePath
+                this.args = args
+                if (extraEnv.isNotEmpty()) {
+                    environment(extraEnv)
+                }
+                if (workDir != null) {
+                    workingDir = workDir
+                }
             }
         }
         if (covOut != null && profRaw != null && profRaw.isFile && profRaw.length() > 0L) {
-            runCatching {
+            try {
                 exportNativeLlvmCoverage(bin, profRaw, covOut)
-            }.onFailure { err ->
+            } catch (err: IOException) {
+                logger.warn("Failed to convert native LLVM coverage (${profRaw.absolutePath}): ${err.message}")
+            } catch (err: GradleException) {
                 logger.warn("Failed to convert native LLVM coverage (${profRaw.absolutePath}): ${err.message}")
             }
         }
+    }
+
+    private fun isIosSimulatorExecutable(bin: File): Boolean {
+        val os = System.getProperty("os.name").lowercase()
+        if (!os.contains("mac")) return false
+        val normalizedPath = bin.absolutePath.replace('\\', '/')
+        return normalizedPath.contains("/iosSimulatorArm64/") ||
+            normalizedPath.contains("/iosX64/") ||
+            name.contains("IosSimulator", ignoreCase = true) ||
+            name.contains("IosX64", ignoreCase = true)
+    }
+
+    private fun resolveOrBootIosSimulatorUdid(): String {
+        val bootedJson = runXcrunCapture("simctl", "list", "devices", "booted", "-j")
+        findIosSimulatorUdid(bootedJson, requireBooted = true)?.let { return it }
+
+        val availableJson = runXcrunCapture("simctl", "list", "devices", "available", "-j")
+        val targetUdid = findIosSimulatorUdid(availableJson, requireBooted = false)
+            ?: throw GradleException(
+                "No available iOS Simulator device found for $name. Create or boot an iOS simulator in Xcode."
+            )
+        execOperations.exec {
+            executable = "xcrun"
+            args = listOf("simctl", "boot", targetUdid)
+            isIgnoreExitValue = true
+        }
+        execOperations.exec {
+            executable = "xcrun"
+            args = listOf("simctl", "bootstatus", targetUdid, "-b")
+        }
+        return targetUdid
+    }
+
+    private fun runXcrunCapture(vararg cmdArgs: String): String {
+        val stdout = ByteArrayOutputStream()
+        val stderr = ByteArrayOutputStream()
+        val result = execOperations.exec {
+            executable = "xcrun"
+            args = cmdArgs.toList()
+            standardOutput = stdout
+            errorOutput = stderr
+            isIgnoreExitValue = true
+        }
+        if (result.exitValue != 0) {
+            val errText = stderr.toString(Charsets.UTF_8).trim()
+            throw GradleException(
+                "xcrun ${cmdArgs.joinToString(" ")} failed (exit ${result.exitValue}): $errText"
+            )
+        }
+        return stdout.toString(Charsets.UTF_8)
     }
 
     private fun runNode(args: List<String>) {
@@ -279,7 +355,7 @@ abstract class KJestExecTask : DefaultTask() {
         val v8Raw = if (covOut != null) {
             covOut.mkdirs()
             File(covOut, "v8-raw").apply {
-                if (exists()) deleteRecursively()
+                deletePathNoFollow(toPath())
                 mkdirs()
             }.also {
                 extraEnv["NODE_V8_COVERAGE"] = it.absolutePath
@@ -301,7 +377,8 @@ abstract class KJestExecTask : DefaultTask() {
             KJestV8CoverageConverter.convertV8DirectoryToLcovAndCsv(
                 rawDir = v8Raw,
                 outputDir = covOut,
-                sourceRootDir = workDir
+                sourceRootDir = workDir,
+                logger = logger
             )
         }
     }
@@ -394,7 +471,9 @@ abstract class KJestExecTask : DefaultTask() {
                                 .finally(function () {
                                   fetch(window.__kjestReportUrl + '/__kjest_done?code=1', { method: 'POST', keepalive: true });
                                 });
-                            } catch (_) {}
+                            } catch (reportErr) {
+                              console.error('[kjest] Failed to report browser failure:', reportErr);
+                            }
                           }
                           window.addEventListener('error', function (ev) {
                             fail('Uncaught browser error: ' + (ev && (ev.message || (ev.error && ev.error.stack)) || ev));
@@ -438,10 +517,16 @@ abstract class KJestExecTask : DefaultTask() {
         val tempProfile = Files.createTempDirectory("kjest-browser-").toFile()
         val covOut = jsCoverageOutputDir.orNull?.asFile
         val cdpPort = if (covOut != null) {
-            runCatching { ServerSocket(0).use { it.localPort } }.getOrNull()
+            try {
+                ServerSocket(0).use { it.localPort }
+            } catch (err: IOException) {
+                logger.warn("Unable to allocate ephemeral CDP port for $name: ${err.message}")
+                null
+            }
         } else {
             null
         }
+        val devToolsWsFuture = if (cdpPort != null) CompletableFuture<String?>() else null
         val browserOutput = StringBuilder()
         val maxOutputChars = 32 * 1024
         var cdpSession: CdpCoverageSession? = null
@@ -472,20 +557,36 @@ abstract class KJestExecTask : DefaultTask() {
                 .start()
             process = startedProcess
             drainThread = Thread {
-                runCatching {
+                try {
                     startedProcess.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                        val buf = CharArray(2048)
+                        val marker = "DevTools listening on "
                         while (true) {
-                            val read = reader.read(buf)
-                            if (read < 0) break
+                            val line = reader.readLine() ?: break
+                            if (devToolsWsFuture != null && !devToolsWsFuture.isDone) {
+                                val idx = line.indexOf(marker)
+                                if (idx >= 0) {
+                                    val candidate = line.substring(idx + marker.length).trim()
+                                    if (candidate.startsWith("ws://") || candidate.startsWith("wss://")) {
+                                        devToolsWsFuture.complete(candidate)
+                                    }
+                                }
+                            }
                             synchronized(browserOutput) {
                                 val remaining = maxOutputChars - browserOutput.length
                                 if (remaining > 0) {
-                                    browserOutput.appendRange(buf, 0, minOf(read, remaining))
+                                    val withNewline = "$line\n"
+                                    val sliceLen = minOf(withNewline.length, remaining)
+                                    browserOutput.appendRange(withNewline, 0, sliceLen)
                                 }
                             }
                         }
                     }
+                } catch (err: IOException) {
+                    if (startedProcess.isAlive) {
+                        logger.warn("Error draining headless browser output for $name: ${err.message}")
+                    }
+                } finally {
+                    devToolsWsFuture?.complete(null)
                 }
             }.apply {
                 isDaemon = true
@@ -493,12 +594,23 @@ abstract class KJestExecTask : DefaultTask() {
                 start()
             }
 
-            if (cdpPort != null) {
-                cdpSession = runCatching { connectCdpCoverageSession(cdpPort) }
-                    .onFailure { err ->
-                        logger.warn("CDP coverage unavailable for $name: ${err.message}")
-                    }
-                    .getOrNull()
+            if (cdpPort != null && devToolsWsFuture != null) {
+                cdpSession = try {
+                    connectCdpCoverageSession(cdpPort, devToolsWsFuture)
+                } catch (err: IOException) {
+                    logger.warn("CDP coverage unavailable for $name: ${err.message}")
+                    null
+                } catch (err: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    logger.warn("Interrupted while connecting CDP coverage for $name: ${err.message}")
+                    null
+                } catch (err: ExecutionException) {
+                    logger.warn("CDP coverage unavailable for $name: ${err.cause?.message ?: err.message}")
+                    null
+                } catch (_: TimeoutException) {
+                    logger.warn("Timed out waiting for CDP coverage endpoint for $name")
+                    null
+                }
             }
 
             val completed = doneLatch.await(120, TimeUnit.SECONDS)
@@ -510,12 +622,12 @@ abstract class KJestExecTask : DefaultTask() {
                 throw GradleException("Timed out waiting for kjest browser tests after 120s")
             }
             if (covOut != null && cdpSession != null) {
-                runCatching {
+                try {
                     val resultArrayJson = cdpSession.takePreciseCoverageArrayJson()
                     if (resultArrayJson != null) {
                         covOut.mkdirs()
                         val v8Raw = File(covOut, "v8-raw").apply {
-                            if (exists()) deleteRecursively()
+                            deletePathNoFollow(toPath())
                             mkdirs()
                         }
                         File(v8Raw, "cdp-coverage.json").writeText(
@@ -525,11 +637,19 @@ abstract class KJestExecTask : DefaultTask() {
                         KJestV8CoverageConverter.convertV8DirectoryToLcovAndCsv(
                             rawDir = v8Raw,
                             outputDir = covOut,
-                            sourceRootDir = distDir
+                            sourceRootDir = distDir,
+                            logger = logger
                         )
                     }
-                }.onFailure { err ->
+                } catch (err: IOException) {
                     logger.warn("Failed to collect CDP coverage for $name: ${err.message}")
+                } catch (err: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    logger.warn("Interrupted while collecting CDP coverage for $name")
+                } catch (err: ExecutionException) {
+                    logger.warn("Failed to collect CDP coverage for $name: ${err.cause?.message ?: err.message}")
+                } catch (_: TimeoutException) {
+                    logger.warn("Timed out collecting CDP coverage for $name")
                 }
             }
             if (exitCode.get() != 0) {
@@ -540,11 +660,53 @@ abstract class KJestExecTask : DefaultTask() {
                 throw GradleException("kjest browser tests failed with exit code ${exitCode.get()}")
             }
         } finally {
-            runCatching { cdpSession?.close() }
+            try {
+                cdpSession?.close()
+            } catch (err: IOException) {
+                logger.debug("Ignoring CDP session close error for $name: ${err.message}")
+            } catch (err: IllegalStateException) {
+                logger.debug("Ignoring CDP session close state for $name: ${err.message}")
+            }
             process?.destroyForcibly()
-            runCatching { drainThread?.join(500L) }
+            if (process != null) {
+                try {
+                    process.waitFor(3, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            if (drainThread != null) {
+                try {
+                    drainThread.join(500L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
             server.stop(0)
-            tempProfile.deleteRecursively()
+            deleteTempProfileWithRetry(tempProfile.toPath())
+        }
+    }
+
+    internal fun deleteTempProfileWithRetry(
+        path: Path,
+        deleter: (Path) -> Unit = { deletePathNoFollow(it) }
+    ) {
+        try {
+            deleter(path)
+        } catch (firstErr: IOException) {
+            logger.debug("Retrying temp profile cleanup for {} after IOException: {}", name, firstErr.message)
+            try {
+                Thread.sleep(50L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                logger.warn("Interrupted while retrying temp profile cleanup for {}: {}", name, firstErr.message)
+                return
+            }
+            try {
+                deleter(path)
+            } catch (retryErr: IOException) {
+                logger.warn("Failed to delete temp browser profile {} for {}: {}", path, name, retryErr.message)
+            }
         }
     }
 
@@ -602,31 +764,43 @@ abstract class KJestExecTask : DefaultTask() {
         return null
     }
 
-    private fun connectCdpCoverageSession(cdpPort: Int): CdpCoverageSession? {
+    private fun connectCdpCoverageSession(
+        cdpPort: Int,
+        devToolsWsFuture: CompletableFuture<String?>
+    ): CdpCoverageSession? {
+        val browserWsUrl = devToolsWsFuture.get(5, TimeUnit.SECONDS) ?: return null
         val http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2))
             .build()
-        val deadline = System.currentTimeMillis() + 5_000L
-        var wsUrl: String? = null
-        while (System.currentTimeMillis() < deadline && wsUrl == null) {
-            val resp = runCatching {
-                val req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$cdpPort/json"))
-                    .timeout(Duration.ofMillis(500))
-                    .GET()
-                    .build()
-                http.send(req, HttpResponse.BodyHandlers.ofString())
-            }.getOrNull()
-            val body = resp?.body().orEmpty()
-            val match = CDP_WS_URL_REGEX.find(body)
-            if (match != null) {
-                wsUrl = match.groupValues[1].replace("\\/", "/")
-                break
-            }
-            Thread.sleep(50L)
+        val targetWsUrl = try {
+            val req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$cdpPort/json"))
+                .timeout(Duration.ofSeconds(2))
+                .GET()
+                .build()
+            val resp = http.send(req, HttpResponse.BodyHandlers.ofString())
+            val targets = KJestJsonParser.parse(resp.body()) as? List<*>
+            val parsedEntries = targets.orEmpty().mapNotNull { it as? Map<*, *> }
+            val pageWs = parsedEntries
+                .firstOrNull { entry ->
+                    entry["type"] == "page" &&
+                        (entry["webSocketDebuggerUrl"] as? String)?.isNotBlank() == true
+                }
+                ?.get("webSocketDebuggerUrl") as? String
+            val anyWs = parsedEntries
+                .firstOrNull { entry ->
+                    (entry["webSocketDebuggerUrl"] as? String)?.isNotBlank() == true
+                }
+                ?.get("webSocketDebuggerUrl") as? String
+            pageWs ?: anyWs ?: browserWsUrl
+        } catch (err: IOException) {
+            logger.warn("Failed to query CDP target list on port $cdpPort; using browser WS URL: ${err.message}")
+            browserWsUrl
+        } catch (err: IllegalArgumentException) {
+            logger.warn("Malformed CDP /json response on port $cdpPort; using browser WS URL: ${err.message}")
+            browserWsUrl
         }
-        val targetWsUrl = wsUrl ?: return null
 
-        val session = CdpCoverageSession()
+        val session = CdpCoverageSession(logger)
         val ws = http.newWebSocketBuilder()
             .connectTimeout(Duration.ofSeconds(3))
             .buildAsync(URI.create(targetWsUrl), session)
@@ -640,11 +814,13 @@ abstract class KJestExecTask : DefaultTask() {
         return session
     }
 
-    private class CdpCoverageSession : WebSocket.Listener {
+    private class CdpCoverageSession(
+        private val logger: org.gradle.api.logging.Logger
+    ) : WebSocket.Listener {
         @Volatile
         var webSocket: WebSocket? = null
         private val buffer = StringBuilder()
-        private val takeCoverageFuture = CompletableFuture<String?>()
+        private val takeCoverageFuture = CompletableFuture<Map<*, *>?>()
 
         override fun onText(webSocket: WebSocket, data: CharSequence, last: Boolean): CompletionStage<*>? {
             synchronized(buffer) {
@@ -652,8 +828,14 @@ abstract class KJestExecTask : DefaultTask() {
                 if (last) {
                     val msg = buffer.toString()
                     buffer.setLength(0)
-                    if (msg.contains("\"id\":3") || msg.contains("\"id\": 3")) {
-                        takeCoverageFuture.complete(msg)
+                    val parsed = try {
+                        KJestJsonParser.parse(msg) as? Map<*, *>
+                    } catch (err: IllegalArgumentException) {
+                        logger.warn("Malformed CDP JSON message ignored: ${err.message}")
+                        null
+                    }
+                    if ((parsed?.get("id") as? Number)?.toInt() == 3) {
+                        takeCoverageFuture.complete(parsed)
                     }
                 }
             }
@@ -668,8 +850,10 @@ abstract class KJestExecTask : DefaultTask() {
         fun takePreciseCoverageArrayJson(): String? {
             val ws = webSocket ?: return null
             ws.sendText("""{"id":3,"method":"Profiler.takePreciseCoverage"}""", true).get(3, TimeUnit.SECONDS)
-            val responseJson = takeCoverageFuture.get(5, TimeUnit.SECONDS) ?: return null
-            return extractCdpResultArray(responseJson)
+            val response = takeCoverageFuture.get(5, TimeUnit.SECONDS) ?: return null
+            val resultObj = response["result"] as? Map<*, *> ?: return null
+            val scriptResults = resultObj["result"] as? List<*> ?: return null
+            return KJestJsonParser.stringify(scriptResults)
         }
 
         fun close() {
@@ -727,7 +911,6 @@ abstract class KJestExecTask : DefaultTask() {
         const val MODE_BROWSER: String = "BROWSER"
         const val DEFAULT_BOOTSTRAP_MAIN_CLASS: String = "com.nexustools.knode.jest.cli.KJestCliMainKt"
 
-        private val CDP_WS_URL_REGEX = Regex(""""webSocketDebuggerUrl"\s*:\s*"([^"]+)"""")
         private val UMD_REQUIRE_REGEX = Regex("""require\s*\(\s*['"](\./[^'"\r\n]+\.js)['"]\s*\)""")
         private val UMD_DEFINE_BLOCK_REGEX = Regex("""define\s*\(\s*\[([^\]]*)\]""")
         private val UMD_QUOTED_JS_REGEX = Regex("""['"](\./[^'"\r\n]+\.js)['"]""")
@@ -792,43 +975,58 @@ abstract class KJestExecTask : DefaultTask() {
             return String(buf, 0, total, Charsets.UTF_8)
         }
 
-        internal fun extractCdpResultArray(responseJson: String): String? {
-            // Response format: {"id":3,"result":{"result":[...]}}
-            val firstResult = responseJson.indexOf("\"result\"")
-            if (firstResult < 0) return null
-            val secondResult = responseJson.indexOf("\"result\"", firstResult + 8)
-            val searchFrom = if (secondResult >= 0) secondResult + 8 else firstResult + 8
-            val arrStart = responseJson.indexOf('[', searchFrom)
-            if (arrStart < 0) return null
-            var depth = 0
-            var inString = false
-            var escaped = false
-            for (i in arrStart until responseJson.length) {
-                val c = responseJson[i]
-                if (escaped) {
-                    escaped = false
-                    continue
-                }
-                if (inString) {
-                    if (c == '\\') {
-                        escaped = true
-                    } else if (c == '"') {
-                        inString = false
-                    }
-                    continue
-                }
-                when (c) {
-                    '"' -> inString = true
-                    '[' -> depth++
-                    ']' -> {
-                        depth--
-                        if (depth == 0) {
-                            return responseJson.substring(arrStart, i + 1)
-                        }
-                    }
+        internal fun deletePathNoFollow(path: Path) {
+            if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS) && !Files.isSymbolicLink(path)) {
+                return
+            }
+            val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            if (attrs.isSymbolicLink || attrs.isOther || !attrs.isDirectory) {
+                Files.deleteIfExists(path)
+                return
+            }
+            Files.list(path).use { children ->
+                val childList = children.toList()
+                for (child in childList) {
+                    deletePathNoFollow(child)
                 }
             }
-            return null
+            Files.deleteIfExists(path)
+        }
+
+        internal fun findIosSimulatorUdid(jsonText: String, requireBooted: Boolean): String? {
+            val root = try {
+                KJestJsonParser.parse(jsonText) as? Map<*, *>
+            } catch (_: IllegalArgumentException) {
+                null
+            } ?: return null
+            val devicesByRuntime = root["devices"] as? Map<*, *> ?: return null
+            val candidates = mutableListOf<Pair<String, String>>()
+            val runtimeEntries = devicesByRuntime.entries
+                .mapNotNull { (k, v) ->
+                    val runtimeKey = k?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val list = v as? List<*> ?: return@mapNotNull null
+                    runtimeKey to list
+                }
+                .sortedByDescending { it.first }
+            for ((runtimeKey, list) in runtimeEntries) {
+                val isIosRuntime = runtimeKey.contains("iOS", ignoreCase = true) &&
+                    !runtimeKey.contains("tvOS", ignoreCase = true) &&
+                    !runtimeKey.contains("watchOS", ignoreCase = true) &&
+                    !runtimeKey.contains("visionOS", ignoreCase = true)
+                if (!isIosRuntime) continue
+                for (rawDev in list) {
+                    val dev = rawDev as? Map<*, *> ?: continue
+                    val udid = dev["udid"]?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                    val isAvailable = dev["isAvailable"] as? Boolean ?: true
+                    if (!isAvailable) continue
+                    val state = dev["state"]?.toString().orEmpty()
+                    if (requireBooted && !state.equals("Booted", ignoreCase = true)) continue
+                    val devName = dev["name"]?.toString().orEmpty()
+                    candidates.add(devName to udid)
+                }
+            }
+            return candidates.firstOrNull { it.first.contains("iPhone", ignoreCase = true) }?.second
+                ?: candidates.firstOrNull()?.second
         }
     }
 }

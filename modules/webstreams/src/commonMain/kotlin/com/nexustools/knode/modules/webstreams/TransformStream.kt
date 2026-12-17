@@ -112,25 +112,27 @@ class TransformStream(
             eventLoop = eventLoop
         )
 
-        val startPromise = try {
-            transformer?.start { outChunk ->
-                internalReadable.enqueue(outChunk)
-            }
-        } catch (t: Throwable) {
-            internalReadable.error(t)
-            startResolvers.reject(t)
-            null
-        }
-        if (startPromise != null) {
-            startPromise.then(
-                onFulfilled = { startResolvers.resolve(Unit) },
-                onRejected = { err ->
-                    internalReadable.error(err)
-                    startResolvers.reject(err)
+        eventLoop.withCurrent {
+            val startPromise = try {
+                transformer?.start { outChunk ->
+                    internalReadable.enqueue(outChunk)
                 }
-            )
-        } else if (startResolvers.promise.state.name == "PENDING") {
-            startResolvers.resolve(Unit)
+            } catch (t: Throwable) {
+                internalReadable.error(t)
+                startResolvers.reject(t)
+                null
+            }
+            if (startPromise != null) {
+                startPromise.then(
+                    onFulfilled = { startResolvers.resolve(Unit) },
+                    onRejected = { err ->
+                        internalReadable.error(err)
+                        startResolvers.reject(err)
+                    }
+                )
+            } else if (startResolvers.promise.state.name == "PENDING") {
+                startResolvers.resolve(Unit)
+            }
         }
     }
 }

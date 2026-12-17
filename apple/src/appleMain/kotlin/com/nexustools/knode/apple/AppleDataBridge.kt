@@ -2,6 +2,7 @@
 
 package com.nexustools.knode.apple
 
+import com.nexustools.knode.runtime.KNodeInternalNativeSpi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.plus
 import kotlinx.cinterop.reinterpret
@@ -21,6 +22,7 @@ import platform.posix.memcpy
  * Pure Foundation / CoreFoundation / libdispatch binary buffer conversion helpers shared across
  * Apple targets and KNode Apple extensions.
  */
+@KNodeInternalNativeSpi
 object AppleDataBridge {
     /**
      * Copies [bytes] into a Foundation [NSData] buffer.

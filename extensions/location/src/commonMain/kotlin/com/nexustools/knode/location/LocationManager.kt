@@ -9,7 +9,7 @@ import com.nexustools.knode.runtime.KNodePlatformLock
  * overrides for tests.
  */
 class LocationManager(
-    initialProvider: LocationProvider = LocationProviderFactory.createDefaultProvider()
+    initialProvider: LocationProvider = createPlatformLocationProvider()
 ) {
     private data class WatchRegistration(
         val id: Int,
@@ -63,7 +63,7 @@ class LocationManager(
     }
 
     fun resetProvider() {
-        setProvider(LocationProviderFactory.createDefaultProvider())
+        setProvider(createPlatformLocationProvider())
     }
 
     fun setSyntheticPermission(status: LocationPermissionStatus?) {

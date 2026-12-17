@@ -1,6 +1,7 @@
 package com.nexustools.knode.codecs
 
 import com.nexustools.knode.buffer.KNodeBuffer
+import java.lang.reflect.AccessibleObject
 import java.lang.reflect.Array as JavaReflectArray
 import java.lang.reflect.Constructor
 import java.lang.reflect.Field
@@ -19,6 +20,16 @@ internal actual object BinaryObjectReflector {
         val primaryCtor: Constructor<*>?
     )
 
+    private fun ensureAccessible(
+        member: AccessibleObject,
+        modifiers: Int,
+        declaringClass: Class<*>
+    ) {
+        if (!Modifier.isPublic(modifiers) || !Modifier.isPublic(declaringClass.modifiers)) {
+            member.isAccessible = true
+        }
+    }
+
     actual fun extractObjectFields(instance: Any): Map<String, Any?>? {
         val jClass = instance::class.java
         if (jClass.isPrimitive || jClass == String::class.java || instance is Number || instance is Boolean) {
@@ -32,14 +43,12 @@ internal actual object BinaryObjectReflector {
             current = current.superclass
         }
         for (i in hierarchy.lastIndex downTo 0) {
-            for (field in hierarchy[i].declaredFields) {
+            val owner = hierarchy[i]
+            for (field in owner.declaredFields) {
                 if (Modifier.isStatic(field.modifiers) || Modifier.isTransient(field.modifiers)) continue
                 if (field.isSynthetic) continue
-                try {
-                    field.isAccessible = true
-                    fields[field.name] = field.get(instance)
-                } catch (_: Throwable) {
-                }
+                ensureAccessible(field, field.modifiers, owner)
+                fields[field.name] = field.get(instance)
             }
         }
         return if (fields.isEmpty()) null else fields
@@ -52,12 +61,12 @@ internal actual object BinaryObjectReflector {
         defaultValue: T?
     ): T? {
         val jClass = targetClass.java
+        if (jClass.isInterface || Modifier.isAbstract(jClass.modifiers)) {
+            return defaultValue
+        }
         val allCtors = jClass.declaredConstructors.toList()
         for (ctor in allCtors) {
-            try {
-                ctor.isAccessible = true
-            } catch (_: Throwable) {
-            }
+            ensureAccessible(ctor, ctor.modifiers, jClass)
         }
         val instanceFields = collectDeclarationFields(jClass)
 
@@ -73,13 +82,9 @@ internal actual object BinaryObjectReflector {
         for (ctor in regularCtors) {
             val params = ctor.parameters
             if (params.isEmpty()) {
-                try {
-                    val instance = ctor.newInstance() as T
-                    applyDeclaredFields(jClass, instance, fields)
-                    return instance
-                } catch (_: Throwable) {
-                    continue
-                }
+                val instance = ctor.newInstance() as T
+                applyDeclaredFields(jClass, instance, fields)
+                return instance
             }
             val paramNames = resolveParameterNames(ctor, ctor.parameterCount, instanceFields)
             val paramTypes = ctor.parameterTypes
@@ -101,10 +106,7 @@ internal actual object BinaryObjectReflector {
                 }
             }
             if (matched) {
-                try {
-                    return ctor.newInstance(*args) as T
-                } catch (_: Throwable) {
-                }
+                return ctor.newInstance(*args) as T
             }
         }
         return defaultValue
@@ -132,10 +134,7 @@ internal actual object BinaryObjectReflector {
         for (field in jClass.declaredFields) {
             if (Modifier.isStatic(field.modifiers) || Modifier.isTransient(field.modifiers)) continue
             if (field.isSynthetic) continue
-            try {
-                field.isAccessible = true
-            } catch (_: Throwable) {
-            }
+            ensureAccessible(field, field.modifiers, jClass)
             result.add(field)
         }
         return result
@@ -200,18 +199,12 @@ internal actual object BinaryObjectReflector {
             val annotations = params.getOrNull(i)?.annotations ?: emptyArray()
             val hasNotNull = annotations.any { it.annotationClass.java.simpleName == "NotNull" }
             val hasNullable = annotations.any { it.annotationClass.java.simpleName == "Nullable" }
-            if (raw == null) {
+            val converted = if (raw == null || raw.isNull) null else convertForJavaType(raw, gType, pType)
+            if (raw == null || (!raw.isNull && converted == null) || (raw.isNull && (pType.isPrimitive || (hasNotNull && !hasNullable)))) {
                 masks[i / 32] = masks[i / 32] or (1 shl (i % 32))
                 args[i] = defaultPlaceholderForType(pType)
-            } else if (raw.isNull) {
-                if (pType.isPrimitive || (hasNotNull && !hasNullable)) {
-                    masks[i / 32] = masks[i / 32] or (1 shl (i % 32))
-                    args[i] = defaultPlaceholderForType(pType)
-                } else {
-                    args[i] = null
-                }
             } else {
-                args[i] = convertForJavaType(raw, gType, pType)
+                args[i] = converted
             }
         }
 
@@ -220,11 +213,7 @@ internal actual object BinaryObjectReflector {
         }
         args[total - 1] = null
 
-        return try {
-            layout.defaultCtor.newInstance(*args) as T
-        } catch (_: Throwable) {
-            null
-        }
+        return layout.defaultCtor.newInstance(*args) as T
     }
 
     private fun resolveParameterNames(
@@ -272,11 +261,8 @@ internal actual object BinaryObjectReflector {
             for (field in current.declaredFields) {
                 if (Modifier.isStatic(field.modifiers) || Modifier.isFinal(field.modifiers)) continue
                 val bv = fields[field.name] ?: continue
-                try {
-                    field.isAccessible = true
-                    field.set(instance, convertForJavaType(bv, field.genericType, field.type))
-                } catch (_: Throwable) {
-                }
+                ensureAccessible(field, field.modifiers, current)
+                field.set(instance, convertForJavaType(bv, field.genericType, field.type))
             }
             current = current.superclass
         }

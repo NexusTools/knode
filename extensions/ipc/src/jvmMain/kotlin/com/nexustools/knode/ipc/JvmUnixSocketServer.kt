@@ -100,7 +100,7 @@ internal class JvmUnixSocketServer {
                 try {
                     while (!stopped && server.isOpen && selector.isOpen) {
                         try {
-                            selector.select(200L)
+                            selector.select()
                             val keys = selector.selectedKeys()
                             val iter = keys.iterator()
                             while (iter.hasNext()) {

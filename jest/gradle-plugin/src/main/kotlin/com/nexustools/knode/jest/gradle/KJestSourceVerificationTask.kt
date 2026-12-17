@@ -15,8 +15,10 @@ import java.io.File
 
 /**
  * Verifies that project test sources exclusively use `com.nexustools.knode.jest` (no `org.junit`
- * or `kotlin.test`), enforces legacy test-directory bans when configured, and detects skipped or
- * tautological test anti-patterns outside comments and string literals.
+ * or `kotlin.test`), enforces legacy test-directory bans when configured, detects skipped or
+ * tautological test anti-patterns, and checks `*Main`/`main` production sources for forbidden
+ * hygiene patterns (`runCatching`, empty `catch (_: ...)`, CAS spinlocks, `system()`/`popen()`)
+ * outside comments and string literals.
  */
 abstract class KJestSourceVerificationTask : DefaultTask() {
     @get:InputDirectory
@@ -34,7 +36,16 @@ abstract class KJestSourceVerificationTask : DefaultTask() {
     abstract val skipAntiCheatForProject: Property<Boolean>
 
     @get:Input
+    abstract val enforceMainSourceHygiene: Property<Boolean>
+
+    @get:Input
+    abstract val skipMainSourceHygieneForProject: Property<Boolean>
+
+    @get:Input
     abstract val allowSkipModifierSelfTests: Property<Boolean>
+
+    @get:Input
+    abstract val allowedSourceSetTreeSuffixes: ListProperty<String>
 
     @get:Input
     abstract val extraForbiddenPatterns: ListProperty<String>
@@ -44,10 +55,13 @@ abstract class KJestSourceVerificationTask : DefaultTask() {
     abstract val errorHeadline: Property<String>
 
     init {
-        allowLegacyTestSourceSets.convention(true)
+        allowLegacyTestSourceSets.convention(false)
         enforceAntiCheat.convention(true)
         skipAntiCheatForProject.convention(false)
+        enforceMainSourceHygiene.convention(true)
+        skipMainSourceHygieneForProject.convention(false)
         allowSkipModifierSelfTests.convention(false)
+        allowedSourceSetTreeSuffixes.convention(emptyList())
         extraForbiddenPatterns.convention(emptyList())
     }
 
@@ -56,9 +70,11 @@ abstract class KJestSourceVerificationTask : DefaultTask() {
         val srcRoot = srcRootDir.orNull?.asFile ?: return
         if (!srcRoot.isDirectory) return
 
-        val allowLegacy = allowLegacyTestSourceSets.getOrElse(true)
+        val allowLegacy = allowLegacyTestSourceSets.getOrElse(false)
         val checkAntiCheat = enforceAntiCheat.getOrElse(true) && !skipAntiCheatForProject.getOrElse(false)
+        val checkMainHygiene = enforceMainSourceHygiene.getOrElse(true) && !skipMainSourceHygieneForProject.getOrElse(false)
         val allowSkipSelfTests = allowSkipModifierSelfTests.getOrElse(false)
+        val extraSuffixes = allowedSourceSetTreeSuffixes.getOrElse(emptyList())
         val extraPatterns = extraForbiddenPatterns.getOrElse(emptyList()).filter { it.isNotBlank() }
 
         val violations = mutableListOf<String>()
@@ -69,9 +85,10 @@ abstract class KJestSourceVerificationTask : DefaultTask() {
 
         for (childDir in childDirs) {
             val dirName = childDir.name
-            val isCanonicalJest = isCanonicalJestSourceDirName(dirName)
-            val isLegacyTest = !isCanonicalJest && isLegacyTestSourceDirName(dirName)
-            if (!isCanonicalJest && !isLegacyTest) {
+            val isMainSource = isMainSourceDirName(dirName)
+            val isCanonicalJest = isCanonicalJestSourceDirName(dirName, extraSuffixes)
+            val isLegacyTest = !isCanonicalJest && isLegacyTestSourceDirName(dirName, extraSuffixes)
+            if (!isCanonicalJest && !isLegacyTest && !(checkMainHygiene && isMainSource)) {
                 continue
             }
 
@@ -80,10 +97,32 @@ abstract class KJestSourceVerificationTask : DefaultTask() {
                 .sortedBy { it.absolutePath }
                 .toList()
 
+            if (isMainSource && !isCanonicalJest && !isLegacyTest) {
+                for (file in ktFiles) {
+                    val cleaned = stripCommentsAndStrings(file.readText(Charsets.UTF_8))
+                    if (ANTI_CHEAT_RUN_CATCHING_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden runCatching usage in main source: ${file.absolutePath}")
+                    }
+                    if (MAIN_EMPTY_CATCH_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden empty catch (_: ...) block in main source: ${file.absolutePath}")
+                    }
+                    if (ANTI_CHEAT_BUSY_WAIT_CAS_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden busy-wait compareAndSet spinloop in main source: ${file.absolutePath}")
+                    }
+                    if (ANTI_CHEAT_POSIX_SYSTEM_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden platform.posix.system() call in main source: ${file.absolutePath}")
+                    }
+                    if (ANTI_CHEAT_POPEN_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden popen() call in main source: ${file.absolutePath}")
+                    }
+                }
+                continue
+            }
+
             if (isLegacyTest && !allowLegacy) {
                 for (file in ktFiles) {
                     violations.add(
-                        "Legacy test directory 'src/$dirName' forbidden; move to '*Jest' or '*JestElectricRunner': ${file.absolutePath}"
+                        "Legacy test directory 'src/$dirName' forbidden; move to '*Jest': ${file.absolutePath}"
                     )
                 }
                 continue
@@ -120,6 +159,21 @@ abstract class KJestSourceVerificationTask : DefaultTask() {
                     if (ANTI_CHEAT_TAUTOLOGY_REGEX.containsMatchIn(cleaned)) {
                         violations.add("Forbidden tautological expect() assertion in test source: ${file.absolutePath}")
                     }
+                    if (ANTI_CHEAT_RUN_CATCHING_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden runCatching usage in test source: ${file.absolutePath}")
+                    }
+                    if (ANTI_CHEAT_BUSY_WAIT_CAS_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden busy-wait compareAndSet spinloop in test source: ${file.absolutePath}")
+                    }
+                    if (ANTI_CHEAT_POSIX_SYSTEM_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden platform.posix.system() call in test source: ${file.absolutePath}")
+                    }
+                    if (ANTI_CHEAT_POPEN_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden popen() call in test source: ${file.absolutePath}")
+                    }
+                    if (ANTI_CHEAT_TYPEALIAS_REGEX.containsMatchIn(cleaned)) {
+                        violations.add("Forbidden typealias shim in test source: ${file.absolutePath}")
+                    }
                 }
             }
         }
@@ -139,114 +193,40 @@ abstract class KJestSourceVerificationTask : DefaultTask() {
         private val ANTI_CHEAT_TODO_REGEX = Regex("""\bTODO\s*\(""")
         private val ANTI_CHEAT_TAUTOLOGY_REGEX =
             Regex("""expect\s*\(\s*(?:true|false|0|1)\s*\)\s*\.\s*(?:toBe|toEqual)\s*\(\s*(?:true|false|0|1)\s*\)""")
+        private val ANTI_CHEAT_RUN_CATCHING_REGEX = Regex("""\brunCatching\s*[({]""")
+        private val ANTI_CHEAT_BUSY_WAIT_CAS_REGEX = Regex("""while\s*\(\s*!.*compareAndSet\b""")
+        private val ANTI_CHEAT_POSIX_SYSTEM_REGEX = Regex("""\bplatform\.posix\.system\s*\(""")
+        private val ANTI_CHEAT_POPEN_REGEX = Regex("""\bpopen\s*\(""")
+        private val ANTI_CHEAT_TYPEALIAS_REGEX = Regex("""(?m)^\s*(?:public|internal|private)?\s*typealias\s+""")
+        private val MAIN_EMPTY_CATCH_REGEX = Regex("""\bcatch\s*\(\s*_\s*:\s*[^)]+\)\s*\{\s*\}""")
 
-        internal fun isCanonicalJestSourceDirName(dirName: String): Boolean =
-            dirName == "jest" ||
-                dirName == "jestElectricRunner" ||
-                dirName.endsWith("Jest") ||
-                dirName.endsWith("JestElectricRunner")
+        internal fun isMainSourceDirName(dirName: String): Boolean =
+            dirName == "main" || dirName.endsWith("Main")
 
-        internal fun isLegacyTestSourceDirName(dirName: String): Boolean =
-            !isCanonicalJestSourceDirName(dirName) &&
-                (dirName == "test" || dirName.endsWith("Test"))
-
-        fun stripCommentsAndStrings(source: String): String {
-            val out = StringBuilder(source.length)
-            var i = 0
-            var blockDepth = 0
-            var inLineComment = false
-            var inString = false
-            var inTripleString = false
-            var inChar = false
-
-            while (i < source.length) {
-                val c = source[i]
-                val next = if (i + 1 < source.length) source[i + 1] else '\u0000'
-                val next2 = if (i + 2 < source.length) source[i + 2] else '\u0000'
-
-                when {
-                    inLineComment -> {
-                        if (c == '\n') {
-                            inLineComment = false
-                            out.append('\n')
-                        }
-                        i++
-                    }
-                    blockDepth > 0 -> {
-                        if (c == '/' && next == '*') {
-                            blockDepth++
-                            i += 2
-                        } else if (c == '*' && next == '/') {
-                            blockDepth--
-                            i += 2
-                        } else {
-                            if (c == '\n') out.append('\n')
-                            i++
-                        }
-                    }
-                    inTripleString -> {
-                        if (c == '"' && next == '"' && next2 == '"') {
-                            inTripleString = false
-                            out.append("\"\"")
-                            i += 3
-                        } else {
-                            if (c == '\n') out.append('\n')
-                            i++
-                        }
-                    }
-                    inString -> {
-                        if (c == '\\') {
-                            i += if (i + 1 < source.length) 2 else 1
-                        } else if (c == '"') {
-                            inString = false
-                            out.append('"')
-                            i++
-                        } else {
-                            if (c == '\n') out.append('\n')
-                            i++
-                        }
-                    }
-                    inChar -> {
-                        if (c == '\\') {
-                            i += if (i + 1 < source.length) 2 else 1
-                        } else if (c == '\'') {
-                            inChar = false
-                            out.append('\'')
-                            i++
-                        } else {
-                            i++
-                        }
-                    }
-                    c == '/' && next == '/' -> {
-                        inLineComment = true
-                        i += 2
-                    }
-                    c == '/' && next == '*' -> {
-                        blockDepth = 1
-                        i += 2
-                    }
-                    c == '"' && next == '"' && next2 == '"' -> {
-                        inTripleString = true
-                        out.append("\"\"")
-                        i += 3
-                    }
-                    c == '"' -> {
-                        inString = true
-                        out.append('"')
-                        i++
-                    }
-                    c == '\'' -> {
-                        inChar = true
-                        out.append('\'')
-                        i++
-                    }
-                    else -> {
-                        out.append(c)
-                        i++
-                    }
+        internal fun isCanonicalJestSourceDirName(
+            dirName: String,
+            extraSuffixes: List<String> = emptyList()
+        ): Boolean {
+            if (dirName == "jest" || dirName.endsWith("Jest")) return true
+            for (rawSuffix in extraSuffixes) {
+                val suffix = rawSuffix.trim()
+                if (suffix.isEmpty()) continue
+                val decapitalized = suffix.replaceFirstChar { it.lowercaseChar() }
+                if (dirName == decapitalized || dirName.endsWith(suffix)) {
+                    return true
                 }
             }
-            return out.toString()
+            return false
         }
+
+        internal fun isLegacyTestSourceDirName(
+            dirName: String,
+            extraSuffixes: List<String> = emptyList()
+        ): Boolean =
+            !isCanonicalJestSourceDirName(dirName, extraSuffixes) &&
+                (dirName == "test" || dirName.endsWith("Test"))
+
+        fun stripCommentsAndStrings(source: String): String =
+            KJestSourceLexer.stripCommentsAndStrings(source)
     }
 }

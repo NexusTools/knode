@@ -130,6 +130,17 @@ val kNodeLinkerSupportDeepSuite = jestSuite("KNodeLinkerSupportDeep") {
                 }.toThrow(GradleException::class)
                 expect(File(tmpDir, "win-bridge/forced_export_bridges.ll").readText())
                     .toContain("define dllexport void @\"big_win_entry\"()")
+
+                // Headless Windows system libs omit GUI libraries while supporting extra libs + multi-arch triples
+                expect(KNodeNativeLinkerSupport.WINDOWS_SYSTEM_LIBS).not.toContain("gdi32")
+                expect(KNodeNativeLinkerSupport.WINDOWS_SYSTEM_LIBS).not.toContain("user32")
+                expect(KNodeNativeLinkerSupport.WINDOWS_SYSTEM_LIBS).not.toContain("opengl32")
+                expect(KNodeNativeLinkerSupport.mergedWindowsSystemLibs(listOf("gdi32", "-luser32")))
+                    .toContain("gdi32")
+                expect(KNodeNativeLinkerSupport.llvmTripleForKonanTarget("mingwArm64"))
+                    .toBe("aarch64-pc-windows-gnu")
+                expect(KNodeNativeLinkerSupport.windowsLldMachineFlag("mingwX86"))
+                    .toBe("/machine:x86")
             } finally {
                 tmpDir.deleteRecursively()
             }
@@ -273,6 +284,33 @@ val kNodeLinkerSupportDeepSuite = jestSuite("KNodeLinkerSupportDeep") {
                         strip = false
                     )
                 }.toThrow(GradleException::class)
+                // COFF undefined symbol inspection & dead platform stub IR emission across Windows arches
+                val stubCoff = File(tmpDir, "stubtest.o").apply { writeBytes(buildCoffWithUndefinedAndDefined()) }
+                val (undefs, defs) = KNodeWindowsCoffObjectPartitioner().collectUndefinedAndDefinedSymbolsFromObject(stubCoff)
+                expect(undefs).toContain("missing_win_api")
+                expect(undefs).toContain("__imp_missing_imp_api")
+                expect(defs).toContain("defined_win_api")
+                val deadStubProps = Properties().apply { setProperty("targetSysRoot.mingw_arm64", "sysroot-arm64") }
+                File(depsDir, "sysroot-arm64").mkdirs()
+                val deadWork = File(tmpDir, "dead-work")
+                expect {
+                    KNodeNativeLinkerSupport.buildWindowsPlatformDeadIntrinsicStubObject(
+                        llvmHomeDir = llvmDir,
+                        dependenciesDir = depsDir,
+                        konanProps = deadStubProps,
+                        konanTarget = "mingwArm64",
+                        objectFiles = listOf(stubCoff),
+                        alreadyBuiltPlatformArchives = emptyList(),
+                        upstreamLibs = emptyList(),
+                        klibOpts = emptyList(),
+                        workDir = deadWork
+                    )
+                }.toThrow(GradleException::class)
+                val deadLl = File(deadWork, "dead_platform_stubs.ll").readText()
+                expect(deadLl).toContain("target triple = \"aarch64-pc-windows-gnu\"")
+                expect(deadLl).toContain("define hidden void @\"missing_win_api\"()")
+                expect(deadLl).toContain("@\"__imp_missing_imp_api\" = hidden global ptr @\"__knode_win_dead_stub\"")
+                expect(deadLl).not.toContain("defined_win_api")
             } finally {
                 tmpDir.deleteRecursively()
             }
@@ -408,6 +446,49 @@ private fun buildBigObjWeakCoff(): ByteArray {
     putLe32(out, symOff + 2 * 20, 0) // aux target slot 0
     writeBig(3, comdatDataOff, 2, 0, 2, 0)
     writeBig(4, winKfunOff, 1, 0x20, 2, 0)
+
+    strBytes.copyInto(out, strOff)
+    return out
+}
+
+private fun buildCoffWithUndefinedAndDefined(): ByteArray {
+    val strTab = ByteArrayOutputStream().apply { write(ByteArray(4)) }
+    fun addStr(s: String): Int {
+        val o = strTab.size()
+        strTab.write(s.toByteArray(Charsets.UTF_8))
+        strTab.write(0)
+        return o
+    }
+    val defOff = addStr("defined_win_api")
+    val undefOff = addStr("missing_win_api")
+    val impOff = addStr("__imp_missing_imp_api")
+    val strBytes = strTab.toByteArray()
+    putLe32(strBytes, 0, strBytes.size)
+
+    // Standard COFF: 1 section (.text), 3 symbols (18B each)
+    val secOff = 20
+    val symOff = secOff + 40
+    val strOff = symOff + 3 * 18
+    val out = ByteArray(strOff + strBytes.size)
+
+    putLe16(out, 0, KNodeWindowsCoffObjectPartitioner.IMAGE_FILE_MACHINE_ARM64)
+    putLe16(out, 2, 1) // 1 section
+    putLe32(out, 8, symOff)
+    putLe32(out, 12, 3)
+
+    ".text".toByteArray(Charsets.US_ASCII).copyInto(out, secOff)
+    putLe32(out, secOff + 36, 0x60000020)
+
+    fun writeSym(slot: Int, nameOff: Int, sec: Int, type: Int) {
+        val o = symOff + slot * 18
+        putLe32(out, o + 4, nameOff)
+        putLe16(out, o + 12, sec)
+        putLe16(out, o + 14, type)
+        out[o + 16] = 2.toByte() // IMAGE_SYM_CLASS_EXTERNAL
+    }
+    writeSym(0, defOff, 1, 0x20)
+    writeSym(1, undefOff, 0, 0x20)
+    writeSym(2, impOff, 0, 0)
 
     strBytes.copyInto(out, strOff)
     return out

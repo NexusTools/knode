@@ -7,6 +7,7 @@ import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.runtime.KNodeMemoryUsage
 import com.nexustools.knode.runtime.KNodeProcessBackend
+import com.nexustools.knode.runtime.KNodeSignalSupport
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.convert
@@ -195,22 +196,8 @@ open class PosixProcessBackend : KNodeProcessBackend {
         return true
     }
 
-    private fun parseSignal(signal: String): Int {
-        val norm = signal.trim().uppercase()
-        return when (norm) {
-            "", "0" -> 0
-            "SIGHUP", "1" -> SIGHUP
-            "SIGINT", "2" -> SIGINT
-            "SIGQUIT", "3" -> SIGQUIT
-            "SIGABRT", "6" -> SIGABRT
-            "SIGKILL", "9" -> SIGKILL
-            "SIGTERM", "15" -> SIGTERM
-            "SIGUSR1", "10" -> SIGUSR1
-            "SIGUSR2", "12" -> SIGUSR2
-            else -> norm.toIntOrNull()
-                ?: throw KNodeException("Unknown POSIX signal: '$signal'", code = "ERR_UNKNOWN_SIGNAL")
-        }
-    }
+    private fun parseSignal(signal: String): Int =
+        KNodeSignalSupport.parsePosixSignalNumber(signal, darwin = false)
 
     private fun readProcExePath(): String {
         val buf = ByteArray(4096)

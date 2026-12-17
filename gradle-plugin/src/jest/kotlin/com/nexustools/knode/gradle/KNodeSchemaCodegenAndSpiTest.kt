@@ -7,6 +7,7 @@ import com.nexustools.knode.gradle.spi.KNodeSchemaColorTypeAdapter
 import com.nexustools.knode.gradle.spi.KNodeSchemaExtensionContributor
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
+import org.gradle.api.GradleException
 import org.gradle.api.internal.project.ProjectInternal
 import org.gradle.testfixtures.ProjectBuilder
 import java.io.File
@@ -215,6 +216,15 @@ val kNodeSchemaCodegenAndSpiSuite = jestSuite("KNodeSchemaCodegenAndSpi") {
                     "build/generated/knode/schema/commonMain/kotlin/com/example/cfg/ThemeModelSchemaDescriptor.kt"
                 )
                 expect(generatedDescriptor.isFile).toBe(true)
+
+                val brokenRoot = File(tempRoot, "brokenSrc").apply { mkdirs() }
+                File(brokenRoot, "Broken.kt").writeText("@SchemaData\nclass Broken(")
+                expect {
+                    KNodeSchemaCodegenEngine.generateSchemaSourcesToMap(
+                        sourceDirectories = listOf(brokenRoot),
+                        registrarPackageName = "com.example.broken"
+                    )
+                }.toThrow(GradleException::class)
             } finally {
                 tempRoot.deleteRecursively()
             }

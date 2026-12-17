@@ -18,7 +18,7 @@ class WebOsModule : KNodeOsModule {
     override val eol: String = "\n"
     override val devNull: String = "/dev/null"
 
-    override fun arch(): String = "wasm32"
+    override fun arch(): String = WebPlatformBridge.currentArch()
 
     override fun platform(): String = "browser"
 

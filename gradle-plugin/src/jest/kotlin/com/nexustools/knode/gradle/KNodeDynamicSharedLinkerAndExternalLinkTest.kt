@@ -34,7 +34,8 @@ internal abstract class FakeExternalExecLinkTask : KNodeExternalExecutableLinkTa
             destDir: File,
             overrideOutputFile: File?,
             extraRpaths: List<String>,
-            stageSharedLibraries: Boolean
+            stageSharedLibraries: Boolean,
+            extraWindowsSystemLibs: List<String>
         ) {
             capturedSourceLinkTaskPath = linkTask.path
             capturedTarget = targetName
@@ -216,8 +217,8 @@ val kNodeDynamicSharedLinkerAndExternalLinkSuite = jestSuite("KNodeDynamicShared
                     manifestFile = manifest,
                     overrideOutputFile = File(tmpDir, "Contents/MacOS/daemon")
                 )
-                expect(builtMacArgs).toContain("@executable_path/../Frameworks")
-                expect(builtMacArgs).toContain("@loader_path")
+                expect(builtMacArgs).toContain("-rpath @executable_path/../Frameworks")
+                expect(builtMacArgs).toContain("-rpath @loader_path")
                 expect(builtMacArgs).not.toContain("-Xbinary=enableReleaseBinaryCache=true")
             } finally {
                 tmpDir.deleteRecursively()

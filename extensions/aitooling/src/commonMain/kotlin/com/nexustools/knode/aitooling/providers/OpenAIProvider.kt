@@ -8,6 +8,7 @@ import com.nexustools.knode.codecs.BinaryObjectCodec
 import com.nexustools.knode.codecs.BinaryValue
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.model.KNodeFetchRequestInit
+import kotlinx.coroutines.CancellationException
 
 /**
  * Direct completion provider for OpenAI (`/v1/chat/completions`) and compatible endpoints.
@@ -21,8 +22,17 @@ open class OpenAIProvider(
 ) : BaseAIProvider(customPricing) {
     override val providerId: String = "openai"
 
-    protected val resolvedApiKey: String = apiKey.ifBlank { "dummy-key-for-local" }
-    val baseUrl: String = (baseUrl ?: "https://api.openai.com/v1").trim().trimEnd('/')
+    protected val resolvedApiKey: String = apiKey.trim()
+    val baseUrl: String = (baseUrl?.takeIf { it.isNotBlank() } ?: DEFAULT_OPENAI_BASE_URL).trim().trimEnd('/')
+
+    init {
+        if ((this.baseUrl == DEFAULT_OPENAI_BASE_URL || this.baseUrl == DEFAULT_GROK_BASE_URL) && resolvedApiKey.isBlank()) {
+            throw KNodeException(
+                message = "API key is required for ${this.baseUrl}.",
+                code = "ERR_MISSING_API_KEY"
+            )
+        }
+    }
 
     override suspend fun prompt(
         history: List<ChatHistoryItem>,
@@ -45,15 +55,18 @@ open class OpenAIProvider(
         }
 
         val endpoint = "$baseUrl/chat/completions"
+        val headers = linkedMapOf(
+            "Content-Type" to "application/json",
+            "Accept" to "application/json"
+        )
+        if (resolvedApiKey.isNotBlank()) {
+            headers["Authorization"] = "Bearer $resolvedApiKey"
+        }
         val response = fetchModule.fetch(
             endpoint,
             KNodeFetchRequestInit(
                 method = "POST",
-                headers = mapOf(
-                    "Content-Type" to "application/json",
-                    "Accept" to "application/json",
-                    "Authorization" to "Bearer $resolvedApiKey"
-                ),
+                headers = headers,
                 body = KNodeBuffer.from(BinaryObjectCodec.valueToJson(BinaryValue.ofObject(payloadFields)))
             )
         ).await()
@@ -103,15 +116,18 @@ open class OpenAIProvider(
         }
 
         val endpoint = "$baseUrl/chat/completions"
+        val headers = linkedMapOf(
+            "Content-Type" to "application/json",
+            "Accept" to "text/event-stream"
+        )
+        if (resolvedApiKey.isNotBlank()) {
+            headers["Authorization"] = "Bearer $resolvedApiKey"
+        }
         val response = fetchModule.fetch(
             endpoint,
             KNodeFetchRequestInit(
                 method = "POST",
-                headers = mapOf(
-                    "Content-Type" to "application/json",
-                    "Accept" to "text/event-stream",
-                    "Authorization" to "Bearer $resolvedApiKey"
-                ),
+                headers = headers,
                 body = KNodeBuffer.from(BinaryObjectCodec.valueToJson(BinaryValue.ofObject(payloadFields)))
             )
         ).await()
@@ -138,6 +154,7 @@ open class OpenAIProvider(
             val parsed = try {
                 OpenAiWire.parseSseJson(dataStr)
             } catch (err: Throwable) {
+                if (err is CancellationException) throw err
                 throw KNodeException("Malformed OpenAI SSE JSON line: ${err.message}", err, "ERR_SSE_PARSE")
             }
             if (parsed.errorMessage != null) {
@@ -160,5 +177,10 @@ open class OpenAIProvider(
             outputTokens = outputTokens,
             costUSD = usage.totalCostUSD
         )
+    }
+
+    internal companion object {
+        const val DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
+        const val DEFAULT_GROK_BASE_URL = "https://api.x.ai/v1"
     }
 }

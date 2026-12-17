@@ -1,5 +1,6 @@
 package com.nexustools.knode.modules.diagnosticschannel
 
+import com.nexustools.knode.api.KNodeDiagnosticsChannel
 import com.nexustools.knode.api.KNodeTracingChannel
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.promise.KNodePromise
@@ -11,11 +12,11 @@ import com.nexustools.knode.promise.KNodePromise
 class TracingChannel internal constructor(
     val name: String
 ) : KNodeTracingChannel {
-    val start: Channel = KNodeDiagnosticsChannelApi.channel("tracing:$name:start")
-    val end: Channel = KNodeDiagnosticsChannelApi.channel("tracing:$name:end")
-    val asyncStart: Channel = KNodeDiagnosticsChannelApi.channel("tracing:$name:asyncStart")
-    val asyncEnd: Channel = KNodeDiagnosticsChannelApi.channel("tracing:$name:asyncEnd")
-    val error: Channel = KNodeDiagnosticsChannelApi.channel("tracing:$name:error")
+    val start: KNodeDiagnosticsChannel = KNodeDiagnosticsChannelApi.channel("tracing:$name:start")
+    val end: KNodeDiagnosticsChannel = KNodeDiagnosticsChannelApi.channel("tracing:$name:end")
+    val asyncStart: KNodeDiagnosticsChannel = KNodeDiagnosticsChannelApi.channel("tracing:$name:asyncStart")
+    val asyncEnd: KNodeDiagnosticsChannel = KNodeDiagnosticsChannelApi.channel("tracing:$name:asyncEnd")
+    val error: KNodeDiagnosticsChannel = KNodeDiagnosticsChannelApi.channel("tracing:$name:error")
 
     override val hasSubscribers: Boolean
         get() = start.hasSubscribers ||

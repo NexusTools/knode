@@ -1,5 +1,6 @@
 package com.nexustools.knode.websockets.common
 
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 
@@ -266,6 +267,16 @@ val wsHandshakeAndDeflateSuite: JestSuiteNode = jestSuite("WsHandshakeAndDeflate
                 WsHandshakeValidator.validateServerResponse(101, mapOf("Upgrade" to "websocket", "Connection" to "Upgrade", "Sec-WebSocket-Accept" to customInfo.expectedAccept, "Sec-WebSocket-Extensions" to "permessage-deflate; server_max_window_bits=7"), customInfo)
             }.toThrow("window_bits")
             expect(WsHandshakeValidator.isValidClientKey("AAAA")).toBe(false)
+        }
+
+        it("generates CSPRNG randomBytes of requested lengths and rejects negative sizes") {
+            val a = WsCryptoHelper.randomBytes(16)
+            val b = WsCryptoHelper.randomBytes(16)
+            expect(a.length).toBe(16)
+            expect(b.length).toBe(16)
+            expect(a.toByteArray().contentEquals(b.toByteArray())).toBe(false)
+            expect(WsCryptoHelper.randomBytes(0).length).toBe(0)
+            expect { WsCryptoHelper.randomBytes(-1) }.toThrow()
         }
     }
 }

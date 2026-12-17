@@ -1,0 +1,233 @@
+package = com.nexustools.knode.modules.childprocess.posixspawn
+---
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#include <spawn.h>
+#include <string.h>
+#endif
+
+static void knode_write_all_errno(int fd, int err) {
+    const unsigned char *buf = (const unsigned char *)&err;
+    size_t off = 0;
+    while (off < sizeof(err)) {
+        ssize_t n = write(fd, buf + off, sizeof(err) - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        off += (size_t)n;
+    }
+}
+
+static int knode_read_errno_pipe(int fd, int *out_errno) {
+    unsigned char buf[sizeof(int)];
+    size_t off = 0;
+    while (off < sizeof(buf)) {
+        ssize_t n = read(fd, buf + off, sizeof(buf) - off);
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    if (off == sizeof(int)) {
+        int val = 0;
+        unsigned char *dst = (unsigned char *)&val;
+        for (size_t i = 0; i < sizeof(int); i++) dst[i] = buf[i];
+        *out_errno = val;
+        return 1;
+    }
+    return 0;
+}
+
+static int knode_fork_exec_child(
+    const char *exec_path,
+    char *const argv[],
+    char *const envp[],
+    int use_envp,
+    const char *cwd,
+    int detached,
+    int stdin_read_fd, int stdin_write_fd,
+    int stdout_read_fd, int stdout_write_fd,
+    int stderr_read_fd, int stderr_write_fd,
+    int ipc_parent_fd, int ipc_child_fd, int has_ipc,
+    int err_read_fd, int err_write_fd,
+    int *out_errno
+) {
+#if defined(__APPLE__)
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    int rc = posix_spawn_file_actions_init(&fa);
+    if (rc != 0) {
+        *out_errno = rc;
+        return -1;
+    }
+    rc = posix_spawnattr_init(&attr);
+    if (rc != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        *out_errno = rc;
+        return -1;
+    }
+
+    int max_keep_fd = has_ipc ? 3 : 2;
+    rc = (stdin_read_fd == STDIN_FILENO)
+        ? posix_spawn_file_actions_addinherit_np(&fa, STDIN_FILENO)
+        : posix_spawn_file_actions_adddup2(&fa, stdin_read_fd, STDIN_FILENO);
+    if (rc == 0) {
+        rc = (stdout_write_fd == STDOUT_FILENO)
+            ? posix_spawn_file_actions_addinherit_np(&fa, STDOUT_FILENO)
+            : posix_spawn_file_actions_adddup2(&fa, stdout_write_fd, STDOUT_FILENO);
+    }
+    if (rc == 0) {
+        rc = (stderr_write_fd == STDERR_FILENO)
+            ? posix_spawn_file_actions_addinherit_np(&fa, STDERR_FILENO)
+            : posix_spawn_file_actions_adddup2(&fa, stderr_write_fd, STDERR_FILENO);
+    }
+    if (rc == 0 && has_ipc) {
+        rc = (ipc_child_fd == 3)
+            ? posix_spawn_file_actions_addinherit_np(&fa, 3)
+            : posix_spawn_file_actions_adddup2(&fa, ipc_child_fd, 3);
+    }
+
+    int close_fds[] = {
+        stdin_write_fd,
+        stdout_read_fd,
+        stderr_read_fd,
+        err_read_fd,
+        err_write_fd,
+        stdin_read_fd,
+        stdout_write_fd,
+        stderr_write_fd,
+        has_ipc ? ipc_parent_fd : -1,
+        has_ipc ? ipc_child_fd : -1
+    };
+    for (size_t i = 0; rc == 0 && i < sizeof(close_fds) / sizeof(close_fds[0]); i++) {
+        int fd = close_fds[i];
+        if (fd <= max_keep_fd) continue;
+        int duplicate = 0;
+        for (size_t j = 0; j < i; j++) {
+            if (close_fds[j] == fd) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (!duplicate) {
+            rc = posix_spawn_file_actions_addclose(&fa, fd);
+        }
+    }
+
+    if (rc == 0 && cwd != NULL && cwd[0] != '\0') {
+#if defined(__MAC_OS_X_VERSION_MIN_REQUIRED) && __MAC_OS_X_VERSION_MIN_REQUIRED >= 260000
+        rc = posix_spawn_file_actions_addchdir(&fa, cwd);
+#else
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        rc = posix_spawn_file_actions_addchdir_np(&fa, cwd);
+#pragma clang diagnostic pop
+#endif
+    }
+    if (rc == 0 && detached) {
+        rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);
+    }
+    if (rc != 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        posix_spawnattr_destroy(&attr);
+        *out_errno = rc;
+        return -1;
+    }
+
+    pid_t pid = 0;
+    char *const *spawn_envp = use_envp ? envp : *_NSGetEnviron();
+    int spawn_rc = (exec_path != NULL && strchr(exec_path, '/') != NULL)
+        ? posix_spawn(&pid, exec_path, &fa, &attr, argv, spawn_envp)
+        : posix_spawnp(&pid, exec_path, &fa, &attr, argv, spawn_envp);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+
+    close(stdin_read_fd);
+    close(stdout_write_fd);
+    close(stderr_write_fd);
+    close(err_write_fd);
+    close(err_read_fd);
+    if (has_ipc) {
+        close(ipc_child_fd);
+    }
+
+    if (spawn_rc != 0) {
+        *out_errno = spawn_rc;
+        return -2;
+    }
+    return (int)pid;
+#else
+    pid_t pid = fork();
+    if (pid < 0) {
+        *out_errno = errno;
+        return -1;
+    }
+    if (pid == 0) {
+        if (stdin_write_fd > 2) close(stdin_write_fd);
+        if (stdout_read_fd > 2) close(stdout_read_fd);
+        if (stderr_read_fd > 2) close(stderr_read_fd);
+        if (err_read_fd > 2) close(err_read_fd);
+        if (has_ipc && ipc_parent_fd > 2) {
+            close(ipc_parent_fd);
+        }
+
+        if (stdin_read_fd != STDIN_FILENO) dup2(stdin_read_fd, STDIN_FILENO);
+        if (stdout_write_fd != STDOUT_FILENO) dup2(stdout_write_fd, STDOUT_FILENO);
+        if (stderr_write_fd != STDERR_FILENO) dup2(stderr_write_fd, STDERR_FILENO);
+        if (stdin_read_fd > STDERR_FILENO) close(stdin_read_fd);
+        if (stdout_write_fd > STDERR_FILENO) close(stdout_write_fd);
+        if (stderr_write_fd > STDERR_FILENO) close(stderr_write_fd);
+
+        if (has_ipc) {
+            if (ipc_child_fd != 3) {
+                dup2(ipc_child_fd, 3);
+                close(ipc_child_fd);
+            } else {
+                fcntl(3, F_SETFD, 0);
+            }
+        }
+        if (detached) {
+            setsid();
+        }
+        if (cwd != NULL && chdir(cwd) != 0) {
+            knode_write_all_errno(err_write_fd, errno);
+            _exit(127);
+        }
+        if (use_envp) {
+            execve(exec_path, argv, envp);
+        } else {
+            execvp(exec_path, argv);
+        }
+        knode_write_all_errno(err_write_fd, errno);
+        _exit(127);
+    }
+
+    close(stdin_read_fd);
+    close(stdout_write_fd);
+    close(stderr_write_fd);
+    close(err_write_fd);
+    if (has_ipc) {
+        close(ipc_child_fd);
+    }
+
+    int child_err = 0;
+    int got_err = knode_read_errno_pipe(err_read_fd, &child_err);
+    close(err_read_fd);
+    if (got_err == 1) {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        *out_errno = child_err;
+        return -2;
+    }
+    return (int)pid;
+#endif
+}

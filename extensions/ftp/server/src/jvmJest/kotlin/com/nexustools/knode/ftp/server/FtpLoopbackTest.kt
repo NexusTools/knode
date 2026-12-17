@@ -8,6 +8,7 @@ import com.nexustools.knode.ftp.common.FtpDataChannelMode
 import com.nexustools.knode.ftp.common.FtpException
 import com.nexustools.knode.ftp.common.FtpFileType
 import com.nexustools.knode.ftp.common.FtpSecurityMode
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop

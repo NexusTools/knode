@@ -18,195 +18,161 @@ import kotlin.js.JsAny
  * 1:1 lazy wrapper over Node.js `node:dns` and `node:dns.promises`.
  */
 class NodeJsDnsModule : KNodeDnsModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:dns")
-    }
+    private var cached: NodeDnsExternal? = null
+    private var cachedPromises: NodeDnsPromisesExternal? = null
 
-    private val rawPromises: JsAny by lazy {
-        NodeJsModuleBridge.getProp(rawModule, "promises")
-            ?: NodeJsModuleBridge.requireBuiltin("node:dns/promises")
-    }
+    private inline fun raw(): NodeDnsExternal =
+        cached ?: loadNodeBuiltin<NodeDnsExternal>("node:dns").also { cached = it }
+
+    private inline fun promises(): NodeDnsPromisesExternal =
+        cachedPromises ?: (raw().promises ?: loadNodeBuiltin<NodeDnsPromisesExternal>("node:dns/promises"))
+            .also { cachedPromises = it }
 
     override fun lookup(hostname: String, options: KNodeDnsLookupOptions): KNodePromise<List<KNodeDnsLookupAddress>> {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "family", NodeJsModuleBridge.fromInt(options.family))
-        NodeJsModuleBridge.setProp(opts, "hints", NodeJsModuleBridge.fromInt(options.hints))
-        NodeJsModuleBridge.setProp(opts, "all", NodeJsModuleBridge.fromBoolean(options.all))
-        NodeJsModuleBridge.setProp(opts, "verbatim", NodeJsModuleBridge.fromBoolean(options.verbatim))
-        val p = NodeJsModuleBridge.call2(rawPromises, "lookup", NodeJsModuleBridge.fromString(hostname), opts)!!
-        return NodeJsModuleBridge.promiseToKNode(p) { raw ->
-            if (raw == null || NodeJsModuleBridge.isNullOrUndefined(raw)) {
+        val opts = newJsObjectAs<NodeDnsLookupOptionsExternal>().apply {
+            family = options.family
+            hints = options.hints
+            all = options.all
+            verbatim = options.verbatim
+        }
+        return jsPromiseToKNode(promises().lookup(hostname, opts)) { rawRes ->
+            if (rawRes == null || jsIsNullOrUndefined(rawRes)) {
                 emptyList()
-            } else if (NodeJsModuleBridge.isArray(raw)) {
-                val len = NodeJsModuleBridge.arrayLength(raw)
-                List(len) { i -> mapLookupAddr(NodeJsModuleBridge.arrayGet(raw, i)!!) }
+            } else if (jsIsArray(rawRes)) {
+                val len = jsArrayLength(rawRes)
+                List(len) { i -> mapLookupAddr(castJsAny(jsArrayGet(rawRes, i)!!)) }
             } else {
-                listOf(mapLookupAddr(raw))
+                listOf(mapLookupAddr(castJsAny(rawRes)))
             }
         }
     }
 
-    override fun lookupService(address: String, port: Int): KNodePromise<KNodeDnsServiceInfo> {
-        val p = NodeJsModuleBridge.call2(
-            rawPromises,
-            "lookupService",
-            NodeJsModuleBridge.fromString(address),
-            NodeJsModuleBridge.fromInt(port)
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { raw ->
-            val obj = raw!!
+    override fun lookupService(address: String, port: Int): KNodePromise<KNodeDnsServiceInfo> =
+        jsPromiseToKNode(promises().lookupService(address, port)) { rawRes ->
+            val obj = castJsAny<NodeDnsServiceInfoExternal>(rawRes!!)
             KNodeDnsServiceInfo(
-                hostname = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(obj, "hostname")) ?: "",
-                service = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(obj, "service")) ?: ""
+                hostname = obj.hostname ?: "",
+                service = obj.service ?: ""
             )
         }
-    }
 
-    override fun resolve(hostname: String, rrtype: String): KNodePromise<List<Any>> {
-        val p = NodeJsModuleBridge.call2(
-            rawPromises,
-            "resolve",
-            NodeJsModuleBridge.fromString(hostname),
-            NodeJsModuleBridge.fromString(rrtype)
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { raw ->
-            if (raw == null || NodeJsModuleBridge.isNullOrUndefined(raw)) {
+    override fun resolve(hostname: String, rrtype: String): KNodePromise<List<Any>> =
+        jsPromiseToKNode(promises().resolve(hostname, rrtype)) { rawRes ->
+            if (rawRes == null || jsIsNullOrUndefined(rawRes)) {
                 emptyList()
-            } else if (NodeJsModuleBridge.isArray(raw)) {
-                val len = NodeJsModuleBridge.arrayLength(raw)
+            } else if (jsIsArray(rawRes)) {
+                val len = jsArrayLength(rawRes)
                 List<Any>(len) { i ->
-                    val item = NodeJsModuleBridge.arrayGet(raw, i)
-                    if (item != null && NodeJsModuleBridge.typeOf(item) == "string") {
-                        NodeJsModuleBridge.asString(item) ?: ""
+                    val item = jsArrayGet(rawRes, i)
+                    if (item != null && jsTypeOf(item) == "string") {
+                        jsAsString(item) ?: ""
                     } else {
                         item ?: ""
                     }
                 }
             } else {
-                listOf(raw)
+                listOf(rawRes)
             }
         }
+
+    override fun resolve4(hostname: String, ttl: Boolean): KNodePromise<List<KNodeDnsRecordWithTtl>> {
+        val opts = newJsObjectAs<NodeDnsTtlOptionsExternal>().apply { this.ttl = ttl }
+        return mapAddressWithTtl(promises().resolve4(hostname, opts))
     }
 
-    override fun resolve4(hostname: String, ttl: Boolean): KNodePromise<List<KNodeDnsRecordWithTtl>> =
-        resolveAddressWithTtl("resolve4", hostname, ttl)
+    override fun resolve6(hostname: String, ttl: Boolean): KNodePromise<List<KNodeDnsRecordWithTtl>> {
+        val opts = newJsObjectAs<NodeDnsTtlOptionsExternal>().apply { this.ttl = ttl }
+        return mapAddressWithTtl(promises().resolve6(hostname, opts))
+    }
 
-    override fun resolve6(hostname: String, ttl: Boolean): KNodePromise<List<KNodeDnsRecordWithTtl>> =
-        resolveAddressWithTtl("resolve6", hostname, ttl)
-
-    override fun resolveMx(hostname: String): KNodePromise<List<KNodeDnsMxRecord>> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "resolveMx", NodeJsModuleBridge.fromString(hostname))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { raw ->
-            val arr = raw ?: return@promiseToKNode emptyList()
-            val len = NodeJsModuleBridge.arrayLength(arr)
+    override fun resolveMx(hostname: String): KNodePromise<List<KNodeDnsMxRecord>> =
+        jsPromiseToKNode(promises().resolveMx(hostname)) { rawRes ->
+            val arr = rawRes ?: return@jsPromiseToKNode emptyList()
+            val len = jsArrayLength(arr)
             List(len) { i ->
-                val item = NodeJsModuleBridge.arrayGet(arr, i)!!
+                val item = castJsAny<NodeDnsMxRecordExternal>(jsArrayGet(arr, i)!!)
                 KNodeDnsMxRecord(
-                    exchange = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(item, "exchange")) ?: "",
-                    priority = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(item, "priority")) ?: 0
+                    exchange = item.exchange ?: "",
+                    priority = jsAsInt(item.priority) ?: 0
                 )
             }
         }
-    }
 
-    override fun resolveTxt(hostname: String): KNodePromise<List<List<String>>> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "resolveTxt", NodeJsModuleBridge.fromString(hostname))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { raw ->
-            val arr = raw ?: return@promiseToKNode emptyList()
-            val len = NodeJsModuleBridge.arrayLength(arr)
-            List(len) { i ->
-                NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.arrayGet(arr, i))
-            }
+    override fun resolveTxt(hostname: String): KNodePromise<List<List<String>>> =
+        jsPromiseToKNode(promises().resolveTxt(hostname)) { rawRes ->
+            val arr = rawRes ?: return@jsPromiseToKNode emptyList()
+            val len = jsArrayLength(arr)
+            List(len) { i -> NodeJsHelpers.toKotlinStringList(jsArrayGet(arr, i)) }
         }
-    }
 
-    override fun resolveSrv(hostname: String): KNodePromise<List<KNodeDnsSrvRecord>> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "resolveSrv", NodeJsModuleBridge.fromString(hostname))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { raw ->
-            val arr = raw ?: return@promiseToKNode emptyList()
-            val len = NodeJsModuleBridge.arrayLength(arr)
+    override fun resolveSrv(hostname: String): KNodePromise<List<KNodeDnsSrvRecord>> =
+        jsPromiseToKNode(promises().resolveSrv(hostname)) { rawRes ->
+            val arr = rawRes ?: return@jsPromiseToKNode emptyList()
+            val len = jsArrayLength(arr)
             List(len) { i ->
-                val item = NodeJsModuleBridge.arrayGet(arr, i)!!
+                val item = castJsAny<NodeDnsSrvRecordExternal>(jsArrayGet(arr, i)!!)
                 KNodeDnsSrvRecord(
-                    name = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(item, "name")) ?: "",
-                    port = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(item, "port")) ?: 0,
-                    priority = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(item, "priority")) ?: 0,
-                    weight = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(item, "weight")) ?: 0
+                    name = item.name ?: "",
+                    port = jsAsInt(item.port) ?: 0,
+                    priority = jsAsInt(item.priority) ?: 0,
+                    weight = jsAsInt(item.weight) ?: 0
                 )
             }
         }
-    }
 
-    override fun resolveCname(hostname: String): KNodePromise<List<String>> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "resolveCname", NodeJsModuleBridge.fromString(hostname))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.toKotlinStringList(it) }
-    }
+    override fun resolveCname(hostname: String): KNodePromise<List<String>> =
+        jsPromiseToKNode(promises().resolveCname(hostname)) { NodeJsHelpers.toKotlinStringList(it) }
 
-    override fun resolveNs(hostname: String): KNodePromise<List<String>> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "resolveNs", NodeJsModuleBridge.fromString(hostname))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.toKotlinStringList(it) }
-    }
+    override fun resolveNs(hostname: String): KNodePromise<List<String>> =
+        jsPromiseToKNode(promises().resolveNs(hostname)) { NodeJsHelpers.toKotlinStringList(it) }
 
-    override fun resolvePtr(hostname: String): KNodePromise<List<String>> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "resolvePtr", NodeJsModuleBridge.fromString(hostname))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.toKotlinStringList(it) }
-    }
+    override fun resolvePtr(hostname: String): KNodePromise<List<String>> =
+        jsPromiseToKNode(promises().resolvePtr(hostname)) { NodeJsHelpers.toKotlinStringList(it) }
 
-    override fun resolveSoa(hostname: String): KNodePromise<KNodeDnsSoaRecord> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "resolveSoa", NodeJsModuleBridge.fromString(hostname))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { raw ->
-            val obj = raw!!
+    override fun resolveSoa(hostname: String): KNodePromise<KNodeDnsSoaRecord> =
+        jsPromiseToKNode(promises().resolveSoa(hostname)) { rawRes ->
+            val obj = castJsAny<NodeDnsSoaRecordExternal>(rawRes!!)
             KNodeDnsSoaRecord(
-                nsname = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(obj, "nsname")) ?: "",
-                hostmaster = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(obj, "hostmaster")) ?: "",
-                serial = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(obj, "serial"))?.toLong() ?: 0L,
-                refresh = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(obj, "refresh")) ?: 0,
-                retry = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(obj, "retry")) ?: 0,
-                expire = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(obj, "expire")) ?: 0,
-                minttl = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(obj, "minttl")) ?: 0
+                nsname = obj.nsname ?: "",
+                hostmaster = obj.hostmaster ?: "",
+                serial = jsAsDouble(obj.serial)?.toLong() ?: 0L,
+                refresh = jsAsInt(obj.refresh) ?: 0,
+                retry = jsAsInt(obj.retry) ?: 0,
+                expire = jsAsInt(obj.expire) ?: 0,
+                minttl = jsAsInt(obj.minttl) ?: 0
             )
         }
-    }
 
-    override fun reverse(ip: String): KNodePromise<List<String>> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "reverse", NodeJsModuleBridge.fromString(ip))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.toKotlinStringList(it) }
-    }
+    override fun reverse(ip: String): KNodePromise<List<String>> =
+        jsPromiseToKNode(promises().reverse(ip)) { NodeJsHelpers.toKotlinStringList(it) }
 
     override fun getServers(): List<String> =
-        NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.call0(rawModule, "getServers"))
+        NodeJsHelpers.toKotlinStringList(raw().getServers())
 
     override fun setServers(servers: List<String>) {
-        NodeJsModuleBridge.call1(rawModule, "setServers", NodeJsHelpers.toJsStringArray(servers))
+        mapNodeError { raw().setServers(NodeJsHelpers.toJsStringArray(servers)) }
     }
 
-    private fun resolveAddressWithTtl(
-        method: String,
-        hostname: String,
-        ttl: Boolean
-    ): KNodePromise<List<KNodeDnsRecordWithTtl>> {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "ttl", NodeJsModuleBridge.fromBoolean(ttl))
-        val p = NodeJsModuleBridge.call2(rawPromises, method, NodeJsModuleBridge.fromString(hostname), opts)!!
-        return NodeJsModuleBridge.promiseToKNode(p) { raw ->
-            val arr = raw ?: return@promiseToKNode emptyList()
-            val len = NodeJsModuleBridge.arrayLength(arr)
+    private fun mapAddressWithTtl(rawPromise: JsAny): KNodePromise<List<KNodeDnsRecordWithTtl>> =
+        jsPromiseToKNode(rawPromise) { rawRes ->
+            val arr = rawRes ?: return@jsPromiseToKNode emptyList()
+            val len = jsArrayLength(arr)
             List(len) { i ->
-                val item = NodeJsModuleBridge.arrayGet(arr, i)!!
-                if (NodeJsModuleBridge.typeOf(item) == "string") {
-                    KNodeDnsRecordWithTtl(address = NodeJsModuleBridge.asString(item) ?: "", ttl = null)
+                val item = jsArrayGet(arr, i)!!
+                if (jsTypeOf(item) == "string") {
+                    KNodeDnsRecordWithTtl(address = jsAsString(item) ?: "", ttl = null)
                 } else {
+                    val rec = castJsAny<NodeDnsRecordWithTtlExternal>(item)
                     KNodeDnsRecordWithTtl(
-                        address = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(item, "address")) ?: "",
-                        ttl = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(item, "ttl"))
+                        address = rec.address ?: "",
+                        ttl = jsAsInt(rec.ttl)
                     )
                 }
             }
         }
-    }
 
-    private fun mapLookupAddr(obj: JsAny): KNodeDnsLookupAddress = KNodeDnsLookupAddress(
-        address = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(obj, "address")) ?: "",
-        family = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(obj, "family")) ?: 4
+    private fun mapLookupAddr(obj: NodeDnsLookupAddressExternal): KNodeDnsLookupAddress = KNodeDnsLookupAddress(
+        address = obj.address ?: "",
+        family = jsAsInt(obj.family) ?: 4
     )
 }

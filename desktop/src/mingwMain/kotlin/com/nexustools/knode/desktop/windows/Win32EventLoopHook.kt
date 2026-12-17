@@ -4,29 +4,23 @@ package com.nexustools.knode.desktop.windows
 
 import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.system.loop.KNodeSystemEventLoopDriver
-import kotlinx.cinterop.CFunction
-import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.UIntVar
 import kotlinx.cinterop.ULongVar
 import kotlinx.cinterop.alloc
-import kotlinx.cinterop.allocArray
-import kotlinx.cinterop.get
-import kotlinx.cinterop.invoke
+import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
-import kotlinx.cinterop.reinterpret
-import kotlinx.cinterop.set
 import kotlinx.cinterop.value
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import platform.posix.WSAGetLastError
+import platform.posix.WSAPoll
+import platform.posix.WSAPOLLFD
 import platform.windows.CloseHandle
 import platform.windows.CreateIoCompletionPort
 import platform.windows.CreateWaitableTimerW
 import platform.windows.FILETIME
 import platform.windows.GetLastError
-import platform.windows.GetModuleHandleW
-import platform.windows.GetProcAddress
 import platform.windows.GetQueuedCompletionStatus
 import platform.windows.GetSystemTimeAsFileTime
 import platform.windows.HANDLE
@@ -34,7 +28,6 @@ import platform.windows.INFINITE
 import platform.windows.INVALID_HANDLE_VALUE
 import platform.windows.LARGE_INTEGER
 import platform.windows.LPOVERLAPPEDVar
-import platform.windows.LoadLibraryW
 import platform.windows.PostQueuedCompletionStatus
 import platform.windows.QueryPerformanceCounter
 import platform.windows.QueryPerformanceFrequency
@@ -63,19 +56,14 @@ open class Win32EventLoopHook(
         }
     }
 
-    val iocpHandle: HANDLE = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null, 0uL, 1u)
+    private val iocpHandle: HANDLE = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null, 0uL, 1u)
         ?: throw Win32ErrorTranslator.toSystemException("CreateIoCompletionPort")
 
-    val waitableTimerHandle: HANDLE = CreateWaitableTimerW(null, 0, null)
+    private val waitableTimerHandle: HANDLE = CreateWaitableTimerW(null, 0, null)
         ?: run {
             CloseHandle(iocpHandle)
             throw Win32ErrorTranslator.toSystemException("CreateWaitableTimerW")
         }
-
-    private val wsaPollFn: CPointer<CFunction<(CPointer<ULongVar>, UInt, Int) -> Int>>? by lazy {
-        val ws2 = GetModuleHandleW("ws2_32.dll") ?: LoadLibraryW("ws2_32.dll")
-        ws2?.let { GetProcAddress(it, "WSAPoll") }?.reinterpret()
-    }
 
     val isClosed: Boolean
         get() = lock.withLock { closedFlag }
@@ -149,20 +137,17 @@ open class Win32EventLoopHook(
     }
 
     fun pollSocketReady(socketHandle: ULong, events: Int, timeoutMs: Int): Int {
-        val poll = wsaPollFn
-            ?: throw Win32ErrorTranslator.toSystemException("WSAPoll", 127u)
         return memScoped {
-            // WSAPOLLFD on 64-bit Windows is 16 bytes:
-            // slot[0] = SOCKET fd (8B), slot[1] = short events (bits 0..15) | short revents (bits 16..31)
-            val pollFd = allocArray<ULongVar>(2)
-            pollFd[0] = socketHandle
-            pollFd[1] = (events.toLong() and 0xFFFFL).toULong()
-            val rc = poll(pollFd, 1u, timeoutMs)
+            val pollFd = alloc<WSAPOLLFD>()
+            pollFd.fd = socketHandle.convert()
+            pollFd.events = events.toShort()
+            pollFd.revents = 0
+            val rc = WSAPoll(pollFd.ptr, 1u, timeoutMs)
             if (rc < 0) {
                 val wsaErr = WSAGetLastError()
                 throw Win32ErrorTranslator.toSystemException("WSAPoll", wsaErr.toUInt())
             }
-            if (rc == 0) 0 else ((pollFd[1] shr 16) and 0xFFFFuL).toInt()
+            if (rc == 0) 0 else pollFd.revents.toInt() and 0xFFFF
         }
     }
 

@@ -1,7 +1,7 @@
 package com.nexustools.knode.webrtc
 
 /**
- * Parsed RFC 5389 / RFC 8445 STUN message.
+ * Parsed RFC 5389 / RFC 5766 / RFC 8445 STUN/TURN message.
  */
 data class StunMessage(
     val messageType: Int,
@@ -9,6 +9,14 @@ data class StunMessage(
     val username: String? = null,
     val xorMappedAddress: StunXorAddress? = null,
     val mappedAddress: StunXorAddress? = null,
+    val xorRelayedAddress: StunXorAddress? = null,
+    val xorPeerAddress: StunXorAddress? = null,
+    val xorPeerAddresses: List<StunXorAddress> = emptyList(),
+    val realm: String? = null,
+    val nonce: String? = null,
+    val lifetimeSeconds: Long? = null,
+    val requestedTransport: Int? = null,
+    val data: ByteArray? = null,
     val priority: Long? = null,
     val useCandidate: Boolean = false,
     val iceControlling: ULong? = null,
@@ -21,6 +29,7 @@ data class StunMessage(
     val fingerprintValid: Boolean? = null
 ) {
     val isRequest: Boolean get() = (messageType and 0x0110) == 0x0000
+    val isIndication: Boolean get() = (messageType and 0x0110) == 0x0010
     val isSuccessResponse: Boolean get() = (messageType and 0x0110) == 0x0100
     val isErrorResponse: Boolean get() = (messageType and 0x0110) == 0x0110
 
@@ -32,6 +41,14 @@ data class StunMessage(
             username == other.username &&
             xorMappedAddress == other.xorMappedAddress &&
             mappedAddress == other.mappedAddress &&
+            xorRelayedAddress == other.xorRelayedAddress &&
+            xorPeerAddress == other.xorPeerAddress &&
+            xorPeerAddresses == other.xorPeerAddresses &&
+            realm == other.realm &&
+            nonce == other.nonce &&
+            lifetimeSeconds == other.lifetimeSeconds &&
+            requestedTransport == other.requestedTransport &&
+            ((data == null && other.data == null) || (data != null && other.data != null && data.contentEquals(other.data))) &&
             priority == other.priority &&
             useCandidate == other.useCandidate &&
             iceControlling == other.iceControlling &&
@@ -49,6 +66,8 @@ data class StunMessage(
         result = 31 * result + transactionId.contentHashCode()
         result = 31 * result + (username?.hashCode() ?: 0)
         result = 31 * result + (xorMappedAddress?.hashCode() ?: 0)
+        result = 31 * result + (xorRelayedAddress?.hashCode() ?: 0)
+        result = 31 * result + (data?.contentHashCode() ?: 0)
         return result
     }
 }

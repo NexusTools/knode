@@ -155,7 +155,7 @@ class WebProcessBackend : KNodeProcessBackend {
     override val pid: Int = 1
     override val ppid: Int = 0
     override val platform: String = "browser"
-    override val arch: String = "wasm32"
+    override val arch: String = WebPlatformBridge.currentArch()
     override val argv: List<String> = emptyList()
     override val execPath: String = WebPlatformBridge.locationHostname() ?: ""
     override val execArgv: List<String> = emptyList()

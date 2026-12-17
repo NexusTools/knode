@@ -80,6 +80,27 @@ val kNodeNativeSharedLibraryCatalogSuite = jestSuite("KNodeNativeSharedLibraryCa
                     "linuxX64"
                 )?.stem
             ).toBe("knode-ext-audio-core")
+
+            val moduleCinterops = listOf(
+                "com.nexustools.knode.modules:fs-cinterop-fsevents" to "knode-mod-fs",
+                "com.nexustools.knode.modules:os-cinterop-appleos" to "knode-mod-os",
+                "com.nexustools.knode.modules:os-cinterop-linuxos" to "knode-mod-os",
+                "com.nexustools.knode.modules:os-cinterop-win32os" to "knode-mod-os",
+                "com.nexustools.knode.modules:tls-cinterop-applenw" to "knode-mod-tls",
+                "com.nexustools.knode.modules:tty-cinterop-posixtty" to "knode-mod-tty",
+                "com.nexustools.knode.modules:zlib-cinterop-applecompression" to "knode-mod-zlib",
+                "com.nexustools.knode.modules:child-process-cinterop-posixspawn" to "knode-mod-child-process"
+            )
+            for (target in listOf("macosArm64", "linuxArm64", "mingwX64")) {
+                for ((uniqueName, expectedStem) in moduleCinterops) {
+                    expect(
+                        catalog.classifyKlibGroup(
+                            KNodeKlibManifestInfo(File("$expectedStem-cinterop.klib"), uniqueName),
+                            target
+                        )?.stem
+                    ).toBe(expectedStem)
+                }
+            }
         }
 
         it("formats Windows DLLs without lib prefix alongside Linux .so and macOS .dylib") {

@@ -7,7 +7,9 @@ import com.nexustools.knode.exception.KNodeAssertionError
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
+import com.nexustools.knode.model.KNodeAsyncHookCallbacks
 import com.nexustools.knode.model.KNodeDgramSocketType
+import com.nexustools.knode.model.KNodeWorkerOptions
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
 import com.nexustools.knode.runtime.KNodeProcess
@@ -145,6 +147,12 @@ val knodeWebRuntimeSuite = jestSuite("KNodeWebRuntime") {
             }.toThrow(KNodeUnsupportedCapabilityException::class)
             expect {
                 KNodeProcess.exit(0)
+            }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect {
+                KNode.asyncHooks.createHook(KNodeAsyncHookCallbacks())
+            }.toThrow(KNodeUnsupportedCapabilityException::class)
+            expect {
+                KNode.workerThreads.createWorker("worker.js", KNodeWorkerOptions(workerData = "init"))
             }.toThrow(KNodeUnsupportedCapabilityException::class)
         }
 

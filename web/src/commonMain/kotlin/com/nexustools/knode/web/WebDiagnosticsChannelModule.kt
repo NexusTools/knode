@@ -64,12 +64,13 @@ object WebDiagnosticsChannelModule : KNodeDiagnosticsChannelModule {
             return try {
                 val result = fn()
                 context["result"] = result
-                end.publish(context)
                 result
             } catch (t: Throwable) {
                 context["error"] = t
                 error.publish(context)
                 throw t
+            } finally {
+                end.publish(context)
             }
         }
 
@@ -84,22 +85,23 @@ object WebDiagnosticsChannelModule : KNodeDiagnosticsChannelModule {
             } catch (t: Throwable) {
                 context["error"] = t
                 error.publish(context)
+                end.publish(context)
                 throw t
             }
             end.publish(context)
-            return promise.then(
+            return promise.thenCompose(
                 onFulfilled = { result ->
-                    asyncStart.publish(context)
                     context["result"] = result
+                    asyncStart.publish(context)
                     asyncEnd.publish(context)
-                    result
+                    KNodePromise.resolve(result)
                 },
                 onRejected = { err ->
-                    asyncStart.publish(context)
                     context["error"] = err
+                    asyncStart.publish(context)
                     error.publish(context)
                     asyncEnd.publish(context)
-                    throw err
+                    KNodePromise.reject(err)
                 }
             )
         }

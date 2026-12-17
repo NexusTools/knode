@@ -2,8 +2,6 @@
 
 package com.nexustools.knode.nodejs
 
-import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 import com.nexustools.knode.api.KNodeStreamModule
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.io.KNodeDisposable
@@ -11,71 +9,70 @@ import com.nexustools.knode.io.KNodeDuplex
 import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeTransform
 import com.nexustools.knode.io.KNodeWritable
-import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeStreamOptions
 import com.nexustools.knode.promise.KNodePromise
+import kotlin.js.ExperimentalWasmJsInterop
 
 /**
  * 1:1 lazy wrapper over Node.js `node:stream`.
  */
 class NodeJsStreamModule : KNodeStreamModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:stream")
-    }
+    private var cached: NodeStreamModuleExternal? = null
+
+    private inline fun raw(): NodeStreamModuleExternal =
+        cached ?: loadNodeBuiltin<NodeStreamModuleExternal>("node:stream").also { cached = it }
 
     override fun readableFromBytes(bytes: ByteArray, options: KNodeStreamOptions): KNodeReadable =
         readableFromBuffer(KNodeBuffer.wrap(bytes), options)
 
     override fun readableFromBuffer(buffer: KNodeBuffer, options: KNodeStreamOptions): KNodeReadable {
-        val readableCtor = NodeJsModuleBridge.getProp(rawModule, "Readable")!!
-        val chunks = NodeJsModuleBridge.newArray()
+        val chunks = newJsArray()
         if (buffer.length > 0) {
-            NodeJsModuleBridge.arrayPush(chunks, NodeJsModuleBridge.toUint8Array(buffer))
+            jsArrayPush(chunks, kBufferToJsView(buffer))
         }
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "objectMode", NodeJsModuleBridge.fromBoolean(options.objectMode))
-        val rawStream = NodeJsModuleBridge.call2(readableCtor, "from", chunks, opts)!!
-        return NodeJsReadableAdapter(rawStream)
+        val opts = newJsObjectAs<NodeStreamOptionsExternal>().apply {
+            objectMode = options.objectMode
+        }
+        return NodeJsReadableAdapter(raw().Readable.from(chunks, opts))
     }
 
     override fun createMemoryWritable(
         options: KNodeStreamOptions,
         onCommit: ((KNodeBuffer) -> KNodePromise<Unit>)?
     ): KNodeWritable {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "highWaterMark", NodeJsModuleBridge.fromInt(options.highWaterMark))
-        NodeJsModuleBridge.setProp(opts, "autoDestroy", NodeJsModuleBridge.fromBoolean(options.autoDestroy))
-        NodeJsModuleBridge.setProp(opts, "emitClose", NodeJsModuleBridge.fromBoolean(options.emitClose))
-        val simpleWrite = NodeJsModuleBridge.fn3 { chunk, _, callback ->
-            val buf = NodeJsHelpers.toKNodeBufferAny(chunk)
-            if (onCommit == null) {
-                invokeNodeCallback(callback, null)
-            } else {
-                try {
-                    onCommit(buf).then(
-                        onFulfilled = { invokeNodeCallback(callback, null) },
-                        onRejected = { err -> invokeNodeCallback(callback, NodeJsModuleBridge.toJsError(err)) }
-                    )
-                } catch (t: Throwable) {
-                    invokeNodeCallback(callback, NodeJsModuleBridge.toJsError(t))
+        val opts = newJsObjectAs<NodeStreamOptionsExternal>().apply {
+            highWaterMark = options.highWaterMark
+            autoDestroy = options.autoDestroy
+            emitClose = options.emitClose
+            write = jsFn3 { chunk, _, callback ->
+                val buf = NodeJsHelpers.toKNodeBufferAny(chunk)
+                if (onCommit == null) {
+                    callback?.let { jsCallFn0(it) }
+                } else {
+                    try {
+                        onCommit(buf).then(
+                            onFulfilled = { callback?.let { jsCallFn0(it) } },
+                            onRejected = { err -> callback?.let { jsCallFn1(it, toJsError(err)) } }
+                        )
+                    } catch (t: Throwable) {
+                        callback?.let { jsCallFn1(it, toJsError(t)) }
+                    }
                 }
             }
         }
-        NodeJsModuleBridge.setProp(opts, "write", simpleWrite)
-        val rawStream = NodeJsModuleBridge.construct1(rawModule, "Writable", opts)
-        return NodeJsWritableAdapter(rawStream)
+        return NodeJsWritableAdapter(castJsAny(jsConstruct1(raw().Writable, opts)))
     }
 
     override fun nullSink(options: KNodeStreamOptions): KNodeWritable =
         createMemoryWritable(options, onCommit = null)
 
     override fun createPassThrough(options: KNodeStreamOptions): KNodeDuplex {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "highWaterMark", NodeJsModuleBridge.fromInt(options.highWaterMark))
-        NodeJsModuleBridge.setProp(opts, "autoDestroy", NodeJsModuleBridge.fromBoolean(options.autoDestroy))
-        NodeJsModuleBridge.setProp(opts, "emitClose", NodeJsModuleBridge.fromBoolean(options.emitClose))
-        val raw = NodeJsModuleBridge.construct1(rawModule, "PassThrough", opts)
-        return NodeJsDuplexAdapter(raw)
+        val opts = newJsObjectAs<NodeStreamOptionsExternal>().apply {
+            highWaterMark = options.highWaterMark
+            autoDestroy = options.autoDestroy
+            emitClose = options.emitClose
+        }
+        return NodeJsDuplexAdapter(castJsAny(jsConstruct1(raw().PassThrough, opts)))
     }
 
     override fun pipeline(
@@ -87,16 +84,16 @@ class NodeJsStreamModule : KNodeStreamModule {
             destination is NodeJsNativeStreamOwner &&
             transforms.all { it is NodeJsNativeStreamOwner }
         if (allNative) {
-            val args = NodeJsModuleBridge.newArray()
-            NodeJsModuleBridge.arrayPush(args, (source as NodeJsNativeStreamOwner).rawStream)
+            val args = newJsArray()
+            jsArrayPush(args, (source as NodeJsNativeStreamOwner).rawStream)
             for (t in transforms) {
-                NodeJsModuleBridge.arrayPush(args, (t as NodeJsNativeStreamOwner).rawStream)
+                jsArrayPush(args, (t as NodeJsNativeStreamOwner).rawStream)
             }
-            NodeJsModuleBridge.arrayPush(args, (destination as NodeJsNativeStreamOwner).rawStream)
-            return NodeJsModuleBridge.callbackPromise(
+            jsArrayPush(args, (destination as NodeJsNativeStreamOwner).rawStream)
+            return jsCallbackPromise(
                 invoke = { cb ->
-                    NodeJsModuleBridge.arrayPush(args, cb)
-                    NodeJsModuleBridge.callApply(rawModule, "pipeline", args)
+                    jsArrayPush(args, cb)
+                    jsCallMethodApply(raw(), "pipeline", args)
                 },
                 mapper = { Unit }
             )
@@ -113,10 +110,8 @@ class NodeJsStreamModule : KNodeStreamModule {
 
     override fun finished(stream: KNodeDisposable): KNodePromise<Unit> {
         if (stream is NodeJsNativeStreamOwner) {
-            return NodeJsModuleBridge.callbackPromise(
-                invoke = { cb ->
-                    NodeJsModuleBridge.call2(rawModule, "finished", stream.rawStream, cb)
-                },
+            return jsCallbackPromise(
+                invoke = { cb -> raw().finished(stream.rawStream, cb) },
                 mapper = { Unit }
             )
         }
@@ -156,16 +151,5 @@ class NodeJsStreamModule : KNodeStreamModule {
             else -> return KNodePromise.resolve(Unit)
         }
         return resolvers.promise
-    }
-
-    private fun invokeNodeCallback(callback: JsAny?, arg: JsAny?) {
-        if (callback == null) return
-        val wrapper = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(wrapper, "fn", callback)
-        if (arg == null) {
-            NodeJsModuleBridge.call0(wrapper, "fn")
-        } else {
-            NodeJsModuleBridge.call1(wrapper, "fn", arg)
-        }
     }
 }

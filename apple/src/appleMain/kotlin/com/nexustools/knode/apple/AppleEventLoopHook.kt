@@ -2,6 +2,7 @@
 
 package com.nexustools.knode.apple
 
+import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.system.loop.KNodeSystemEventLoopDriver
 import kotlinx.cinterop.CFunction
@@ -17,7 +18,6 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import platform.Foundation.NSDate
 import platform.Foundation.timeIntervalSince1970
-import platform.darwin.DISPATCH_SOURCE_TYPE_DATA_ADD
 import platform.darwin.DISPATCH_SOURCE_TYPE_TIMER
 import platform.darwin.DISPATCH_TIME_NOW
 import platform.darwin.NSEC_PER_MSEC
@@ -26,7 +26,6 @@ import platform.darwin.dispatch_queue_t
 import platform.darwin.dispatch_resume
 import platform.darwin.dispatch_source_cancel
 import platform.darwin.dispatch_source_create
-import platform.darwin.dispatch_source_merge_data
 import platform.darwin.dispatch_source_set_event_handler
 import platform.darwin.dispatch_source_set_timer
 import platform.darwin.dispatch_source_t
@@ -45,12 +44,6 @@ open class AppleEventLoopHook(
 ) : KNodeSystemEventLoopDriver(defaultDispatcher = defaultDispatcher) {
     private val gcdLock = KNodePlatformLock()
     private val dispatchQueue: dispatch_queue_t = dispatch_queue_create(queueLabel, null)
-    private val wakeSource: dispatch_source_t = dispatch_source_create(
-        DISPATCH_SOURCE_TYPE_DATA_ADD,
-        0uL,
-        0uL,
-        dispatchQueue
-    )
     private val activeTimers = LinkedHashSet<dispatch_source_t>()
     private var closedFlag: Boolean = false
 
@@ -78,14 +71,6 @@ open class AppleEventLoopHook(
         }
         timebaseNumer = numer
         timebaseDenom = denom
-
-        val source = wakeSource
-        if (source != null) {
-            dispatch_source_set_event_handler(source) {
-                super.wakeUp()
-            }
-            dispatch_resume(source)
-        }
     }
 
     override fun currentTimeMillis(): Long =
@@ -106,14 +91,32 @@ open class AppleEventLoopHook(
     }
 
     override fun wakeUp() {
-        val source = gcdLock.withLock { if (closedFlag) null else wakeSource }
-        if (source != null) {
-            dispatch_source_merge_data(source, 1uL)
-        }
         super.wakeUp()
     }
 
-    fun scheduleDispatchTimer(delayMs: Long, action: () -> Unit): dispatch_source_t {
+    fun scheduleTimer(delayMs: Long, action: () -> Unit): KNodeDisposable? {
+        val timer = scheduleDispatchTimer(delayMs, action) ?: return null
+        return object : KNodeDisposable {
+            private var disposed = false
+            override val isDisposed: Boolean
+                get() = gcdLock.withLock { disposed }
+
+            override fun dispose() {
+                val shouldCancel = gcdLock.withLock {
+                    if (disposed) false
+                    else {
+                        disposed = true
+                        true
+                    }
+                }
+                if (shouldCancel) {
+                    cancelDispatchTimer(timer)
+                }
+            }
+        }
+    }
+
+    private fun scheduleDispatchTimer(delayMs: Long, action: () -> Unit): dispatch_source_t {
         if (gcdLock.withLock { closedFlag }) return null
         val timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0uL, 0uL, dispatchQueue)
             ?: return null
@@ -150,7 +153,7 @@ open class AppleEventLoopHook(
         return timer
     }
 
-    fun cancelDispatchTimer(timer: dispatch_source_t) {
+    private fun cancelDispatchTimer(timer: dispatch_source_t) {
         if (timer == null) return
         gcdLock.withLock { activeTimers.remove(timer) }
         dispatch_source_cancel(timer)
@@ -170,6 +173,5 @@ open class AppleEventLoopHook(
         for (timer in timers) {
             dispatch_source_cancel(timer)
         }
-        wakeSource?.let { dispatch_source_cancel(it) }
     }
 }

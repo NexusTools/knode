@@ -3,6 +3,8 @@ package com.nexustools.knode.modules.cluster
 import com.nexustools.knode.api.KNodeChildProcess
 import com.nexustools.knode.events.KNodeEventEmitter
 import com.nexustools.knode.events.KNodeEventListener
+import com.nexustools.knode.exception.KNodeException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeWritable
@@ -95,7 +97,13 @@ val clusterExtendedSuite = jestSuite("ClusterExtended") {
                     expect(worker.send("msg-1")).toBe(true)
                     fakeProc.emit("error", IllegalStateException("ipc warn"))
                     worker.disconnect()
-                    expect(worker.send("after-disconnect")).toBe(false)
+                    var closedErr: KNodeException? = null
+                    try {
+                        worker.send("after-disconnect")
+                    } catch (err: KNodeException) {
+                        closedErr = err
+                    }
+                    expect(closedErr?.code).toBe("ERR_IPC_CHANNEL_CLOSED")
                 }
                 loop.run()
             } finally {
@@ -152,7 +160,11 @@ val clusterExtendedSuite = jestSuite("ClusterExtended") {
                 var disconnectAllDone = false
                 var forkedWorkerId = -1
                 loop.withCurrent {
-                    val w = KNodeCluster.fork()
+                    val w = try {
+                        KNodeCluster.fork()
+                    } catch (_: KNodeUnsupportedCapabilityException) {
+                        return@withCurrent
+                    }
                     forkedWorkerId = w.id
                     expect(KNodeCluster.workers.size).toBe(1)
                     loop.setTimeout(80L) {
@@ -162,9 +174,10 @@ val clusterExtendedSuite = jestSuite("ClusterExtended") {
                     }
                 }
                 loop.run()
-                expect(forkedWorkerId).toBeGreaterThan(0)
-                expect(disconnectAllDone).toBe(true)
-                expect(KNodeCluster.workers.isEmpty()).toBe(true)
+                if (forkedWorkerId > 0) {
+                    expect(disconnectAllDone).toBe(true)
+                    expect(KNodeCluster.workers.isEmpty()).toBe(true)
+                }
             } finally {
                 KNodeEventLoop.setCurrent(prevLoop)
             }

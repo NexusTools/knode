@@ -33,7 +33,7 @@ internal class WebUsbProvider : UsbProvider, UsbNativeChooserProvider {
 
     override suspend fun scanDevices(filters: List<UsbDeviceFilter>): List<UsbDeviceInfo> {
         if (!isSupported) {
-            throw UsbException(UsbException.NOT_SUPPORTED_ERROR, "WebUSB (navigator.usb) is unavailable.")
+            throw UsbUnsupportedException("WebUSB (navigator.usb) is unavailable.")
         }
         val json = encodeFiltersJson(filters)
         val encoded = suspendCancellableCoroutine<String> { cont ->
@@ -47,6 +47,9 @@ internal class WebUsbProvider : UsbProvider, UsbNativeChooserProvider {
     }
 
     override suspend fun open(deviceId: String): UsbDeviceInfo {
+        if (!isSupported) {
+            throw UsbUnsupportedException("WebUSB (navigator.usb) is unavailable.")
+        }
         val encoded = suspendCancellableCoroutine<String> { cont ->
             WebUsbInterop.open(
                 deviceId = deviceId,
@@ -291,3 +294,5 @@ internal class WebUsbProvider : UsbProvider, UsbNativeChooserProvider {
         return out
     }
 }
+
+internal actual fun createPlatformUsbProvider(): UsbProvider = WebUsbProvider()

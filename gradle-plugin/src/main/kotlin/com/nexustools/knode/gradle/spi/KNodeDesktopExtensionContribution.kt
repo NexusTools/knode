@@ -8,5 +8,6 @@ import java.io.File
 open class KNodeDesktopExtensionContribution(
     val extraSharedLibraries: List<File> = emptyList(),
     val runtimeEnvVars: Map<String, String> = emptyMap(),
-    val infoPlistEntries: Map<String, Any> = emptyMap()
+    val infoPlistEntries: Map<String, Any> = emptyMap(),
+    val windowsSystemLibs: List<String> = emptyList()
 )

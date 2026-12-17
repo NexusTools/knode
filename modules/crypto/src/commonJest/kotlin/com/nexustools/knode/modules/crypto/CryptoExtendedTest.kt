@@ -254,6 +254,50 @@ val cryptoExtendedSuite = jestSuite("CryptoExtended") {
             expect(captureKNodeCode { gcmEnc.update(KNodeBuffer.from("x")) }).toBe("ERR_CRYPTO_INVALID_STATE")
             expect(captureKNodeCode { gcmEnc.final() }).toBe("ERR_CRYPTO_INVALID_STATE")
 
+            // Missing/wrong-length IV rejection (CBC, CTR require 16 bytes; GCM requires non-empty)
+            expect(
+                captureKNodeCode {
+                    val c = KNodeCrypto.createCipheriv("aes-128-cbc", KNodeCrypto.randomBytes(16), KNodeCrypto.randomBytes(8))
+                    c.update(KNodeBuffer.from("0123456789ABCDEF"))
+                    c.final()
+                }
+            ).toBe("ERR_CRYPTO_INVALID_IV")
+            expect(
+                captureKNodeCode {
+                    val c = KNodeCrypto.createCipheriv("aes-128-ctr", KNodeCrypto.randomBytes(16), KNodeBuffer.EMPTY)
+                    c.update(KNodeBuffer.from("hello"))
+                    c.final()
+                }
+            ).toBe("ERR_CRYPTO_INVALID_IV")
+            expect(
+                captureKNodeCode {
+                    val c = KNodeCrypto.createCipheriv("aes-128-gcm", KNodeCrypto.randomBytes(16), KNodeBuffer.EMPTY)
+                    c.update(KNodeBuffer.from("hello"))
+                    c.final()
+                }
+            ).toBe("ERR_CRYPTO_INVALID_IV")
+
+            // Incremental streaming update() output before final()
+            val streamKey = KNodeCrypto.randomBytes(16)
+            val streamIv = KNodeCrypto.randomBytes(16)
+            val cbcStream = KNodeCrypto.createCipheriv("aes-128-cbc", streamKey, streamIv)
+            val cbcUpdateOut = cbcStream.update(KNodeBuffer.from("0123456789ABCDEF"))
+            expect(cbcUpdateOut.length).toBe(16)
+            val cbcFull = KNodeBuffer.concat(listOf(cbcUpdateOut, cbcStream.final()))
+            val cbcStreamDec = KNodeCrypto.createDecipheriv("aes-128-cbc", streamKey, streamIv)
+            expect(KNodeBuffer.concat(listOf(cbcStreamDec.update(cbcFull), cbcStreamDec.final())).toString())
+                .toBe("0123456789ABCDEF")
+
+            val ctrStream = KNodeCrypto.createCipheriv("aes-128-ctr", streamKey, streamIv)
+            val ctrPart1 = ctrStream.update(KNodeBuffer.from("hello "))
+            val ctrPart2 = ctrStream.update(KNodeBuffer.from("streaming ctr!"))
+            expect(ctrPart1.length).toBe(6)
+            expect(ctrPart2.length).toBe(14)
+            val ctrFull = KNodeBuffer.concat(listOf(ctrPart1, ctrPart2, ctrStream.final()))
+            val ctrDec = KNodeCrypto.createDecipheriv("aes-128-ctr", streamKey, streamIv)
+            expect(KNodeBuffer.concat(listOf(ctrDec.update(ctrFull), ctrDec.final())).toString())
+                .toBe("hello streaming ctr!")
+
             // Decipher missing authTag throws
             val missingTagDec = KNodeCrypto.createDecipheriv("aes-128-gcm", KNodeCrypto.randomBytes(16), KNodeCrypto.randomBytes(12), authTagLength = 12)
             missingTagDec.update(ct12)

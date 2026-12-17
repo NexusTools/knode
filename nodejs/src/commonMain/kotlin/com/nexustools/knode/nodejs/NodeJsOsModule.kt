@@ -2,142 +2,109 @@
 
 package com.nexustools.knode.nodejs
 
-import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 import com.nexustools.knode.api.KNodeOsModule
 import com.nexustools.knode.buffer.KNodeByteOrder
 import com.nexustools.knode.model.KNodeCpuInfo
-import com.nexustools.knode.model.KNodeCpuTimes
 import com.nexustools.knode.model.KNodeNetworkInterfaceInfo
 import com.nexustools.knode.model.KNodeUserInfo
+import kotlin.js.ExperimentalWasmJsInterop
+
+internal var cachedNodeOs: NodeOsExternal? = null
+
+internal inline fun nodeOsRaw(): NodeOsExternal =
+    cachedNodeOs ?: loadNodeBuiltin<NodeOsExternal>("node:os").also { cachedNodeOs = it }
+
+internal fun nodeOsLoadavg(raw: NodeOsExternal): List<Double> {
+    val arr = raw.loadavg() ?: return listOf(0.0, 0.0, 0.0)
+    val len = jsArrayLength(arr)
+    return List(len) { i -> jsAsDouble(jsArrayGet(arr, i)) ?: 0.0 }
+}
+
+internal fun nodeOsNetworkInterfaces(raw: NodeOsExternal): Map<String, List<KNodeNetworkInterfaceInfo>> {
+    val obj = raw.networkInterfaces() ?: return emptyMap()
+    val keys = jsObjectKeys(obj)
+    val out = linkedMapOf<String, List<KNodeNetworkInterfaceInfo>>()
+    for (ifaceName in keys) {
+        val arr = jsGetProp(obj, ifaceName) ?: continue
+        val len = jsArrayLength(arr)
+        val list = List(len) { i ->
+            val info = castJsAny<NodeNetworkInterfaceInfoExternal>(jsArrayGet(arr, i)!!)
+            KNodeNetworkInterfaceInfo(
+                address = info.address ?: "",
+                netmask = info.netmask ?: "",
+                family = info.family ?: "",
+                mac = info.mac ?: "",
+                internal = info.isInternal,
+                cidr = info.cidr,
+                scopeid = jsAsInt(info.scopeid)
+            )
+        }
+        out[ifaceName] = list
+    }
+    return out
+}
+
+internal fun nodeOsUserInfo(raw: NodeOsExternal): KNodeUserInfo {
+    val obj = raw.userInfo() ?: return KNodeUserInfo(uid = -1, gid = -1, username = "", homedir = "", shell = null)
+    return KNodeUserInfo(
+        uid = jsAsInt(obj.uid) ?: -1,
+        gid = jsAsInt(obj.gid) ?: -1,
+        username = obj.username ?: "",
+        homedir = obj.homedir ?: "",
+        shell = obj.shell
+    )
+}
 
 /**
  * 1:1 lazy wrapper over Node.js `node:os`.
  */
 class NodeJsOsModule : KNodeOsModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:os")
-    }
-
     override val eol: String
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(rawModule, "EOL")) ?: "\n"
+        get() = nodeOsRaw().EOL ?: "\n"
 
     override val devNull: String
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(rawModule, "devNull")) ?: "/dev/null"
+        get() = nodeOsRaw().devNull ?: "/dev/null"
 
-    override fun arch(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "arch")) ?: ""
+    override fun arch(): String = nodeOsRaw().arch()
 
-    override fun platform(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "platform")) ?: ""
+    override fun platform(): String = nodeOsRaw().platform()
 
-    override fun type(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "type")) ?: ""
+    override fun type(): String = nodeOsRaw().type()
 
-    override fun release(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "release")) ?: ""
+    override fun release(): String = nodeOsRaw().release()
 
-    override fun version(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "version")) ?: ""
+    override fun version(): String = nodeOsRaw().version()
 
-    override fun machine(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "machine")) ?: ""
+    override fun machine(): String = nodeOsRaw().machine()
 
-    override fun endianness(): KNodeByteOrder {
-        val raw = NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "endianness")) ?: "LE"
-        return if (raw == "BE") KNodeByteOrder.BIG_ENDIAN else KNodeByteOrder.LITTLE_ENDIAN
-    }
+    override fun endianness(): KNodeByteOrder =
+        if (nodeOsRaw().endianness() == "BE") KNodeByteOrder.BIG_ENDIAN else KNodeByteOrder.LITTLE_ENDIAN
 
-    override fun hostname(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "hostname")) ?: ""
+    override fun hostname(): String = nodeOsRaw().hostname()
 
-    override fun homedir(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "homedir")) ?: ""
+    override fun homedir(): String = nodeOsRaw().homedir()
 
-    override fun tmpdir(): String =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(rawModule, "tmpdir")) ?: ""
+    override fun tmpdir(): String = nodeOsRaw().tmpdir()
 
-    override fun freemem(): Long =
-        NodeJsModuleBridge.asDouble(NodeJsModuleBridge.call0(rawModule, "freemem"))?.toLong() ?: 0L
+    override fun freemem(): Long = nodeOsRaw().freemem().toLong()
 
-    override fun totalmem(): Long =
-        NodeJsModuleBridge.asDouble(NodeJsModuleBridge.call0(rawModule, "totalmem"))?.toLong() ?: 0L
+    override fun totalmem(): Long = nodeOsRaw().totalmem().toLong()
 
-    override fun uptime(): Double =
-        NodeJsModuleBridge.asDouble(NodeJsModuleBridge.call0(rawModule, "uptime")) ?: 0.0
+    override fun uptime(): Double = nodeOsRaw().uptime()
 
-    override fun loadavg(): List<Double> {
-        val arr = NodeJsModuleBridge.call0(rawModule, "loadavg") ?: return listOf(0.0, 0.0, 0.0)
-        val len = NodeJsModuleBridge.arrayLength(arr)
-        return List(len) { i -> NodeJsModuleBridge.asDouble(NodeJsModuleBridge.arrayGet(arr, i)) ?: 0.0 }
-    }
+    override fun loadavg(): List<Double> = nodeOsLoadavg(nodeOsRaw())
 
-    override fun cpus(): List<KNodeCpuInfo> {
-        val arr = NodeJsModuleBridge.call0(rawModule, "cpus") ?: return emptyList()
-        val len = NodeJsModuleBridge.arrayLength(arr)
-        return List(len) { i ->
-            val entry = NodeJsModuleBridge.arrayGet(arr, i) ?: NodeJsModuleBridge.newObject()
-            val timesObj = NodeJsModuleBridge.getProp(entry, "times") ?: NodeJsModuleBridge.newObject()
-            KNodeCpuInfo(
-                model = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(entry, "model")) ?: "",
-                speed = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(entry, "speed")) ?: 0,
-                times = KNodeCpuTimes(
-                    user = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(timesObj, "user"))?.toLong() ?: 0L,
-                    nice = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(timesObj, "nice"))?.toLong() ?: 0L,
-                    sys = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(timesObj, "sys"))?.toLong() ?: 0L,
-                    idle = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(timesObj, "idle"))?.toLong() ?: 0L,
-                    irq = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(timesObj, "irq"))?.toLong() ?: 0L
-                )
-            )
-        }
-    }
+    override fun cpus(): List<KNodeCpuInfo> = osCpusFast(nodeOsRaw())
 
-    override fun networkInterfaces(): Map<String, List<KNodeNetworkInterfaceInfo>> {
-        val obj = NodeJsModuleBridge.call0(rawModule, "networkInterfaces") ?: return emptyMap()
-        val keys = NodeJsModuleBridge.objectKeys(obj)
-        val out = linkedMapOf<String, List<KNodeNetworkInterfaceInfo>>()
-        for (ifaceName in keys) {
-            val arr = NodeJsModuleBridge.getProp(obj, ifaceName) ?: continue
-            val len = NodeJsModuleBridge.arrayLength(arr)
-            val list = List(len) { i ->
-                val info = NodeJsModuleBridge.arrayGet(arr, i) ?: NodeJsModuleBridge.newObject()
-                KNodeNetworkInterfaceInfo(
-                    address = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(info, "address")) ?: "",
-                    netmask = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(info, "netmask")) ?: "",
-                    family = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(info, "family")) ?: "",
-                    mac = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(info, "mac")) ?: "",
-                    internal = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(info, "internal")) ?: false,
-                    cidr = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(info, "cidr")),
-                    scopeid = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(info, "scopeid"))
-                )
-            }
-            out[ifaceName] = list
-        }
-        return out
-    }
+    override fun networkInterfaces(): Map<String, List<KNodeNetworkInterfaceInfo>> =
+        nodeOsNetworkInterfaces(nodeOsRaw())
 
-    override fun userInfo(): KNodeUserInfo {
-        val obj = NodeJsModuleBridge.call0(rawModule, "userInfo") ?: NodeJsModuleBridge.newObject()
-        return KNodeUserInfo(
-            uid = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(obj, "uid")) ?: -1,
-            gid = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(obj, "gid")) ?: -1,
-            username = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(obj, "username")) ?: "",
-            homedir = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(obj, "homedir")) ?: "",
-            shell = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(obj, "shell"))
-        )
-    }
+    override fun userInfo(): KNodeUserInfo = nodeOsUserInfo(nodeOsRaw())
 
     override fun getPriority(pid: Int): Int =
-        NodeJsModuleBridge.asInt(
-            NodeJsModuleBridge.call1(rawModule, "getPriority", NodeJsModuleBridge.fromInt(pid))
-        ) ?: 0
+        mapNodeError { nodeOsRaw().getPriority(pid) }
 
     override fun setPriority(pid: Int, priority: Int) {
-        NodeJsModuleBridge.call2(
-            rawModule,
-            "setPriority",
-            NodeJsModuleBridge.fromInt(pid),
-            NodeJsModuleBridge.fromInt(priority)
-        )
+        mapNodeError { nodeOsRaw().setPriority(pid, priority) }
     }
 }

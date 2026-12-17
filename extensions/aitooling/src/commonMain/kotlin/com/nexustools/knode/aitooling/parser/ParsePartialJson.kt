@@ -12,12 +12,7 @@ private val TRAILING_COLON_REGEX = Regex(":\\s*$")
  */
 fun parsePartialJson(jsonStr: String): BinaryValue {
     if (jsonStr.isBlank()) return BinaryValue.ofObject(emptyMap())
-    try {
-        val parsed = BinaryObjectCodec.jsonToValue(jsonStr)
-        return if (parsed.isObject || parsed.isMap) parsed else BinaryValue.ofObject(emptyMap())
-    } catch (_: Throwable) {
-        // Recover incomplete streaming JSON below
-    }
+    tryDecodeJsonObject(jsonStr)?.let { return it }
 
     var s = jsonStr.trim()
     var inString = false
@@ -62,10 +57,14 @@ fun parsePartialJson(jsonStr: String): BinaryValue {
         s += stack.removeAt(stack.lastIndex)
     }
 
+    return tryDecodeJsonObject(s) ?: BinaryValue.ofObject(emptyMap())
+}
+
+private fun tryDecodeJsonObject(raw: String): BinaryValue? {
     return try {
-        val recovered = BinaryObjectCodec.jsonToValue(s)
-        if (recovered.isObject || recovered.isMap) recovered else BinaryValue.ofObject(emptyMap())
-    } catch (_: Throwable) {
-        BinaryValue.ofObject(emptyMap())
+        val decoded = BinaryObjectCodec.jsonToValue(raw)
+        if (decoded.isObject || decoded.isMap) decoded else BinaryValue.ofObject(emptyMap())
+    } catch (err: IllegalArgumentException) {
+        return null
     }
 }

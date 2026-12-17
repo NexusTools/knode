@@ -167,6 +167,72 @@ val knodeEventEmitterSuite = jestSuite("KNodeEventEmitter") {
             expect(resolvedErrorEvent).toEqual(listOf("captured"))
             expect(preAbortedErr is KNodeAbortError).toBe(true)
             expect(emitter.listeners("msg").firstOrNull()).toBeNull()
+
+            // Copy-on-write removeListener / removeAllListeners edge cases
+            val cowEmitter = KNodeEventEmitter()
+            val noopListener = KNodeEventListener { }
+            cowEmitter.removeAllListeners() // empty map no-op
+            cowEmitter.removeListener("missing", noopListener) // missing key no-op
+            cowEmitter.on("a", noopListener)
+            cowEmitter.removeListener("a", KNodeEventListener { }) // non-matching listener no-op
+            cowEmitter.removeAllListeners("missing") // missing event no-op
+            val removedLog = mutableListOf<String>()
+            cowEmitter.on("removeListener") { args -> removedLog.add(args[0] as String) }
+            cowEmitter.removeAllListeners("removeListener") // does not recursively emit on itself
+            expect(removedLog).toEqual(emptyList<String>())
+            cowEmitter.removeListener("a", noopListener)
+            expect(cowEmitter.listenerCount("a")).toBe(0)
+            expect(cowEmitter.listeners("missing")).toEqual(emptyList<KNodeEventListener>())
+            expect(cowEmitter.rawListeners("missing")).toEqual(emptyList<KNodeEventListener>())
+        }
+
+        it("coversOnceDefaultArgsNonThrowableErrorsRemoveAllAndErrorEvent") {
+            val emitter = KNodeEventEmitter()
+            val loop = KNodeEventLoop()
+
+            // Default args KNodeEventEmitter.once(emitter, "go")
+            var onceArgs: List<Any?>? = null
+            loop.withCurrent {
+                KNodeEventEmitter.once(emitter, "go").then { onceArgs = it }
+                emitter.emit("go", "p1", 2)
+            }
+            loop.run()
+            expect(onceArgs).toEqual(listOf("p1", 2))
+
+            // Non-Throwable and empty error args in once()
+            var strErr: Throwable? = null
+            var emptyErr: Throwable? = null
+            loop.withCurrent {
+                KNodeEventEmitter.once(emitter, "never", eventLoop = loop)
+                    .catchError { strErr = it; emptyList() }
+                emitter.emit("error", "plain-err")
+
+                KNodeEventEmitter.once(emitter, "never2", eventLoop = loop)
+                    .catchError { emptyErr = it; emptyList() }
+                emitter.emit("error")
+            }
+            loop.run()
+            expect(strErr?.message).toBe("Emitter error: plain-err")
+            expect(emptyErr?.message).toBe("Emitter error")
+
+            // once("error") does not attach duplicate error listener
+            var errArgs: List<Any?>? = null
+            loop.withCurrent {
+                KNodeEventEmitter.once(emitter, "error", eventLoop = loop).then { errArgs = it }
+                emitter.emit("error", "handled-err")
+            }
+            loop.run()
+            expect(errArgs).toEqual(listOf("handled-err"))
+
+            // removeAllListeners(null) with removeListener registered cleans all listeners cleanly
+            val removedEvents = mutableListOf<String>()
+            emitter.on("removeListener") { args -> removedEvents.add(args[0] as String) }
+            emitter.on("k1") { }
+            emitter.on("k2") { }
+            emitter.removeAllListeners("missing")
+            emitter.removeAllListeners()
+            expect(removedEvents).toEqual(listOf("k1", "k2"))
+            expect(emitter.eventNames()).toEqual(emptyList<String>())
         }
     }
 }

@@ -34,6 +34,10 @@ val jestSourceSet = sourceSets.create("jest") {
     runtimeClasspath += output + compileClasspath
 }
 
+kotlin.target.compilations.named("jest") {
+    associateWith(kotlin.target.compilations.getByName("main"))
+}
+
 configurations.named(jestSourceSet.implementationConfigurationName) {
     extendsFrom(configurations.getByName("implementation"))
 }

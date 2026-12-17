@@ -10,26 +10,26 @@ import com.nexustools.knode.api.KNodeHttpServerResponse
 import com.nexustools.knode.model.KNodeHttpRequestOptions
 import com.nexustools.knode.model.KNodeHttpServerOptions
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:http`.
  */
 class NodeJsHttpModule : KNodeHttpModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:http")
-    }
+    private var cached: NodeHttpExternal? = null
+
+    private inline fun raw(): NodeHttpExternal =
+        cached ?: loadNodeBuiltin<NodeHttpExternal>("node:http").also { cached = it }
 
     override val methods: List<String>
-        get() = NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.getProp(rawModule, "METHODS"))
+        get() = NodeJsHelpers.toKotlinStringList(raw().METHODS)
 
     override val statusCodes: Map<Int, String>
         get() {
-            val raw = NodeJsModuleBridge.getProp(rawModule, "STATUS_CODES") ?: return emptyMap()
+            val codesObj = raw().STATUS_CODES ?: return emptyMap()
             val out = linkedMapOf<Int, String>()
-            for (k in NodeJsModuleBridge.objectKeys(raw)) {
+            for (k in jsObjectKeys(codesObj)) {
                 val code = k.toIntOrNull() ?: continue
-                val msg = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, k)) ?: continue
+                val msg = jsAsString(jsGetProp(codesObj, k)) ?: continue
                 out[code] = msg
             }
             return out
@@ -40,20 +40,20 @@ class NodeJsHttpModule : KNodeHttpModule {
         requestListener: ((KNodeHttpIncomingMessage, KNodeHttpServerResponse) -> Unit)?
     ): KNodeHttpServer {
         val opts = NodeJsHttpServerAdapter.buildHttpServerOptions(options)
-        val rawServer = if (requestListener != null) {
-            NodeJsModuleBridge.call2(
-                rawModule,
-                "createServer",
-                opts,
-                NodeJsModuleBridge.fn2 { req, res ->
-                    requestListener(
-                        NodeJsHttpIncomingMessageAdapter(req!!),
-                        NodeJsHttpServerResponseAdapter(res!!)
-                    )
-                }
-            )!!
-        } else {
-            NodeJsModuleBridge.call1(rawModule, "createServer", opts)!!
+        val rawServer = mapNodeError {
+            if (requestListener != null) {
+                raw().createServer(
+                    opts,
+                    jsFn2 { req, res ->
+                        requestListener(
+                            NodeJsHttpIncomingMessageAdapter(castJsAny(req!!)),
+                            NodeJsHttpServerResponseAdapter(castJsAny(res!!))
+                        )
+                    }
+                )
+            } else {
+                raw().createServer(opts)
+            }
         }
         return NodeJsHttpServerAdapter(rawServer)
     }
@@ -62,39 +62,27 @@ class NodeJsHttpModule : KNodeHttpModule {
         url: String,
         options: KNodeHttpRequestOptions,
         callback: ((KNodeHttpIncomingMessage) -> Unit)?
-    ): KNodeHttpClientRequest {
-        val opts = NodeJsHttpServerAdapter.buildHttpRequestOptions(options)
-        val rawReq = if (callback != null) {
-            NodeJsModuleBridge.call3(
-                rawModule,
-                "request",
-                NodeJsModuleBridge.fromString(url),
-                opts,
-                NodeJsModuleBridge.fn1 { res -> callback(NodeJsHttpIncomingMessageAdapter(res!!)) }
-            )!!
-        } else {
-            NodeJsModuleBridge.call2(rawModule, "request", NodeJsModuleBridge.fromString(url), opts)!!
-        }
-        return NodeJsHttpClientRequestAdapter(rawReq)
-    }
+    ): KNodeHttpClientRequest = NodeJsHttpClientRequestAdapter(
+        httpRequestFast(
+            raw(),
+            isGet = false,
+            url = url,
+            options = options,
+            callback = callback?.let { cb -> jsFn1 { res -> cb(NodeJsHttpIncomingMessageAdapter(castJsAny(res!!))) } }
+        )
+    )
 
     override fun get(
         url: String,
         options: KNodeHttpRequestOptions,
         callback: ((KNodeHttpIncomingMessage) -> Unit)?
-    ): KNodeHttpClientRequest {
-        val opts = NodeJsHttpServerAdapter.buildHttpRequestOptions(options)
-        val rawReq = if (callback != null) {
-            NodeJsModuleBridge.call3(
-                rawModule,
-                "get",
-                NodeJsModuleBridge.fromString(url),
-                opts,
-                NodeJsModuleBridge.fn1 { res -> callback(NodeJsHttpIncomingMessageAdapter(res!!)) }
-            )!!
-        } else {
-            NodeJsModuleBridge.call2(rawModule, "get", NodeJsModuleBridge.fromString(url), opts)!!
-        }
-        return NodeJsHttpClientRequestAdapter(rawReq)
-    }
+    ): KNodeHttpClientRequest = NodeJsHttpClientRequestAdapter(
+        httpRequestFast(
+            raw(),
+            isGet = true,
+            url = url,
+            options = options,
+            callback = callback?.let { cb -> jsFn1 { res -> cb(NodeJsHttpIncomingMessageAdapter(castJsAny(res!!))) } }
+        )
+    )
 }

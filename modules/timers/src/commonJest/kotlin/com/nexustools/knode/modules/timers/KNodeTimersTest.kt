@@ -193,6 +193,33 @@ val knodeTimersSuite = jestSuite("KNodeTimers") {
         loop.run()
         expect(liveErr).toBeInstanceOf(KNodeAbortError::class)
 
+        // Closing with pending waiter still disposes AbortSignal listener
+        val closeCtrl = KNodeAbortController()
+        val closeWithWaiterInterval = KNodeTimersPromises.setInterval(
+            10,
+            "v",
+            KNodeTimersPromiseOptions(ref = false, signal = closeCtrl.signal),
+            loop
+        )
+        var closeStep: KNodeTimersIntervalResult<String>? = null
+        var closeNextErr: Throwable? = null
+        loop.withCurrent {
+            closeWithWaiterInterval.next()
+                .then { closeStep = it }
+                .catchError { closeNextErr = it; KNodeTimersIntervalResult(null, true) }
+            closeWithWaiterInterval.close()
+        }
+        loop.run()
+        expect(closeStep?.done).toBe(true)
+        expect(closeNextErr).toBeNull()
+        closeCtrl.abort(KNodeAbortError("after-close-abort"))
+        loop.withCurrent {
+            var postCloseStep: KNodeTimersIntervalResult<String>? = null
+            closeWithWaiterInterval.next().then { postCloseStep = it }
+            loop.run()
+            expect(postCloseStep?.done).toBe(true)
+        }
+
         // asFlow collects on auto-pumped default loop
         val collected = withTimeout(10_000L) {
             CoroutineScope(Dispatchers.Default).async {

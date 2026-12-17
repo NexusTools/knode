@@ -28,7 +28,7 @@ val nativeDnsWireMapperSuite = jestSuite("NativeDnsWireMapper") {
             expect(decodedQuery.questions.first().name).toBe("example.com")
             expect(decodedQuery.questions.first().type).toBe(KNodeDnsRecordType.A)
 
-            val q = listOf(KNodeDnsQuestion("example.com", KNodeDnsRecordType.A))
+            val q = listOf(KNodeDnsQuestion("example.com", KNodeDnsRecordType.A.code))
             val respPkt = KNodeDnsPacket(
                 id = qid,
                 isResponse = true,
@@ -42,11 +42,11 @@ val nativeDnsWireMapperSuite = jestSuite("NativeDnsWireMapper") {
                     KNodeDnsRecord("example.com", KNodeDnsRecordType.CNAME.code, ttl = 30, data = KNodeDnsNameRecordData("c.example.com")),
                     KNodeDnsRecord("example.com", KNodeDnsRecordType.TXT.code, ttl = 45, data = KNodeDnsTxtRecordData(listOf("hello"))),
                     KNodeDnsRecord("example.com", KNodeDnsRecordType.SRV.code, ttl = 50, data = KNodeDnsSrvRecordData(1, 2, 443, "srv.example.com")),
-                    KNodeDnsRecord("example.com", KNodeDnsRecordType.SOA.code, ttl = 90, data = KNodeDnsSoaRecordData("ns1.example.com", "host.example.com", 10L, 100L, 200L, 300L, 60L))
+                    KNodeDnsRecord("example.com", KNodeDnsRecordType.SOA.code, ttl = 90, data = KNodeDnsSoaRecordData("ns1.example.com", "host.example.com", 10L, 100, 200, 300, 60L))
                 )
             )
             val encoded = KNodeDnsWireCodec.encodePacket(respPkt)
-            val (truncated, answers) = NativeDnsWireMapper.decodeResponse(encoded, encoded.size, "example.com", "ANY")
+            val (truncated, answers) = NativeDnsWireMapper.decodeResponse(encoded, encoded.size, qid, "example.com", "ANY")
             expect(truncated).toBe(false)
             expect(answers.size).toBe(7)
             expect(answers[0].address).toBe("1.2.3.4")
@@ -57,13 +57,29 @@ val nativeDnsWireMapperSuite = jestSuite("NativeDnsWireMapper") {
             expect(answers[5].srv?.port).toBe(443)
             expect(answers[6].soa?.nsname).toBe("ns1.example.com")
 
+            // Randomized query IDs are non-zero 16-bit and non-sequential
+            val ids = (0 until 16).map { NativeDnsWireMapper.nextQueryId() }
+            expect(ids.all { it in 1..0xFFFF }).toBe(true)
+            val allConsecutive = ids.zipWithNext().all { (a, b) -> b == ((a and 0xFFFF) + 1) }
+            expect(allConsecutive).toBe(false)
+
+            // Transaction ID mismatch must fail closed with EBADRESP
+            var idMismatchErr: KNodeSystemException? = null
+            try {
+                NativeDnsWireMapper.decodeResponse(encoded, encoded.size, qid xor 1, "example.com", "A")
+            } catch (err: KNodeSystemException) {
+                idMismatchErr = err
+            }
+            expect(idMismatchErr).toBeNotNull()
+            expect(idMismatchErr!!.code).toBe("EBADRESP")
+
             // NXDOMAIN -> ENOTFOUND (-3008)
             val nxBytes = KNodeDnsWireCodec.encodePacket(
                 KNodeDnsPacket(id = qid, isResponse = true, responseCode = KNodeDnsResponseCode.NXDOMAIN.code, questions = q)
             )
             var nxErr: KNodeSystemException? = null
             try {
-                NativeDnsWireMapper.decodeResponse(nxBytes, nxBytes.size, "missing.example.com", "A")
+                NativeDnsWireMapper.decodeResponse(nxBytes, nxBytes.size, qid, "missing.example.com", "A")
             } catch (err: KNodeSystemException) {
                 nxErr = err
             }
@@ -76,7 +92,7 @@ val nativeDnsWireMapperSuite = jestSuite("NativeDnsWireMapper") {
             )
             var sfErr: KNodeSystemException? = null
             try {
-                NativeDnsWireMapper.decodeResponse(sfBytes, sfBytes.size, "broken.example.com", "A")
+                NativeDnsWireMapper.decodeResponse(sfBytes, sfBytes.size, qid, "broken.example.com", "A")
             } catch (err: KNodeSystemException) {
                 sfErr = err
             }

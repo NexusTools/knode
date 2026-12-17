@@ -7,66 +7,61 @@ import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.model.KNodeV8HeapSpaceStatistics
 import com.nexustools.knode.model.KNodeV8HeapStatistics
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:v8`.
  */
 class NodeJsV8Module : KNodeV8Module {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:v8")
-    }
+    private var cached: NodeV8External? = null
+
+    private inline fun raw(): NodeV8External =
+        cached ?: loadNodeBuiltin<NodeV8External>("node:v8").also { cached = it }
 
     override fun getHeapStatistics(): KNodeV8HeapStatistics {
-        val raw = NodeJsModuleBridge.call0(rawModule, "getHeapStatistics")!!
+        val s = raw().getHeapStatistics()
         return KNodeV8HeapStatistics(
-            totalHeapSize = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "total_heap_size"))?.toLong() ?: 0L,
-            totalHeapSizeExecutable = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "total_heap_size_executable"))?.toLong() ?: 0L,
-            totalPhysicalSize = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "total_physical_size"))?.toLong() ?: 0L,
-            totalAvailableSize = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "total_available_size"))?.toLong() ?: 0L,
-            usedHeapSize = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "used_heap_size"))?.toLong() ?: 0L,
-            heapSizeLimit = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "heap_size_limit"))?.toLong() ?: 0L,
-            mallocedMemory = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "malloced_memory"))?.toLong() ?: 0L,
-            peakMallocedMemory = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "peak_malloced_memory"))?.toLong() ?: 0L,
-            externalMemory = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "external_memory"))?.toLong() ?: 0L
+            totalHeapSize = s.total_heap_size.toLong(),
+            totalHeapSizeExecutable = s.total_heap_size_executable.toLong(),
+            totalPhysicalSize = s.total_physical_size.toLong(),
+            totalAvailableSize = s.total_available_size.toLong(),
+            usedHeapSize = s.used_heap_size.toLong(),
+            heapSizeLimit = s.heap_size_limit.toLong(),
+            mallocedMemory = s.malloced_memory.toLong(),
+            peakMallocedMemory = s.peak_malloced_memory.toLong(),
+            externalMemory = s.external_memory.toLong()
         )
     }
 
     override fun getHeapSpaceStatistics(): List<KNodeV8HeapSpaceStatistics> {
-        val arr = NodeJsModuleBridge.call0(rawModule, "getHeapSpaceStatistics") ?: return emptyList()
-        val len = NodeJsModuleBridge.arrayLength(arr)
+        val arr = raw().getHeapSpaceStatistics() ?: return emptyList()
+        val len = jsArrayLength(arr)
         return List(len) { i ->
-            val raw = NodeJsModuleBridge.arrayGet(arr, i)!!
+            val s = castJsAny<NodeV8HeapSpaceStatsExternal>(jsArrayGet(arr, i)!!)
             KNodeV8HeapSpaceStatistics(
-                spaceName = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "space_name")) ?: "",
-                spaceSize = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "space_size"))?.toLong() ?: 0L,
-                spaceUsedSize = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "space_used_size"))?.toLong() ?: 0L,
-                spaceAvailableSize = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "space_available_size"))?.toLong() ?: 0L,
-                physicalSpaceSize = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "physical_space_size"))?.toLong() ?: 0L
+                spaceName = s.space_name ?: "",
+                spaceSize = s.space_size.toLong(),
+                spaceUsedSize = s.space_used_size.toLong(),
+                spaceAvailableSize = s.space_available_size.toLong(),
+                physicalSpaceSize = s.physical_space_size.toLong()
             )
         }
     }
 
-    override fun serialize(value: Any?): KNodeBuffer {
-        val jsVal = NodeJsHelpers.toJsValue(value)
-        val raw = NodeJsModuleBridge.call1(rawModule, "serialize", jsVal)
-        return NodeJsHelpers.toKNodeBufferAny(raw)
-    }
+    override fun serialize(value: Any?): KNodeBuffer =
+        NodeJsHelpers.toKNodeBufferAny(mapNodeError { raw().serialize(NodeJsHelpers.toJsValue(value)) })
 
-    override fun deserialize(buffer: KNodeBuffer): Any? {
-        val raw = NodeJsModuleBridge.call1(rawModule, "deserialize", NodeJsModuleBridge.toUint8Array(buffer))
-        return NodeJsHelpers.fromJsValue(raw)
-    }
+    override fun deserialize(buffer: KNodeBuffer): Any? =
+        NodeJsHelpers.fromJsStructuredValue(mapNodeError { raw().deserialize(kBufferToJsView(buffer)) })
 
     override fun setFlagsFromString(flags: String) {
-        NodeJsModuleBridge.call1(rawModule, "setFlagsFromString", NodeJsModuleBridge.fromString(flags))
+        raw().setFlagsFromString(flags)
     }
 
     override fun takeCoverage() {
-        NodeJsModuleBridge.call0(rawModule, "takeCoverage")
+        raw().takeCoverage()
     }
 
     override fun stopCoverage() {
-        NodeJsModuleBridge.call0(rawModule, "stopCoverage")
+        raw().stopCoverage()
     }
 }

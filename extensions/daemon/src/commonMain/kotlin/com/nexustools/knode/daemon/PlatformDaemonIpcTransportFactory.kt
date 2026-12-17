@@ -1,11 +1,15 @@
 package com.nexustools.knode.daemon
 
-/**
- * Platform factory creating local IPC transports (`knode:extensions:ipc` on system/Node.js targets,
- * [UnsupportedDaemonIpcTransport] on unsupported mobile/browser targets).
- */
-expect object PlatformDaemonIpcTransportFactory {
-    val isSupported: Boolean
+import com.nexustools.knode.ipc.IpcExtension
 
-    fun createTransport(): DaemonIpcTransport
+/**
+ * Factory selecting [KNodeDaemonIpcTransport] when local OS IPC (`knode:extensions:ipc`) is
+ * supported on the active target and [UnsupportedDaemonIpcTransport] otherwise.
+ */
+object PlatformDaemonIpcTransportFactory {
+    val isSupported: Boolean
+        get() = IpcExtension.isSupported
+
+    fun createTransport(): DaemonIpcTransport =
+        if (isSupported) KNodeDaemonIpcTransport() else UnsupportedDaemonIpcTransport()
 }

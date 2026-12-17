@@ -9,9 +9,11 @@ internal object AnthropicWire {
     fun buildHeaders(apiKey: String, streaming: Boolean): Map<String, String> {
         val headers = linkedMapOf(
             "Content-Type" to "application/json",
-            "x-api-key" to apiKey,
             "anthropic-version" to "2023-06-01"
         )
+        if (apiKey.isNotBlank()) {
+            headers["x-api-key"] = apiKey
+        }
         if (streaming) {
             headers["Accept"] = "text/event-stream"
         } else {
@@ -150,12 +152,7 @@ internal object AnthropicWire {
                         )
                     }
                     for (tc in msg.toolCalls) {
-                        val parsedInput = try {
-                            val v = BinaryObjectCodec.jsonToValue(tc.function.arguments.ifBlank { "{}" })
-                            if (v.isObject || v.isMap) v else BinaryValue.ofObject(emptyMap())
-                        } catch (_: Throwable) {
-                            BinaryValue.ofObject(emptyMap())
-                        }
+                        val parsedInput = WireJsonSupport.parseToolArgumentsObject(tc.function.arguments, tc.function.name)
                         blocks.add(
                             BinaryValue.ofObject(
                                 linkedMapOf(

@@ -7,81 +7,66 @@ import com.nexustools.knode.api.KNodeTtyReadStream
 import com.nexustools.knode.api.KNodeTtyWriteStream
 import com.nexustools.knode.io.KNodeDisposable
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:tty`.
  */
 class NodeJsTtyModule : KNodeTtyModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:tty")
-    }
+    private var cached: NodeTtyExternal? = null
+
+    private inline fun raw(): NodeTtyExternal =
+        cached ?: loadNodeBuiltin<NodeTtyExternal>("node:tty").also { cached = it }
 
     override fun isatty(fd: Int): Boolean =
-        NodeJsModuleBridge.asBoolean(
-            NodeJsModuleBridge.call1(rawModule, "isatty", NodeJsModuleBridge.fromInt(fd))
-        ) ?: false
+        raw().isatty(fd)
 
     override fun createReadStream(fd: Int): KNodeTtyReadStream =
-        NativeTtyReadStream(NodeJsModuleBridge.construct1(rawModule, "ReadStream", NodeJsModuleBridge.fromInt(fd)))
+        NativeTtyReadStream(mapNodeError { castJsAny(jsConstruct1(raw().ReadStream, jsFromInt(fd))) })
 
     override fun createWriteStream(fd: Int): KNodeTtyWriteStream =
-        NativeTtyWriteStream(NodeJsModuleBridge.construct1(rawModule, "WriteStream", NodeJsModuleBridge.fromInt(fd)))
+        NativeTtyWriteStream(mapNodeError { castJsAny(jsConstruct1(raw().WriteStream, jsFromInt(fd))) })
 
-    private class NativeTtyReadStream(raw: JsAny) : NodeJsReadableAdapter(raw), KNodeTtyReadStream {
+    private class NativeTtyReadStream(
+        override val rawStream: NodeTtyReadStreamExternal
+    ) : NodeJsReadableAdapter(rawStream), KNodeTtyReadStream {
         override val isTTY: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "isTTY")) ?: false
+            get() = rawStream.isTTY
 
         override val isRaw: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "isRaw")) ?: false
+            get() = rawStream.isRaw
 
         override fun setRawMode(mode: Boolean): KNodeTtyReadStream {
-            NodeJsModuleBridge.call1(rawStream, "setRawMode", NodeJsModuleBridge.fromBoolean(mode))
+            mapNodeError { rawStream.setRawMode(mode) }
             return this
         }
     }
 
-    private class NativeTtyWriteStream(raw: JsAny) : NodeJsWritableAdapter(raw), KNodeTtyWriteStream {
+    private class NativeTtyWriteStream(
+        override val rawStream: NodeTtyWriteStreamExternal
+    ) : NodeJsWritableAdapter(rawStream), KNodeTtyWriteStream {
         override val isTTY: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "isTTY")) ?: false
+            get() = rawStream.isTTY
 
         override val columns: Int
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(rawStream, "columns")) ?: 80
+            get() = jsAsInt(rawStream.columns) ?: 80
 
         override val rows: Int
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(rawStream, "rows")) ?: 24
+            get() = jsAsInt(rawStream.rows) ?: 24
 
-        override fun clearLine(dir: Int): Boolean =
-            NodeJsModuleBridge.asBoolean(
-                NodeJsModuleBridge.call1(rawStream, "clearLine", NodeJsModuleBridge.fromInt(dir))
-            ) ?: false
+        override fun clearLine(dir: Int): Boolean = rawStream.clearLine(dir)
 
-        override fun clearScreenDown(): Boolean =
-            NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(rawStream, "clearScreenDown")) ?: false
+        override fun clearScreenDown(): Boolean = rawStream.clearScreenDown()
 
-        override fun cursorTo(x: Int, y: Int?): Boolean {
-            val res = if (y != null) {
-                NodeJsModuleBridge.call2(rawStream, "cursorTo", NodeJsModuleBridge.fromInt(x), NodeJsModuleBridge.fromInt(y))
-            } else {
-                NodeJsModuleBridge.call1(rawStream, "cursorTo", NodeJsModuleBridge.fromInt(x))
-            }
-            return NodeJsModuleBridge.asBoolean(res) ?: false
-        }
+        override fun cursorTo(x: Int, y: Int?): Boolean =
+            if (y != null) rawStream.cursorTo(x, y) else rawStream.cursorTo(x)
 
-        override fun moveCursor(dx: Int, dy: Int): Boolean =
-            NodeJsModuleBridge.asBoolean(
-                NodeJsModuleBridge.call2(rawStream, "moveCursor", NodeJsModuleBridge.fromInt(dx), NodeJsModuleBridge.fromInt(dy))
-            ) ?: false
+        override fun moveCursor(dx: Int, dy: Int): Boolean = rawStream.moveCursor(dx, dy)
 
-        override fun getColorDepth(): Int =
-            NodeJsModuleBridge.asInt(NodeJsModuleBridge.call0(rawStream, "getColorDepth")) ?: 1
+        override fun getColorDepth(): Int = rawStream.getColorDepth()
 
-        override fun hasColors(count: Int): Boolean =
-            NodeJsModuleBridge.asBoolean(
-                NodeJsModuleBridge.call1(rawStream, "hasColors", NodeJsModuleBridge.fromInt(count))
-            ) ?: false
+        override fun hasColors(count: Int): Boolean = rawStream.hasColors(count)
 
         override fun onResize(listener: () -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(rawStream, "resize", NodeJsModuleBridge.fn0(listener))
+            NodeJsHelpers.emitterListenerDisposable(rawStream, "resize", jsFn0(listener))
     }
 }

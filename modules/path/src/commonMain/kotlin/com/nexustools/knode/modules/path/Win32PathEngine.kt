@@ -7,7 +7,7 @@ import com.nexustools.knode.runtime.KNodeProcess
 /**
  * Pure Kotlin Win32 `path` implementation following Node.js `path.win32` semantics.
  */
-internal object Win32PathEngine : KNodePathModule {
+internal object Win32PathEngine : FastPathEngine {
     override val sep: String = "\\"
     override val delimiter: String = ";"
     override val posix: KNodePathModule
@@ -191,6 +191,32 @@ internal object Win32PathEngine : KNodePathModule {
             (len > 2 && isWindowsDeviceRoot(code0) && path[1] == ':' && isPathSeparator(path[2]))
     }
 
+    override fun join(a: String, b: String): String = when {
+        a.isEmpty() && b.isEmpty() -> "."
+        a.isEmpty() -> finalizeJoin(b, b)
+        b.isEmpty() -> finalizeJoin(a, a)
+        else -> finalizeJoin("$a\\$b", a)
+    }
+
+    override fun join(a: String, b: String, c: String): String {
+        val sb = StringBuilder(a.length + b.length + c.length + 2)
+        var firstPart: String? = null
+        if (a.isNotEmpty()) {
+            sb.append(a)
+            firstPart = a
+        }
+        if (b.isNotEmpty()) {
+            if (sb.isNotEmpty()) sb.append('\\') else firstPart = b
+            sb.append(b)
+        }
+        if (c.isNotEmpty()) {
+            if (sb.isNotEmpty()) sb.append('\\') else firstPart = c
+            sb.append(c)
+        }
+        if (firstPart == null) return "."
+        return finalizeJoin(sb.toString(), firstPart)
+    }
+
     override fun join(vararg paths: String): String {
         if (paths.isEmpty()) return "."
         var joined: String? = null
@@ -206,15 +232,19 @@ internal object Win32PathEngine : KNodePathModule {
             }
         }
         if (joined == null) return "."
+        return finalizeJoin(joined, firstPart ?: "")
+    }
+
+    private fun finalizeJoin(initialJoined: String, firstPart: String): String {
+        var joined = initialJoined
         var needsReplace = true
         var slashCount = 0
-        val fp = firstPart ?: ""
-        if (fp.isNotEmpty() && isPathSeparator(fp[0])) {
+        if (firstPart.isNotEmpty() && isPathSeparator(firstPart[0])) {
             slashCount++
-            if (fp.length > 1 && isPathSeparator(fp[1])) {
+            if (firstPart.length > 1 && isPathSeparator(firstPart[1])) {
                 slashCount++
-                if (fp.length > 2) {
-                    if (isPathSeparator(fp[2])) slashCount++ else needsReplace = false
+                if (firstPart.length > 2) {
+                    if (isPathSeparator(firstPart[2])) slashCount++ else needsReplace = false
                 }
             }
         }

@@ -3,6 +3,7 @@ package com.nexustools.knode.daemon
 import com.nexustools.knode.codecs.BinaryValue
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.runtime.KNodePlatformLock
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -131,6 +132,9 @@ class DaemonIpcBridge(
             }
         }
     }
+
+    fun onResponseFlushed(listener: (DaemonIpcRequest, DaemonIpcResponse) -> Unit): () -> Unit =
+        transport.onResponseFlushed(listener)
 
     fun serve(
         service: DaemonIpcService,
@@ -355,6 +359,8 @@ class DaemonIpcBridge(
             )
         return try {
             handler(request)
+        } catch (e: CancellationException) {
+            throw e
         } catch (t: Throwable) {
             DaemonIpcResponse.error(
                 replyToId = request.id,

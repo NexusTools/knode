@@ -1,11 +1,17 @@
-@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class, kotlinx.cinterop.BetaInteropApi::class)
+@file:OptIn(
+    kotlinx.cinterop.ExperimentalForeignApi::class,
+    kotlinx.cinterop.BetaInteropApi::class,
+    KNodeInternalNativeSpi::class
+)
 
 package com.nexustools.knode.bluetooth
 
 import com.nexustools.knode.apple.AppleDataBridge
+import com.nexustools.knode.runtime.KNodeInternalNativeSpi
 import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.ObjCSignatureOverride
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
@@ -54,6 +60,7 @@ internal class AppleBluetoothProvider : BluetoothProvider {
 
     private val peripheralsById = LinkedHashMap<String, CBPeripheral>()
     private val discoveredInfosById = LinkedHashMap<String, BluetoothDeviceInfo>()
+    private val stateWaiters = ArrayList<CompletableDeferred<Long>>()
 
     private val connectWaiters = LinkedHashMap<String, CancellableContinuation<BluetoothDeviceInfo>>()
     private val servicesWaiters = LinkedHashMap<String, CancellableContinuation<List<BluetoothGattServiceInfo>>>()
@@ -85,12 +92,32 @@ internal class AppleBluetoothProvider : BluetoothProvider {
 
     override suspend fun getAvailability(): Boolean {
         val mgr = ensureCentral()
-        var state = mgr.state()
-        if (state == CBManagerStateUnknown) {
-            for (attempt in 0 until 15) {
-                delay(20L)
-                state = mgr.state()
-                if (state != CBManagerStateUnknown) break
+        var pendingWaiter: CompletableDeferred<Long>? = null
+        val immediate = lock.withLock {
+            val current = mgr.state()
+            if (current != CBManagerStateUnknown) {
+                lastState = current
+                current
+            } else {
+                val deferred = CompletableDeferred<Long>()
+                pendingWaiter = deferred
+                stateWaiters.add(deferred)
+                null
+            }
+        }
+        val state = if (immediate != null) {
+            immediate
+        } else {
+            val awaited = withTimeoutOrNull(1_000L) {
+                pendingWaiter!!.await()
+            }
+            if (awaited == null) {
+                lock.withLock {
+                    stateWaiters.remove(pendingWaiter)
+                    mgr.state()
+                }
+            } else {
+                awaited
             }
         }
         lock.withLock {
@@ -119,8 +146,11 @@ internal class AppleBluetoothProvider : BluetoothProvider {
             .takeIf { it.isNotEmpty() }
 
         mgr.scanForPeripheralsWithServices(serviceUuids, null)
-        delay(800L)
-        mgr.stopScan()
+        try {
+            delay(800L)
+        } finally {
+            mgr.stopScan()
+        }
         return getDevices()
     }
 
@@ -365,13 +395,15 @@ internal class AppleBluetoothProvider : BluetoothProvider {
     }
 
     override fun dispose() {
-        lock.withLock {
+        val waitersToCancel = lock.withLock {
             centralManager?.stopScan()
             centralManager = null
             centralDelegate = null
             peripheralDelegate = null
             peripheralsById.clear()
             discoveredInfosById.clear()
+            val sw = stateWaiters.toList()
+            stateWaiters.clear()
             connectWaiters.clear()
             servicesWaiters.clear()
             characteristicsWaiters.clear()
@@ -382,6 +414,10 @@ internal class AppleBluetoothProvider : BluetoothProvider {
             notifyWaiters.clear()
             notificationListener = null
             disconnectionListener = null
+            sw
+        }
+        for (waiter in waitersToCancel) {
+            waiter.cancel()
         }
     }
 
@@ -500,8 +536,17 @@ internal class AppleBluetoothProvider : BluetoothProvider {
 
     private inner class CentralDelegate : NSObject(), CBCentralManagerDelegateProtocol {
         override fun centralManagerDidUpdateState(central: CBCentralManager) {
-            lock.withLock {
-                lastState = central.state()
+            val currentState = central.state()
+            val waiters = lock.withLock {
+                lastState = currentState
+                if (currentState != CBManagerStateUnknown && stateWaiters.isNotEmpty()) {
+                    stateWaiters.toList().also { stateWaiters.clear() }
+                } else {
+                    emptyList()
+                }
+            }
+            for (waiter in waiters) {
+                waiter.complete(currentState)
             }
         }
 
@@ -706,3 +751,5 @@ internal class AppleBluetoothProvider : BluetoothProvider {
         }
     }
 }
+
+internal actual fun createPlatformBluetoothProvider(): BluetoothProvider = AppleBluetoothProvider()

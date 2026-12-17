@@ -11,9 +11,11 @@ import com.nexustools.knode.model.KNodeUtilInspectOptions
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
+import kotlinx.coroutines.CancellationException
 
 private class MemoryWritable(
-    private val throwOnWrite: Boolean = false
+    private val throwOnWrite: Boolean = false,
+    private val customThrowable: Throwable? = null
 ) : KNodeWritable {
     private val out = StringBuilder()
     override val isWritable: Boolean = true
@@ -24,6 +26,7 @@ private class MemoryWritable(
     override val isDisposed: Boolean = false
 
     override fun write(buffer: KNodeBuffer): Boolean {
+        customThrowable?.let { throw it }
         if (throwOnWrite) throw IllegalStateException("write boom")
         out.append(buffer.toString())
         bytesWritten += buffer.length
@@ -130,6 +133,24 @@ val knodeConsoleSuite = jestSuite("KNodeConsole") {
                 )
             )
             silentConsole.log("ignored error")
+            expect(silentConsole.ignoredErrorCount()).toBe(1)
+            expect(silentConsole.lastIgnoredError()?.message).toBe("write boom")
+
+            val cancelConsole = Console(
+                stdout = MemoryWritable(customThrowable = CancellationException("cancelled")),
+                ignoreErrors = true
+            )
+            expect { cancelConsole.log("propagate cancel") }.toThrow(CancellationException::class)
+
+            val fatalErrorConsole = Console(
+                stdout = MemoryWritable(customThrowable = AssertionError("fatal")),
+                ignoreErrors = true
+            )
+            expect { fatalErrorConsole.log("propagate error") }.toThrow(AssertionError::class)
+
+            val strictConsole = Console(stdout = failingOut, ignoreErrors = false)
+            expect { strictConsole.log("rethrow") }.toThrow(IllegalStateException::class)
+
             val derived = c.createConsole(stdout, stderr)
             derived.log("derived-ok")
             expect(stdout.text()).toContain("derived-ok\n")

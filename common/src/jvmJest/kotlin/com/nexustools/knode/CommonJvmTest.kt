@@ -164,5 +164,71 @@ val commonJvmSuite = jestSuite("CommonJvm") {
             releaser.join()
             expect(trace.contains("ref-released")).toBe(true)
         }
+
+        it("foregroundContentionAndSuspendingCancellationHandoffWorkSafely") {
+            // 1. Blocking acquireForegroundBlocking while AUTO_PUMPING has an in-flight tick (line 781)
+            val loop1 = KNodeEventLoop(autoPump = true)
+            val inTick = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val gate = KNodePlatformWaitSignal()
+            loop1.setTimeout(0L) {
+                inTick.complete(Unit)
+                gate.awaitMillis(35L)
+            }
+            kotlinx.coroutines.withTimeout(2_000L) { inTick.await() }
+            var ranSecond = false
+            loop1.nextTick { ranSecond = true }
+            expect(loop1.run()).toBe(0)
+            expect(ranSecond).toBe(true)
+            loop1.setAutoPumpEnabled(false)
+
+            // 2. Blocking runOnce waiting on concurrent FOREGROUND runner (line 796)
+            val loop2 = KNodeEventLoop()
+            val fgEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+            loop2.addRef()
+            val fgThread = thread {
+                loop2.nextTick {
+                    fgEntered.complete(Unit)
+                }
+                loop2.setTimeout(30L) {
+                    loop2.removeRef()
+                }
+                loop2.run()
+            }
+            kotlinx.coroutines.withTimeout(2_000L) { fgEntered.await() }
+            loop2.runOnce()
+            fgThread.join()
+
+            // 3. Suspending runAsync waiting on in-flight AUTO_PUMPING tick, then cancelled mid-handoff (lines 834, 846-867)
+            val loop3 = KNodeEventLoop(autoPump = true)
+            val pumpBusy = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val releasePump = KNodePlatformWaitSignal()
+            loop3.setTimeout(0L) {
+                pumpBusy.complete(Unit)
+                releasePump.awaitMillis(200L)
+            }
+            kotlinx.coroutines.withTimeout(2_000L) { pumpBusy.await() }
+            val cancelJob = kotlinx.coroutines.CoroutineScope(Dispatchers.Default).launch {
+                loop3.runAsync()
+            }
+            delay(25L)
+            cancelJob.cancel()
+            cancelJob.join()
+            releasePump.signal()
+            loop3.setAutoPumpEnabled(false)
+            loop3.stop(0)
+
+            // 4. Suspending runAsync waiting while FOREGROUND is active (line 837)
+            val loop4 = KNodeEventLoop()
+            val fg4 = kotlinx.coroutines.CompletableDeferred<Unit>()
+            loop4.addRef()
+            val t4 = thread {
+                loop4.nextTick { fg4.complete(Unit) }
+                loop4.setTimeout(25L) { loop4.removeRef() }
+                loop4.run()
+            }
+            kotlinx.coroutines.withTimeout(2_000L) { fg4.await() }
+            expect(loop4.runAsync()).toBe(0)
+            t4.join()
+        }
     }
 }

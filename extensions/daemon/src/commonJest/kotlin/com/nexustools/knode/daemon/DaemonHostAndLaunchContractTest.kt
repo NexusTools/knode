@@ -5,6 +5,7 @@ import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -304,5 +305,30 @@ val daemonHostAndLaunchContractSuite: JestSuiteNode = jestSuite("DaemonHostAndLa
         } finally {
             crashBridge.close()
         }
+
+        val defaultStderrLogs = DaemonLogBuffer()
+        val defaultStderrCode = DaemonHost.run(
+            contract = DaemonLaunchContract(endpointName = "default-stderr-ep"),
+            service = dummyService,
+            bridge = DaemonIpcBridge(throwingTransport),
+            registerSignalHandlers = false,
+            logBuffer = defaultStderrLogs
+        )
+        expect(defaultStderrCode).toEqual(DaemonExitCodes.IPC_BIND_FAILED)
+        expect(defaultStderrLogs.filter(minimumLevel = DaemonLogLevel.ERROR).size).toEqual(1)
+
+        var cancellationPropagated = false
+        try {
+            DaemonHost.run(
+                contract = DaemonLaunchContract(endpointName = "cancel-stderr-ep"),
+                service = dummyService,
+                bridge = DaemonIpcBridge(throwingTransport),
+                registerSignalHandlers = false,
+                stderrWriter = { throw CancellationException("cancelled stderr diagnostic") }
+            )
+        } catch (_: CancellationException) {
+            cancellationPropagated = true
+        }
+        expect(cancellationPropagated).toBe(true)
     }
 }

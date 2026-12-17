@@ -5,43 +5,18 @@ package com.nexustools.knode.web
 import com.nexustools.knode.api.KNodeAsyncHook
 import com.nexustools.knode.api.KNodeAsyncHooksModule
 import com.nexustools.knode.api.KNodeAsyncLocalStorage
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.model.KNodeAsyncHookCallbacks
 import kotlin.js.ExperimentalWasmJsInterop
 
 /**
  * Browser implementation of `node:async_hooks` providing [KNodeAsyncLocalStorage] propagation
- * and execution async ID tracking in single-threaded browser/worker contexts.
+ * and execution async ID tracking in single-threaded browser/worker contexts, while failing fast
+ * with [KNodeUnsupportedCapabilityException] for native `createHook` lifecycle instrumentation.
  */
 object WebAsyncHooksModule : KNodeAsyncHooksModule {
-    private val hooks = mutableListOf<WebHook>()
     private var currentAsyncId: Long = 1L
     private var currentTriggerId: Long = 0L
-
-    private class WebHook(
-        val callbacks: KNodeAsyncHookCallbacks
-    ) : KNodeAsyncHook {
-        var enabled: Boolean = false
-        override var isDisposed: Boolean = false
-
-        override fun enable(): KNodeAsyncHook {
-            if (!isDisposed && !enabled) {
-                enabled = true
-                hooks.add(this)
-            }
-            return this
-        }
-
-        override fun disable(): KNodeAsyncHook {
-            enabled = false
-            hooks.remove(this)
-            return this
-        }
-
-        override fun dispose() {
-            isDisposed = true
-            disable()
-        }
-    }
 
     private class WebAsyncLocalStorage<T> : KNodeAsyncLocalStorage<T> {
         private var hasStore: Boolean = false
@@ -94,7 +69,10 @@ object WebAsyncHooksModule : KNodeAsyncHooksModule {
         WebOpaqueHandle(WebPlatformBridge.globalThisObject())
 
     override fun createHook(callbacks: KNodeAsyncHookCallbacks): KNodeAsyncHook =
-        WebHook(callbacks)
+        throw KNodeUnsupportedCapabilityException(
+            capability = "async_hooks.createHook",
+            message = "async_hooks.createHook is unsupported in browser sandboxes"
+        )
 
     override fun <T> createAsyncLocalStorage(): KNodeAsyncLocalStorage<T> =
         WebAsyncLocalStorage()

@@ -29,11 +29,10 @@ val knodeJvmAsyncFileChannelSupportSuite = jestSuite("KNodeJvmAsyncFileChannelSu
                     KNodeJvmAsyncFileChannelSupport.writeAsync(
                         ch,
                         position = 0L,
-                        buffer = KNodeBuffer.from("async-io-payload"),
-                        eventLoop = loop
+                        buffer = KNodeBuffer.from("async-io-payload")
                     ).thenCompose { written ->
                         bytesWritten = written
-                        KNodeJvmAsyncFileChannelSupport.readAsync(ch, position = 0L, length = 32, eventLoop = loop)
+                        KNodeJvmAsyncFileChannelSupport.readAsync(ch, position = 0L, length = 32)
                     }.thenCompose { buf ->
                         readBack = buf
                         KNodeJvmAsyncFileChannelSupport.readAsync(ch, position = 1024L, length = 16, eventLoop = loop)
@@ -67,6 +66,25 @@ val knodeJvmAsyncFileChannelSupportSuite = jestSuite("KNodeJvmAsyncFileChannelSu
                 expect(readErr?.cause).toBeNotNull()
             } finally {
                 Files.deleteIfExists(tempFile)
+            }
+        }
+
+        it("killsChildProcessWithPosixSignalsOnUnix") {
+            if (!System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+                val p1 = ProcessBuilder("/bin/sleep", "5").start()
+                try {
+                    expect(KNodeJvmPlatformRuntime.killProcess(p1.pid().toInt(), "SIGTERM")).toBe(true)
+                    p1.waitFor()
+                } finally {
+                    p1.destroyForcibly()
+                }
+                val p2 = ProcessBuilder("/bin/sleep", "5").start()
+                try {
+                    expect(KNodeJvmPlatformRuntime.killProcess(p2.pid().toInt(), "SIGKILL")).toBe(true)
+                    p2.waitFor()
+                } finally {
+                    p2.destroyForcibly()
+                }
             }
         }
     }

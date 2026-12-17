@@ -47,12 +47,19 @@ open class KNodeTestingConfig {
     /**
      * Allows bridging legacy `*Test` source sets onto the `jest` compilation tree.
      */
-    open var allowLegacyTestSourceSets: Boolean = true
+    open var allowLegacyTestSourceSets: Boolean = false
 
     /**
      * Rejects skipped tests (`xit`/`it.skip`), `TODO()`, and tautological assertions in test sources.
      */
     open var enforceAntiCheat: Boolean = true
+
+    /**
+     * Enables static hygiene verification (`runCatching`, empty `catch (_: ...)`, CAS spinlocks,
+     * `system()`/`popen()`) on `*Main`/`main` production sources when explicitly configured.
+     * Defaults to `true` on `knode` modules and `false` on downstream projects.
+     */
+    open var enforceMainSourceHygiene: Boolean? = null
 
     /**
      * Automatically wires `com.nexustools.knode.jest:core` onto the `commonJest` / `jest` source set.

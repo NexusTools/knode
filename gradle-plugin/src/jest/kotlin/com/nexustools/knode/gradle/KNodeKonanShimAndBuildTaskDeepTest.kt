@@ -341,7 +341,7 @@ private fun buildSmallStandardCoffWithWeakKotlin(): ByteArray {
     return out
 }
 
-private fun writeEmbeddableWithMainKtJar(jarFile: File) {
+internal fun writeEmbeddableWithMainKtJar(jarFile: File) {
     JarOutputStream(jarFile.outputStream().buffered()).use { jos ->
         val entries = mapOf(
             "org/jetbrains/kotlin/backend/konan/driver/phases/TopLevelPhasesKt.class" to

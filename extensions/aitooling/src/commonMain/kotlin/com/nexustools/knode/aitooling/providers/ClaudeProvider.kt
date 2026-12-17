@@ -7,6 +7,7 @@ import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.codecs.BinaryObjectCodec
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.model.KNodeFetchRequestInit
+import kotlinx.coroutines.CancellationException
 
 /**
  * Direct completion provider for Anthropic Claude (`/v1/messages`).
@@ -20,8 +21,17 @@ open class ClaudeProvider(
 ) : BaseAIProvider(customPricing) {
     override val providerId: String = "claude"
 
-    protected val resolvedApiKey: String = apiKey.ifBlank { "dummy-key" }
-    val baseUrl: String = (baseUrl ?: "https://api.anthropic.com").trim().trimEnd('/')
+    protected val resolvedApiKey: String = apiKey.trim()
+    val baseUrl: String = (baseUrl?.takeIf { it.isNotBlank() } ?: DEFAULT_BASE_URL).trim().trimEnd('/')
+
+    init {
+        if (this.baseUrl == DEFAULT_BASE_URL && resolvedApiKey.isBlank()) {
+            throw KNodeException(
+                message = "Anthropic Claude API key is required for $DEFAULT_BASE_URL.",
+                code = "ERR_MISSING_API_KEY"
+            )
+        }
+    }
 
     private fun messagesEndpoint(): String =
         if (baseUrl.endsWith("/v1")) "$baseUrl/messages" else "$baseUrl/v1/messages"
@@ -129,6 +139,7 @@ open class ClaudeProvider(
             val parsed = try {
                 AnthropicWire.parseSseJson(dataStr, toolIdx)
             } catch (err: Throwable) {
+                if (err is CancellationException) throw err
                 throw KNodeException("Malformed Claude SSE JSON line: ${err.message}", err, "ERR_SSE_PARSE")
             }
             toolIdx = parsed.nextToolCallIndex
@@ -152,5 +163,9 @@ open class ClaudeProvider(
             outputTokens = outputTokens,
             costUSD = usage.totalCostUSD
         )
+    }
+
+    internal companion object {
+        const val DEFAULT_BASE_URL = "https://api.anthropic.com"
     }
 }

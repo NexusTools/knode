@@ -339,7 +339,7 @@ class URL(
             val rawPath = if (slashIdx < 0) "/" else withoutDouble.substring(slashIdx)
             if (isWindowsDriveLetter(rawHost) && !withoutDouble.startsWith("/")) {
                 hostState = ""
-                pathSegments = resolvePathSegments("/$withoutDouble", isSpecial = true)
+                pathSegments = resolvePathSegments("/${normalizeWindowsDrivePipe(withoutDouble)}", isSpecial = true)
             } else {
                 val parsedHost = if (rawHost.equals("localhost", ignoreCase = true) || rawHost.isEmpty()) {
                     ""
@@ -347,13 +347,19 @@ class URL(
                     parseHost(rawHost, special = true, allowEmpty = true) ?: throw invalidUrlError("file:$afterScheme")
                 }
                 hostState = parsedHost
-                pathSegments = resolvePathSegments(rawPath, isSpecial = true)
+                val normalizedPath = if (parsedHost.isEmpty()) {
+                    val trimmedRaw = rawPath.trimStart('/')
+                    if (isWindowsDriveLetterPrefix(trimmedRaw)) "/${normalizeWindowsDrivePipe(trimmedRaw)}" else rawPath
+                } else {
+                    rawPath
+                }
+                pathSegments = resolvePathSegments(normalizedPath, isSpecial = true)
             }
         } else {
             val slashPath = body.trimStart('/')
             if (isWindowsDriveLetterPrefix(slashPath)) {
                 hostState = ""
-                pathSegments = resolvePathSegments("/$slashPath", isSpecial = true)
+                pathSegments = resolvePathSegments("/${normalizeWindowsDrivePipe(slashPath)}", isSpecial = true)
             } else if (body.startsWith("/")) {
                 hostState = baseUrl?.takeIf { it.protocolState == "file:" }?.hostState ?: ""
                 pathSegments = resolvePathSegments(body, isSpecial = true)
@@ -822,6 +828,9 @@ class URL(
         private fun isWindowsDriveLetterPrefix(s: String): Boolean =
             s.length >= 2 && s[0].isAsciiLetter() && (s[1] == ':' || s[1] == '|') &&
                 (s.length == 2 || s[2] == '/' || s[2] == '\\' || s[2] == '?' || s[2] == '#')
+
+        private fun normalizeWindowsDrivePipe(s: String): String =
+            if (s.length >= 2 && s[1] == '|') "${s[0]}:${s.substring(2)}" else s
 
         private fun percentEncodeUserinfo(str: String): String = percentEncode(str) { b ->
             b <= 0x20 || b >= 0x7F || b == '"'.code || b == '#'.code || b == '<'.code || b == '>'.code ||

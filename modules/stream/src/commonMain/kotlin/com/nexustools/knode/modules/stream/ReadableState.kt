@@ -33,6 +33,7 @@ internal class ReadableState(
     private var errored: Throwable? = null
     private var reading = false
     private var pushedDuringRead = false
+    private var inFlightDataCount = 0
     private val waiters = mutableListOf<Pair<Int, com.nexustools.knode.promise.KNodePromiseResolvers<KNodeBuffer?>>>()
 
     var byteOrder: KNodeByteOrder = KNodeByteOrder.LITTLE_ENDIAN
@@ -59,7 +60,7 @@ internal class ReadableState(
             val shouldContinue = lock.withLock {
                 if (disposedFlag || eofPushed) return@withLock false
                 eofPushed = true
-                if (queue.isEmpty()) {
+                if (queue.isEmpty() && inFlightDataCount == 0) {
                     waitersToComplete = waiters.map { it.second }
                     waiters.clear()
                     if (!endEmitted) {
@@ -104,6 +105,7 @@ internal class ReadableState(
                 directWaiter = resolver
             } else if (!pausedFlag && flowingActivated && emitter.listenerCount("data") > 0 && queue.isEmpty()) {
                 bytesReadCount += chunk.length.toLong()
+                inFlightDataCount++
                 emitFlowingChunk = chunk
             } else {
                 queue.addLast(chunk)
@@ -120,7 +122,11 @@ internal class ReadableState(
             return belowHwm
         }
         if (emitFlowingChunk != null) {
-            emitter.emit("data", emitFlowingChunk)
+            try {
+                emitter.emit("data", emitFlowingChunk)
+            } finally {
+                completeInFlightDataDelivery()
+            }
             return belowHwm
         }
         if (!lock.withLock { pausedFlag }) {
@@ -172,6 +178,11 @@ internal class ReadableState(
 
     fun readAll(readable: KNodeReadable): KNodePromise<KNodeBuffer> {
         val loop = KNodeEventLoop.current()
+        val initialErr = lock.withLock { errored }
+        if (initialErr != null) {
+            return KNodePromise.reject(initialErr, loop)
+        }
+        val readLock = KNodePlatformLock()
         val resolvers = KNodePromise.withResolvers<KNodeBuffer>(loop)
         val chunks = mutableListOf<KNodeBuffer>()
         var settled = false
@@ -186,34 +197,83 @@ internal class ReadableState(
             closeDisp?.dispose()
         }
         endDisp = readable.onEnd {
-            if (!settled) {
-                settled = true
+            val result = readLock.withLock {
+                if (settled) null else {
+                    settled = true
+                    if (chunks.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(chunks)
+                }
+            }
+            if (result != null) {
                 cleanup()
-                resolvers.resolve(if (chunks.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(chunks))
+                resolvers.resolve(result)
             }
         }
         errDisp = readable.onError { err ->
-            if (!settled) {
-                settled = true
+            val shouldReject = readLock.withLock {
+                if (settled) false else {
+                    settled = true
+                    true
+                }
+            }
+            if (shouldReject) {
                 cleanup()
                 resolvers.reject(err)
             }
         }
         closeDisp = readable.onClose {
-            if (!settled) {
-                settled = true
+            val streamErr = lock.withLock { errored }
+            val outcome = readLock.withLock {
+                if (settled) null else {
+                    settled = true
+                    if (streamErr != null) {
+                        streamErr to null
+                    } else {
+                        val buf = if (chunks.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(chunks)
+                        null to buf
+                    }
+                }
+            }
+            if (outcome != null) {
                 cleanup()
-                resolvers.resolve(if (chunks.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(chunks))
+                val (err, buf) = outcome
+                if (err != null) {
+                    resolvers.reject(err)
+                } else {
+                    resolvers.resolve(buf!!)
+                }
             }
         }
         dataDisp = readable.onData { buf ->
-            if (!settled) chunks.add(buf)
+            readLock.withLock {
+                if (!settled) chunks.add(buf)
+            }
         }
-        if (!settled && readable.isEnded) {
-            settled = true
-            cleanup()
-            resolvers.resolve(if (chunks.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(chunks))
-        } else if (!settled) {
+        val lateErr = lock.withLock { errored }
+        if (lateErr != null) {
+            val shouldReject = readLock.withLock {
+                if (settled) false else {
+                    settled = true
+                    true
+                }
+            }
+            if (shouldReject) {
+                cleanup()
+                resolvers.reject(lateErr)
+            }
+            return resolvers.promise
+        }
+        if (readable.isEnded) {
+            val result = readLock.withLock {
+                if (settled) null else {
+                    settled = true
+                    if (chunks.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(chunks)
+                }
+            }
+            if (result != null) {
+                cleanup()
+                resolvers.resolve(result)
+            }
+        } else if (!readLock.withLock { settled }) {
             readable.resume()
         }
         return resolvers.promise
@@ -254,6 +314,11 @@ internal class ReadableState(
 
     fun pipe(readable: KNodeReadable, destination: KNodeWritable, endDestination: Boolean): KNodePromise<Long> {
         val loop = KNodeEventLoop.current()
+        val initialErr = lock.withLock { errored }
+        if (initialErr != null) {
+            return KNodePromise.reject(initialErr, loop)
+        }
+        val pipeLock = KNodePlatformLock()
         val resolvers = KNodePromise.withResolvers<Long>(loop)
         var totalBytes = 0L
         var settled = false
@@ -261,6 +326,7 @@ internal class ReadableState(
         var drainDisp: KNodeDisposable? = null
         var endDisp: KNodeDisposable? = null
         var errDisp: KNodeDisposable? = null
+        var closeDisp: KNodeDisposable? = null
         var dstErrDisp: KNodeDisposable? = null
 
         fun cleanup() {
@@ -268,54 +334,83 @@ internal class ReadableState(
             drainDisp?.dispose()
             endDisp?.dispose()
             errDisp?.dispose()
+            closeDisp?.dispose()
             dstErrDisp?.dispose()
         }
 
+        fun failPipe(err: Throwable) {
+            val shouldReject = pipeLock.withLock {
+                if (settled) false else {
+                    settled = true
+                    true
+                }
+            }
+            if (shouldReject) {
+                cleanup()
+                resolvers.reject(err)
+            }
+        }
+
         fun finishPipe() {
-            if (settled) return
-            settled = true
+            val finalBytes = pipeLock.withLock {
+                if (settled) null else {
+                    settled = true
+                    totalBytes
+                }
+            } ?: return
             cleanup()
             if (endDestination) {
                 destination.end().then {
-                    resolvers.resolve(totalBytes)
+                    resolvers.resolve(finalBytes)
                 }.catchError { err ->
                     resolvers.reject(err)
                 }
             } else {
-                resolvers.resolve(totalBytes)
+                resolvers.resolve(finalBytes)
             }
         }
 
         drainDisp = destination.onDrain {
-            if (!settled) readable.resume()
+            if (!pipeLock.withLock { settled }) readable.resume()
         }
         endDisp = readable.onEnd {
             finishPipe()
         }
         errDisp = readable.onError { err ->
-            if (!settled) {
-                settled = true
-                cleanup()
-                resolvers.reject(err)
+            failPipe(err)
+        }
+        closeDisp = readable.onClose {
+            val streamErr = lock.withLock { errored }
+            if (streamErr != null) {
+                failPipe(streamErr)
+            } else if (!readable.isEnded) {
+                failPipe(KNodeException("Readable stream closed before end", code = "ERR_STREAM_PREMATURE_CLOSE"))
+            } else {
+                finishPipe()
             }
         }
         dstErrDisp = destination.onError { err ->
-            if (!settled) {
-                settled = true
-                cleanup()
-                resolvers.reject(err)
-            }
+            failPipe(err)
         }
         dataDisp = readable.onData { chunk ->
-            totalBytes += chunk.length.toLong()
-            val canContinue = destination.write(chunk)
+            if (pipeLock.withLock { settled }) return@onData
+            val canContinue = try {
+                pipeLock.withLock { totalBytes += chunk.length.toLong() }
+                destination.write(chunk)
+            } catch (err: Throwable) {
+                failPipe(err)
+                return@onData
+            }
             if (!canContinue) {
                 readable.pause()
             }
         }
-        if (!settled && readable.isEnded) {
+        val lateErr = lock.withLock { errored }
+        if (lateErr != null) {
+            failPipe(lateErr)
+        } else if (readable.isEnded) {
             finishPipe()
-        } else {
+        } else if (!pipeLock.withLock { settled }) {
             readable.resume()
         }
         return resolvers.promise
@@ -335,7 +430,7 @@ internal class ReadableState(
         return disp
     }
 
-    fun fail(error: Throwable) {
+    fun fail(error: Throwable, emitOnlyIfListened: Boolean = false) {
         var waitersCopy: List<com.nexustools.knode.promise.KNodePromiseResolvers<KNodeBuffer?>> = emptyList()
         val shouldEmit = lock.withLock {
             if (errored != null || disposedFlag) return@withLock false
@@ -346,7 +441,9 @@ internal class ReadableState(
         }
         if (!shouldEmit) return
         for (w in waitersCopy) w.reject(error)
-        emitter.emit("error", error)
+        if (!emitOnlyIfListened || emitter.listenerCount("error") > 0) {
+            emitter.emit("error", error)
+        }
     }
 
     fun markDisposed() {
@@ -359,7 +456,7 @@ internal class ReadableState(
             queuedBytes = 0
             waitersCopy = waiters.map { it.second }
             waiters.clear()
-            if (eofPushed && !endEmitted) {
+            if (eofPushed && !endEmitted && inFlightDataCount == 0) {
                 endEmitted = true
                 emitEndNow = true
             }
@@ -412,6 +509,24 @@ internal class ReadableState(
         }
     }
 
+    private fun completeInFlightDataDelivery() {
+        var waitersToComplete: List<com.nexustools.knode.promise.KNodePromiseResolvers<KNodeBuffer?>> = emptyList()
+        var emitEndNow = false
+        lock.withLock {
+            if (inFlightDataCount > 0) inFlightDataCount--
+            if (inFlightDataCount == 0 && queue.isEmpty() && eofPushed && !endEmitted) {
+                endEmitted = true
+                emitEndNow = true
+                waitersToComplete = waiters.map { it.second }
+                waiters.clear()
+            }
+        }
+        for (w in waitersToComplete) w.resolve(null)
+        if (emitEndNow) {
+            emitter.emit("end")
+        }
+    }
+
     private fun drainToFlowing() {
         while (true) {
             var nextChunk: KNodeBuffer? = null
@@ -422,8 +537,9 @@ internal class ReadableState(
                 }
                 if (queue.isNotEmpty()) {
                     nextChunk = dequeueBytesLocked(Int.MAX_VALUE)
+                    inFlightDataCount++
                 }
-                if (queue.isEmpty() && eofPushed && !endEmitted) {
+                if (nextChunk == null && queue.isEmpty() && eofPushed && !endEmitted && inFlightDataCount == 0) {
                     endEmitted = true
                     shouldEmitEnd = true
                 }
@@ -431,7 +547,24 @@ internal class ReadableState(
             }
             if (!canDrain) return
             if (nextChunk != null) {
-                emitter.emit("data", nextChunk)
+                try {
+                    emitter.emit("data", nextChunk)
+                } finally {
+                    val emitDeferredEnd = lock.withLock {
+                        if (inFlightDataCount > 0) inFlightDataCount--
+                        if (inFlightDataCount == 0 && queue.isEmpty() && eofPushed && !endEmitted &&
+                            (pausedFlag || !flowingActivated || emitter.listenerCount("data") == 0)
+                        ) {
+                            endEmitted = true
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (emitDeferredEnd) {
+                        emitter.emit("end")
+                    }
+                }
             }
             if (shouldEmitEnd) {
                 emitter.emit("end")

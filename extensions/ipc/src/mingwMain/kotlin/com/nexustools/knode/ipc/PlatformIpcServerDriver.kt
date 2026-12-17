@@ -26,8 +26,10 @@ import platform.windows.CancelIoEx
 import platform.windows.CloseHandle
 import platform.windows.ConnectNamedPipe
 import platform.windows.CreateEventW
+import platform.windows.CreateMutexW
 import platform.windows.CreateNamedPipeW
 import platform.windows.DisconnectNamedPipe
+import platform.windows.ERROR_ALREADY_EXISTS
 import platform.windows.ERROR_IO_PENDING
 import platform.windows.ERROR_PIPE_CONNECTED
 import platform.windows.FILE_FLAG_FIRST_PIPE_INSTANCE
@@ -66,6 +68,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
     private var stopEvent: HANDLE? = null
     private var connectEvent: HANDLE? = null
     private var doneEvent: HANDLE? = null
+    private var instanceMutex: HANDLE? = null
     private val stopped = AtomicBoolean(true)
     private val eventRefs = AtomicInt(0)
 
@@ -93,13 +96,27 @@ internal actual class PlatformIpcServerDriver actual constructor() {
             osHint = "windows"
         )
         val pipeName = resolved.endpointAddress
-        val sEvent = CreateEventW(null, 1, 0, null) ?: return false
+        val mutexSuffix = pipeName.removePrefix("\\\\.\\pipe\\").replace('\\', '_').replace('/', '_')
+        val mutexName = "Local\\knode.ipc.pipe.$mutexSuffix"
+        val lockMutex = WindowsNamedPipeSecurity.withCurrentUserPipeSecurityAttributes { saPtr ->
+            CreateMutexW(saPtr, 0, mutexName)
+        } ?: return false
+        if (platform.windows.GetLastError().toInt() == ERROR_ALREADY_EXISTS) {
+            CloseHandle(lockMutex)
+            return false
+        }
+        val sEvent = CreateEventW(null, 1, 0, null)
+        if (sEvent == null) {
+            CloseHandle(lockMutex)
+            return false
+        }
         val cEvent = CreateEventW(null, 1, 0, null)
         val dEvent = CreateEventW(null, 1, 0, null)
         if (cEvent == null || dEvent == null) {
             CloseHandle(sEvent)
             cEvent?.let { CloseHandle(it) }
             dEvent?.let { CloseHandle(it) }
+            CloseHandle(lockMutex)
             return false
         }
 
@@ -109,6 +126,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
             CloseHandle(sEvent)
             CloseHandle(cEvent)
             CloseHandle(dEvent)
+            CloseHandle(lockMutex)
             return false
         }
 
@@ -121,6 +139,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
         stopEvent = sEvent
         connectEvent = cEvent
         doneEvent = dEvent
+        instanceMutex = lockMutex
         boundAddress = resolved
         stopped.store(false)
         eventRefs.store(2)
@@ -235,14 +254,19 @@ internal actual class PlatformIpcServerDriver actual constructor() {
         val sEvent = stopEvent
         val cEvent = connectEvent
         val dEvent = doneEvent
+        val mutex = instanceMutex
         stopEvent = null
         connectEvent = null
         doneEvent = null
+        instanceMutex = null
         if (sEvent != null) {
             SetEvent(sEvent)
         }
         if (dEvent != null) {
             WaitForSingleObject(dEvent, 2_000u)
+        }
+        if (mutex != null) {
+            CloseHandle(mutex)
         }
         acceptJob?.cancel()
         acceptJob = null

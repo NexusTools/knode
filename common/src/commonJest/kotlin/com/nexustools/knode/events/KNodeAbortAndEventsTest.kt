@@ -77,7 +77,7 @@ val knodeAbortAndEventsSuite = jestSuite("KNodeAbortAndEvents") {
             val loop = KNodeEventLoop()
             val timed = KNodeAbortSignal.timeout(0L, loop)
             expect(timed.aborted).toBe(false)
-            loop.run()
+            loop.runAsync()
             expect(timed.aborted).toBe(true)
             expect((timed.reason as? KNodeException)?.code).toBe("TimeoutError")
         }
@@ -134,6 +134,26 @@ val knodeAbortAndEventsSuite = jestSuite("KNodeAbortAndEvents") {
             target.addEventListener("stop", { trace.add("second-skipped") })
             expect(target.dispatchEvent(KNodeEvent("stop"))).toBe(true)
             expect(trace).toEqual(listOf("first"))
+        }
+
+        it("coversTimeoutDefaultLoopAndCancelledAbortDisposable") {
+            val loop = KNodeEventLoop()
+            lateinit var defaultLoopTimed: KNodeAbortSignal
+            loop.withCurrent {
+                defaultLoopTimed = KNodeAbortSignal.timeout(1L)
+            }
+            loop.runAsync()
+            expect(defaultLoopTimed.aborted).toBe(true)
+            expect((defaultLoopTimed.reason as? KNodeException)?.code).toBe("TimeoutError")
+
+            // Empty removeEventListener and abort with null reason
+            val signal = KNodeAbortController()
+            signal.abort()
+            expect(signal.signal.reason is KNodeAbortError).toBe(true)
+            val target = KNodeEventTarget()
+            target.addEventListener("x", { })
+            target.removeEventListener("x", { })
+            expect(target.dispatchEvent(KNodeEvent("x"))).toBe(true)
         }
     }
 }

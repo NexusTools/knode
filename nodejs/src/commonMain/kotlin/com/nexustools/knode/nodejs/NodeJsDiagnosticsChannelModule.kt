@@ -5,6 +5,7 @@ package com.nexustools.knode.nodejs
 import com.nexustools.knode.api.KNodeDiagnosticsChannel
 import com.nexustools.knode.api.KNodeDiagnosticsChannelModule
 import com.nexustools.knode.api.KNodeTracingChannel
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.promise.KNodePromise
 import kotlin.js.ExperimentalWasmJsInterop
@@ -14,123 +15,133 @@ import kotlin.js.JsAny
  * 1:1 lazy wrapper over Node.js `node:diagnostics_channel`.
  */
 class NodeJsDiagnosticsChannelModule : KNodeDiagnosticsChannelModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:diagnostics_channel")
-    }
+    private var cached: NodeDiagnosticsChannelExternal? = null
+
+    private inline fun raw(): NodeDiagnosticsChannelExternal =
+        cached ?: loadNodeBuiltin<NodeDiagnosticsChannelExternal>("node:diagnostics_channel").also { cached = it }
 
     override fun channel(name: String): KNodeDiagnosticsChannel =
-        NativeChannel(NodeJsModuleBridge.call1(rawModule, "channel", NodeJsModuleBridge.fromString(name))!!)
+        NativeChannel(raw().channel(name))
 
     override fun hasSubscribers(name: String): Boolean =
-        NodeJsModuleBridge.asBoolean(
-            NodeJsModuleBridge.call1(rawModule, "hasSubscribers", NodeJsModuleBridge.fromString(name))
-        ) ?: false
+        raw().hasSubscribers(name)
 
     override fun subscribe(name: String, onMessage: (message: Any?, name: String) -> Unit): KNodeDisposable {
-        val fn = NodeJsModuleBridge.fn2 { msg, chName ->
-            onMessage(unwrapMessage(msg), NodeJsModuleBridge.asString(chName) ?: name)
+        val fn = jsFn2 { msg, chName ->
+            onMessage(NodeJsHelpers.fromJsValue(msg), jsAsString(chName) ?: name)
         }
-        NodeJsModuleBridge.call2(rawModule, "subscribe", NodeJsModuleBridge.fromString(name), fn)
+        raw().subscribe(name, fn)
         return object : KNodeDisposable {
             override var isDisposed: Boolean = false
             override fun dispose() {
                 if (!isDisposed) {
                     isDisposed = true
-                    NodeJsModuleBridge.call2(rawModule, "unsubscribe", NodeJsModuleBridge.fromString(name), fn)
+                    raw().unsubscribe(name, fn)
                 }
             }
         }
     }
 
     override fun tracingChannel(name: String): KNodeTracingChannel =
-        NativeTracingChannel(NodeJsModuleBridge.call1(rawModule, "tracingChannel", NodeJsModuleBridge.fromString(name))!!)
+        NativeTracingChannel(raw().tracingChannel(name))
 
-    private fun unwrapMessage(raw: JsAny?): Any? = NodeJsHelpers.fromJsValue(raw)
-
-    private fun wrapMessage(message: Any?): JsAny? = NodeJsHelpers.toJsValue(message)
-
-    private inner class NativeChannel(private val raw: JsAny) : KNodeDiagnosticsChannel {
+    private class NativeChannel(private val raw: NodeDiagnosticsChannelInstanceExternal) : KNodeDiagnosticsChannel {
         override val name: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "name")) ?: ""
+            get() = raw.name ?: ""
 
         override val hasSubscribers: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "hasSubscribers")) ?: false
+            get() = raw.hasSubscribers
 
         override fun publish(message: Any?) {
-            NodeJsModuleBridge.call1(raw, "publish", wrapMessage(message))
+            raw.publish(NodeJsHelpers.toJsValue(message))
         }
 
         override fun subscribe(onMessage: (message: Any?, name: String) -> Unit): KNodeDisposable {
-            val fn = NodeJsModuleBridge.fn2 { msg, chName ->
-                onMessage(unwrapMessage(msg), NodeJsModuleBridge.asString(chName) ?: name)
+            val fn = jsFn2 { msg, chName ->
+                onMessage(NodeJsHelpers.fromJsValue(msg), jsAsString(chName) ?: name)
             }
-            NodeJsModuleBridge.call1(raw, "subscribe", fn)
+            raw.subscribe(fn)
             return object : KNodeDisposable {
                 override var isDisposed: Boolean = false
                 override fun dispose() {
                     if (!isDisposed) {
                         isDisposed = true
-                        NodeJsModuleBridge.call1(raw, "unsubscribe", fn)
+                        raw.unsubscribe(fn)
                     }
                 }
             }
         }
     }
 
-    private inner class NativeTracingChannel(private val raw: JsAny) : KNodeTracingChannel {
+    private class NativeTracingChannel(private val raw: NodeTracingChannelExternal) : KNodeTracingChannel {
+        private var currentSyncError: Throwable? = null
+
         override val hasSubscribers: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "hasSubscribers")) ?: false
+            get() = raw.hasSubscribers
 
         override fun <R> traceSync(fn: () -> R, context: MutableMap<String, Any?>): R {
             val jsCtx = wrapContext(context)
             var result: R? = null
             var hasResult = false
-            val jsFn = NodeJsModuleBridge.fn0 {
-                result = fn()
-                hasResult = true
+            val prevSyncError = currentSyncError
+            currentSyncError = null
+            val jsFn = jsFn0Ret {
+                try {
+                    val r = fn()
+                    result = r
+                    hasResult = true
+                    NodeJsHelpers.toJsValue(r)
+                } catch (t: Throwable) {
+                    currentSyncError = t
+                    throw t
+                }
             }
             try {
-                NodeJsModuleBridge.call2(raw, "traceSync", jsFn, jsCtx)
+                raw.traceSync(jsFn, jsCtx)
             } finally {
+                currentSyncError = prevSyncError
                 syncBackContext(jsCtx, context)
             }
             @Suppress("UNCHECKED_CAST")
             if (hasResult) return result as R
-            throw IllegalStateException("traceSync function did not complete")
+            throw KNodeException(
+                message = "traceSync function did not complete",
+                code = "ERR_DIAGNOSTICS_CHANNEL"
+            )
         }
 
         override fun <R> tracePromise(fn: () -> KNodePromise<R>, context: MutableMap<String, Any?>): KNodePromise<R> {
-            val startCh = NodeJsModuleBridge.getProp(raw, "start")!!
-            val endCh = NodeJsModuleBridge.getProp(raw, "end")!!
-            val asyncStartCh = NodeJsModuleBridge.getProp(raw, "asyncStart")!!
-            val asyncEndCh = NodeJsModuleBridge.getProp(raw, "asyncEnd")!!
-            val errorCh = NodeJsModuleBridge.getProp(raw, "error")!!
+            val startCh = raw.start
+            val endCh = raw.end
+            val asyncStartCh = raw.asyncStart
+            val asyncEndCh = raw.asyncEnd
+            val errorCh = raw.error
 
             val jsCtx = wrapContext(context)
-            NodeJsModuleBridge.call1(startCh, "publish", jsCtx)
+            startCh.publish(jsCtx)
             val promise = try {
                 fn()
             } catch (t: Throwable) {
-                NodeJsModuleBridge.setProp(jsCtx, "error", NodeJsModuleBridge.toJsError(t))
-                NodeJsModuleBridge.call1(errorCh, "publish", jsCtx)
-                NodeJsModuleBridge.call1(endCh, "publish", jsCtx)
+                jsSetProp(jsCtx, "error", toJsError(t))
+                errorCh.publish(jsCtx)
+                endCh.publish(jsCtx)
                 syncBackContext(jsCtx, context)
                 throw t
             }
-            NodeJsModuleBridge.call1(endCh, "publish", jsCtx)
+            endCh.publish(jsCtx)
             return promise.then(
                 onFulfilled = { value ->
-                    NodeJsModuleBridge.setProp(jsCtx, "result", wrapMessage(value))
-                    NodeJsModuleBridge.call1(asyncStartCh, "publish", jsCtx)
-                    NodeJsModuleBridge.call1(asyncEndCh, "publish", jsCtx)
+                    jsSetProp(jsCtx, "result", NodeJsHelpers.toJsValue(value))
+                    asyncStartCh.publish(jsCtx)
+                    asyncEndCh.publish(jsCtx)
                     syncBackContext(jsCtx, context)
                     value
                 },
                 onRejected = { err ->
-                    NodeJsModuleBridge.setProp(jsCtx, "error", NodeJsModuleBridge.toJsError(err))
-                    NodeJsModuleBridge.call1(asyncStartCh, "publish", jsCtx)
-                    NodeJsModuleBridge.call1(errorCh, "publish", jsCtx)
-                    NodeJsModuleBridge.call1(asyncEndCh, "publish", jsCtx)
+                    jsSetProp(jsCtx, "error", toJsError(err))
+                    asyncStartCh.publish(jsCtx)
+                    errorCh.publish(jsCtx)
+                    asyncEndCh.publish(jsCtx)
                     syncBackContext(jsCtx, context)
                     throw err
                 }
@@ -144,54 +155,60 @@ class NodeJsDiagnosticsChannelModule : KNodeDiagnosticsChannelModule {
             onAsyncEnd: ((Map<String, Any?>) -> Unit)?,
             onError: ((Map<String, Any?>) -> Unit)?
         ): KNodeDisposable {
-            val handlers = NodeJsModuleBridge.newObject()
-            onStart?.let { cb ->
-                NodeJsModuleBridge.setProp(handlers, "start", NodeJsModuleBridge.fn1 { ctx -> cb(unwrapContext(ctx)) })
-            }
-            onEnd?.let { cb ->
-                NodeJsModuleBridge.setProp(handlers, "end", NodeJsModuleBridge.fn1 { ctx -> cb(unwrapContext(ctx)) })
-            }
-            onAsyncStart?.let { cb ->
-                NodeJsModuleBridge.setProp(handlers, "asyncStart", NodeJsModuleBridge.fn1 { ctx -> cb(unwrapContext(ctx)) })
-            }
-            onAsyncEnd?.let { cb ->
-                NodeJsModuleBridge.setProp(handlers, "asyncEnd", NodeJsModuleBridge.fn1 { ctx -> cb(unwrapContext(ctx)) })
-            }
-            onError?.let { cb ->
-                NodeJsModuleBridge.setProp(handlers, "error", NodeJsModuleBridge.fn1 { ctx -> cb(unwrapContext(ctx)) })
-            }
-            NodeJsModuleBridge.call1(raw, "subscribe", handlers)
+            val handlers = newJsObjectAs<NodeTracingChannelSubscribersExternal>()
+            onStart?.let { cb -> handlers.start = jsFn1 { ctx -> cb(unwrapContext(ctx)) } }
+            onEnd?.let { cb -> handlers.end = jsFn1 { ctx -> cb(unwrapContext(ctx)) } }
+            onAsyncStart?.let { cb -> handlers.asyncStart = jsFn1 { ctx -> cb(unwrapContext(ctx)) } }
+            onAsyncEnd?.let { cb -> handlers.asyncEnd = jsFn1 { ctx -> cb(unwrapContext(ctx)) } }
+            onError?.let { cb -> handlers.error = jsFn1 { ctx -> cb(unwrapContext(ctx)) } }
+            raw.subscribe(handlers)
             return object : KNodeDisposable {
                 override var isDisposed: Boolean = false
                 override fun dispose() {
                     if (!isDisposed) {
                         isDisposed = true
-                        NodeJsModuleBridge.call1(raw, "unsubscribe", handlers)
+                        raw.unsubscribe(handlers)
                     }
                 }
             }
         }
 
         private fun wrapContext(context: Map<String, Any?>): JsAny {
-            val obj = NodeJsModuleBridge.newObject()
+            val obj = newJsObject()
             for ((k, v) in context) {
-                NodeJsModuleBridge.setProp(obj, k, wrapMessage(v))
+                jsSetProp(obj, k, NodeJsHelpers.toJsValue(v))
             }
             return obj
         }
 
+        private fun unwrapContextValue(key: String, prop: JsAny?): Any? {
+            if (prop == null || jsIsNullOrUndefined(prop)) return null
+            if (key == "error") {
+                return currentSyncError ?: rawThrowableOrNull(prop) ?: mapJsFailure(prop)
+            }
+            if (jsTypeOf(prop) == "number") {
+                val d = jsAsDouble(prop) ?: return null
+                if (d.isFinite() && d % 1.0 == 0.0) {
+                    if (d >= Int.MIN_VALUE && d <= Int.MAX_VALUE) return d.toInt()
+                    if (d >= Long.MIN_VALUE.toDouble() && d <= Long.MAX_VALUE.toDouble()) return d.toLong()
+                }
+                return d
+            }
+            return NodeJsHelpers.fromJsValue(prop)
+        }
+
         private fun unwrapContext(rawCtx: JsAny?): Map<String, Any?> {
-            if (rawCtx == null || NodeJsModuleBridge.isNullOrUndefined(rawCtx)) return emptyMap()
+            if (rawCtx == null || jsIsNullOrUndefined(rawCtx)) return emptyMap()
             val out = linkedMapOf<String, Any?>()
-            for (k in NodeJsModuleBridge.objectKeys(rawCtx)) {
-                out[k] = unwrapMessage(NodeJsModuleBridge.getProp(rawCtx, k))
+            for (k in jsObjectKeys(rawCtx)) {
+                out[k] = unwrapContextValue(k, jsGetProp(rawCtx, k))
             }
             return out
         }
 
         private fun syncBackContext(jsCtx: JsAny, target: MutableMap<String, Any?>) {
-            for (k in NodeJsModuleBridge.objectKeys(jsCtx)) {
-                target[k] = unwrapMessage(NodeJsModuleBridge.getProp(jsCtx, k))
+            for (k in jsObjectKeys(jsCtx)) {
+                target[k] = unwrapContextValue(k, jsGetProp(jsCtx, k))
             }
         }
     }

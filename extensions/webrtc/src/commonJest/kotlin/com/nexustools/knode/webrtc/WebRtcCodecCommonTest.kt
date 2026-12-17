@@ -4,6 +4,9 @@ import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
+import com.nexustools.knode.webrtc.internal.DtlsCertificateGenerator
+import com.nexustools.knode.webrtc.internal.EcP256KeyGen
+import com.nexustools.knode.webrtc.internal.X25519KeyExchange
 
 @JestSuite
 val webRtcCodecCommonSuite: JestSuiteNode = jestSuite("WebRtcCodecCommonTest") {
@@ -134,5 +137,94 @@ val webRtcCodecCommonSuite: JestSuiteNode = jestSuite("WebRtcCodecCommonTest") {
         tampered[tampered.lastIndex] = (tampered[tampered.lastIndex].toInt() xor 0xFF).toByte()
         val tamperedDecoded = SctpAssociationCodec.decodePacket(tampered)
         expect(tamperedDecoded?.checksumValid).toBe(false)
+    }
+
+    it("computes exact RFC 7748 X25519 shared secret and rejects all-zero output", timeoutMs = 15_000L) {
+        fun hexToBytes(hex: String): ByteArray = ByteArray(hex.length / 2) { i ->
+            hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        val alicePriv = hexToBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        val alicePubExpected = hexToBytes("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+        val bobPriv = hexToBytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        val bobPubExpected = hexToBytes("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+        val sharedExpected = hexToBytes("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+
+        val alicePub = X25519KeyExchange.scalarMultBase(alicePriv)
+        val bobPub = X25519KeyExchange.scalarMultBase(bobPriv)
+        expect(alicePub.toList()).toEqual(alicePubExpected.toList())
+        expect(bobPub.toList()).toEqual(bobPubExpected.toList())
+
+        val sharedAB = X25519KeyExchange.scalarMult(alicePriv, bobPub)
+        val sharedBA = X25519KeyExchange.scalarMult(bobPriv, alicePub)
+        expect(sharedAB.toList()).toEqual(sharedExpected.toList())
+        expect(sharedBA.toList()).toEqual(sharedExpected.toList())
+        expect(X25519KeyExchange.isAllZero(sharedAB)).toBe(false)
+
+        val lowOrderZero = X25519KeyExchange.scalarMult(alicePriv, ByteArray(32))
+        expect(X25519KeyExchange.isAllZero(lowOrderZero)).toBe(true)
+    }
+
+    it("computes RFC 6979 NIST P-256 base-point multiplication accurately", timeoutMs = 15_000L) {
+        fun hexToBytes(hex: String): ByteArray = ByteArray(hex.length / 2) { i ->
+            hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        val scalar = hexToBytes("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+        val expectedX = hexToBytes("60fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6")
+        val expectedY = hexToBytes("7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299")
+
+        val (qx, qy) = EcP256KeyGen.multiplyBasePoint(scalar)
+        expect(qx.toList()).toEqual(expectedX.toList())
+        expect(qy.toList()).toEqual(expectedY.toList())
+    }
+
+    it("encodes dynamic UTCTime and GeneralizedTime X.509 validity intervals without static epoch constants", timeoutMs = 15_000L) {
+        val mar2026Ms = 1_773_532_800_000L // 2026-03-15T00:00:00Z
+        val apr2026Ms = mar2026Ms + 30L * 24L * 3600L * 1000L // 2026-04-14T00:00:00Z
+        val utcEncoded = DtlsCertificateGenerator.encodeX509UtcValidity(mar2026Ms, apr2026Ms)
+        val ascii = utcEncoded.decodeToString()
+        expect(ascii.contains("260315000000Z")).toBe(true)
+        expect(ascii.contains("260414000000Z")).toBe(true)
+        expect(ascii.contains("250101000000Z")).toBe(false)
+
+        val yr2051Ms = 2_560_000_000_000L // 2051-02-15T...Z -> GeneralizedTime (tag 0x18)
+        val genEncoded = DtlsCertificateGenerator.encodeX509UtcValidity(mar2026Ms, yr2051Ms)
+        expect(genEncoded.any { it == 0x17.toByte() }).toBe(true)
+        expect(genEncoded.any { it == 0x18.toByte() }).toBe(true)
+    }
+
+    it("formats and parses srflx and relay SDP candidates with raddr and rport", timeoutMs = 15_000L) {
+        val srflxStr = SdpParser.formatSrflxCandidateString(
+            foundation = "2",
+            component = 1,
+            protocol = "udp",
+            priority = 1_686_052_607L,
+            address = "198.51.100.10",
+            port = 54321,
+            relatedAddress = "10.0.0.5",
+            relatedPort = 40000
+        )
+        val parsedSrflx = SdpParser.parseCandidateLine(srflxStr)
+        expect(parsedSrflx?.type).toEqual("srflx")
+        expect(parsedSrflx?.address).toEqual("198.51.100.10")
+        expect(parsedSrflx?.port).toEqual(54321)
+        expect(parsedSrflx?.relatedAddress).toEqual("10.0.0.5")
+        expect(parsedSrflx?.relatedPort).toEqual(40000)
+
+        val relayStr = SdpParser.formatRelayCandidateString(
+            foundation = "3",
+            component = 1,
+            protocol = "udp",
+            priority = 16_777_215L,
+            address = "203.0.113.5",
+            port = 61000,
+            relatedAddress = "198.51.100.10",
+            relatedPort = 54321
+        )
+        val parsedRelay = SdpParser.parseCandidateLine(relayStr)
+        expect(parsedRelay?.type).toEqual("relay")
+        expect(parsedRelay?.address).toEqual("203.0.113.5")
+        expect(parsedRelay?.port).toEqual(61000)
+        expect(parsedRelay?.relatedAddress).toEqual("198.51.100.10")
+        expect(parsedRelay?.relatedPort).toEqual(54321)
     }
 }

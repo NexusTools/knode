@@ -1,6 +1,7 @@
 package com.nexustools.knode.socketio.client
 
 import com.nexustools.knode.promise.KNodePromise
+import com.nexustools.knode.socketio.common.SioPromiseSupport
 
 /**
  * Fluent modifier builder for `socket.volatile()` and `socket.timeout(ms)` emit operations.
@@ -40,5 +41,5 @@ class SocketIoEmitBuilder internal constructor(
         )
 
     suspend fun emitWithAckAwait(event: String, vararg args: Any?): List<Any?> =
-        socket.awaitPromise(emitWithAckPromise(event, *args))
+        SioPromiseSupport.await(emitWithAckPromise(event, *args))
 }

@@ -14,15 +14,16 @@ import com.nexustools.knode.runtime.KNodeProcess
 @JestSuite("KNodeChildProcess")
 val knodeChildProcessSuite = jestSuite("KNodeChildProcess") {
     describe("KNodeChildProcess") {
+        beforeEach {
+            installChildProcessTestRuntime()
+        }
+
         afterEach {
             KNodeModuleRegistry.clear()
         }
 
         it("spawnExecAndExecSyncOperateWithExitCodeAndStdout") {
-            val backend = KNodeChildProcessModuleImpl.resolveBackend()
-            if (KNodeModuleRegistry.getOrNull(KNodeModuleId.CHILD_PROCESS) == null && backend == null) {
-                return@it
-            }
+            val isWindows = KNodeProcess.platform == "win32"
             val cmdLine = "echo knode-cp-ok"
             val outSync = try {
                 KNodeChildProcessModuleImpl.execSync(cmdLine, KNodeExecOptions(windowsHide = true))
@@ -31,7 +32,7 @@ val knodeChildProcessSuite = jestSuite("KNodeChildProcess") {
             }
             expect(outSync.toString()).toContain("knode-cp-ok")
 
-            val syncRes = if (backend!!.isWindows) {
+            val syncRes = if (isWindows) {
                 KNodeChildProcessModuleImpl.spawnSync(
                     "cmd.exe",
                     listOf("/d", "/s", "/c", "echo spawn-sync-123"),
@@ -60,7 +61,7 @@ val knodeChildProcessSuite = jestSuite("KNodeChildProcess") {
                         .then { res -> asyncStdout = res.stdout.toString() }
                         .catchError { failure = it }
 
-                    val child = if (backend.isWindows) {
+                    val child = if (isWindows) {
                         KNodeChildProcessModuleImpl.spawn(
                             "cmd.exe",
                             listOf("/d", "/s", "/c", "echo stream-out-789"),
@@ -78,7 +79,7 @@ val knodeChildProcessSuite = jestSuite("KNodeChildProcess") {
                     child.onClose { code, _ -> exitCode = code }
                     child.onError { failure = it }
                 }
-                loop.run()
+                loop.runAsync()
             } finally {
                 KNodeEventLoop.setCurrent(prevLoop)
             }

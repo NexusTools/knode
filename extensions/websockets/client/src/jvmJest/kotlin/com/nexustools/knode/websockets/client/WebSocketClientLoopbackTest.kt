@@ -4,6 +4,8 @@ import com.nexustools.knode.api.KNodeNetServer
 import com.nexustools.knode.api.KNodeNetSocket
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
+import com.nexustools.knode.exception.KNodeException
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
@@ -73,6 +75,14 @@ private suspend fun generateWsTestCert(commonName: String = "localhost"): Pair<S
         append("-----END CERTIFICATE-----\n")
     }
     return certPem to kp.privateKeyPem
+}
+
+private fun endSocketGracefully(sock: KNodeNetSocket) {
+    sock.end().catchError { err ->
+        if ((err as? KNodeException)?.code != "ERR_STREAM_DESTROYED") {
+            throw err
+        }
+    }
 }
 
 private class MiniWsLoopbackServer(
@@ -343,7 +353,7 @@ val webSocketClientLoopbackSuite: JestSuiteNode = jestSuite("WebSocketClientLoop
             val rejectSrv = MiniWsLoopbackServer(
                 onCustomHttpHead = { _, _, _, sock ->
                     sock.write(KNodeBuffer.from("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
-                    sock.end()
+                    endSocketGracefully(sock)
                     true
                 }
             )
@@ -409,7 +419,7 @@ val webSocketClientLoopbackSuite: JestSuiteNode = jestSuite("WebSocketClientLoop
                 onCustomHttpHead = { _, path, _, sock ->
                     val next = if (path == "/loop1") "/loop2" else "/loop3"
                     sock.write(KNodeBuffer.from("HTTP/1.1 302 Found\r\nLocation: $next\r\nContent-Length: 0\r\n\r\n"))
-                    sock.end()
+                    endSocketGracefully(sock)
                     true
                 }
             )
@@ -437,7 +447,7 @@ val webSocketClientLoopbackSuite: JestSuiteNode = jestSuite("WebSocketClientLoop
                     } else {
                         sock.write(KNodeBuffer.from("GARBAGE\r\n\r\n"))
                     }
-                    sock.end()
+                    endSocketGracefully(sock)
                     true
                 }
             )

@@ -9,4 +9,9 @@ import com.nexustools.knode.promise.KNodePromise
 interface KNodeTransform : KNodeDuplex {
     fun transform(chunk: KNodeBuffer): KNodePromise<KNodeBuffer?>
     fun flushTransform(): KNodePromise<KNodeBuffer?>
+
+    fun fail(error: Throwable): KNodeTransform {
+        dispose()
+        return this
+    }
 }

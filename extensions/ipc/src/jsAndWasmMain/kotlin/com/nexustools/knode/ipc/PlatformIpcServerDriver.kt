@@ -5,6 +5,7 @@ package com.nexustools.knode.ipc
 import com.nexustools.knode.api.KNodeFsModule
 import com.nexustools.knode.api.KNodeNetModule
 import com.nexustools.knode.api.KNodeNetServer
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.loop.KNodeEventLoop
@@ -29,7 +30,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
         get() = runningFlag.load() && server?.listening == true
 
     private fun requireNodeNet(): KNodeNetModule {
-        if (!KNodeModuleRegistry.isRegistered(KNodeModuleId.NET)) {
+        if (!IpcPlatformExtensionInfo.isSupported) {
             throw KNodeUnsupportedCapabilityException(
                 "Local OS IPC servers require a Node.js runtime with node:net enabled; browser environments cannot bind pipes or domain sockets."
             )
@@ -38,23 +39,46 @@ internal actual class PlatformIpcServerDriver actual constructor() {
             ?: throw KNodeUnsupportedCapabilityException("Registered node:net module does not implement KNodeNetModule.")
     }
 
+    private fun isEnoent(error: Throwable): Boolean {
+        if (error is KNodeException && error.code == "ENOENT") return true
+        return error.message.orEmpty().contains("ENOENT")
+    }
+
+    private fun unlinkSocketIfPresent(fs: KNodeFsModule, path: String) {
+        try {
+            fs.unlinkSync(path)
+        } catch (t: Throwable) {
+            if (!isEnoent(t)) {
+                throw IpcException("Failed to unlink IPC socket '$path'.", code = "EIO", cause = t)
+            }
+        }
+    }
+
     private fun prepareUnixEndpointDir(endpoint: IpcChannelAddress) {
         if (endpoint.transportKind != IpcChannelAddress.TRANSPORT_UNIX_SOCKET) return
-        val fs = KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) as? KNodeFsModule ?: return
+        val fs = KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) as? KNodeFsModule
+            ?: throw KNodeUnsupportedCapabilityException("Node.js node:fs module is required to prepare UNIX IPC directories.")
         val path = endpoint.endpointAddress
         val parent = path.substringBeforeLast('/', "")
         if (parent.isNotEmpty()) {
             try {
                 fs.mkdirSync(parent, KNodeFsMkdirOptions(recursive = true, mode = 0x1C0))
                 fs.chmodSync(parent, 0x1C0)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                throw IpcException("Failed to prepare IPC socket directory '$parent'.", code = "EACCES", cause = t)
             }
         }
+        unlinkSocketIfPresent(fs, path)
+    }
+
+    private fun applySocketPermissions(endpoint: IpcChannelAddress) {
+        if (endpoint.transportKind != IpcChannelAddress.TRANSPORT_UNIX_SOCKET) return
+        val fs = KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) as? KNodeFsModule
+            ?: throw KNodeUnsupportedCapabilityException("Node.js node:fs module is required to secure UNIX IPC sockets.")
         try {
-            if (fs.existsSync(path)) {
-                fs.unlinkSync(path)
-            }
-        } catch (_: Throwable) {
+            fs.chmodSync(endpoint.endpointAddress, 0x180)
+        } catch (t: Throwable) {
+            throw IpcException("Failed to apply permissions on IPC socket '${endpoint.endpointAddress}'.", code = "EACCES", cause = t)
         }
     }
 
@@ -73,15 +97,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
             onClientConnected(NodeJsIpcConnection(clientSocket, config.maxPacketBytes))
         }
         srv.onListening {
-            if (resolved.transportKind == IpcChannelAddress.TRANSPORT_UNIX_SOCKET) {
-                val fs = KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) as? KNodeFsModule
-                if (fs != null) {
-                    try {
-                        fs.chmodSync(resolved.endpointAddress, 0x180)
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
+            applySocketPermissions(resolved)
         }
         server = srv
         boundAddress = resolved
@@ -96,7 +112,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
         config: IpcConfig,
         onClientConnected: (IpcConnection) -> Unit
     ): KNodePromise<IpcChannelAddress> {
-        if (!KNodeModuleRegistry.isRegistered(KNodeModuleId.NET)) {
+        if (!IpcPlatformExtensionInfo.isSupported) {
             return KNodePromise.reject(
                 KNodeUnsupportedCapabilityException(
                     "Local OS IPC servers require a Node.js runtime with node:net enabled; browser environments cannot bind pipes or domain sockets."
@@ -126,16 +142,14 @@ internal actual class PlatformIpcServerDriver actual constructor() {
             settled = true
             listenSub?.dispose()
             errorSub?.dispose()
-            runningFlag.store(true)
-            if (resolved.transportKind == IpcChannelAddress.TRANSPORT_UNIX_SOCKET) {
-                val fs = KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) as? KNodeFsModule
-                if (fs != null) {
-                    try {
-                        fs.chmodSync(resolved.endpointAddress, 0x180)
-                    } catch (_: Throwable) {
-                    }
-                }
+            try {
+                applySocketPermissions(resolved)
+            } catch (t: Throwable) {
+                close()
+                resolvers.reject(t)
+                return@onListening
             }
+            runningFlag.store(true)
             resolvers.resolve(resolved)
         }
         errorSub = srv.onError { err ->
@@ -161,12 +175,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
         if (prevAddr?.transportKind == IpcChannelAddress.TRANSPORT_UNIX_SOCKET) {
             val fs = KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) as? KNodeFsModule
             if (fs != null) {
-                try {
-                    if (fs.existsSync(prevAddr.endpointAddress)) {
-                        fs.unlinkSync(prevAddr.endpointAddress)
-                    }
-                } catch (_: Throwable) {
-                }
+                unlinkSocketIfPresent(fs, prevAddr.endpointAddress)
             }
         }
     }
@@ -181,12 +190,7 @@ internal actual class PlatformIpcServerDriver actual constructor() {
             if (prevAddr?.transportKind == IpcChannelAddress.TRANSPORT_UNIX_SOCKET) {
                 val fs = KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) as? KNodeFsModule
                 if (fs != null) {
-                    try {
-                        if (fs.existsSync(prevAddr.endpointAddress)) {
-                            fs.unlinkSync(prevAddr.endpointAddress)
-                        }
-                    } catch (_: Throwable) {
-                    }
+                    unlinkSocketIfPresent(fs, prevAddr.endpointAddress)
                 }
             }
         }

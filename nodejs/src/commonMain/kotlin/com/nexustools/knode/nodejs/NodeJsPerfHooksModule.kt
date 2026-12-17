@@ -14,123 +14,94 @@ import kotlin.js.JsAny
  * 1:1 lazy wrapper over Node.js `node:perf_hooks`.
  */
 class NodeJsPerfHooksModule : KNodePerfHooksModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:perf_hooks")
-    }
+    private var cached: NodePerfHooksExternal? = null
+    private var cachedPerf: KNodePerformance? = null
 
-    override val performance: KNodePerformance by lazy {
-        NativePerformance(NodeJsModuleBridge.getProp(rawModule, "performance")!!)
-    }
+    private inline fun raw(): NodePerfHooksExternal =
+        cached ?: loadNodeBuiltin<NodePerfHooksExternal>("node:perf_hooks").also { cached = it }
+
+    override val performance: KNodePerformance
+        get() = cachedPerf ?: NativePerformance(raw().performance).also { cachedPerf = it }
 
     override fun createObserver(callback: (List<KNodePerformanceEntry>) -> Unit): KNodePerformanceObserver {
-        val cb = NodeJsModuleBridge.fn1 { list ->
-            val rawEntries = list?.let { NodeJsModuleBridge.call0(it, "getEntries") }
+        val cb = jsFn1 { list ->
+            val rawEntries = list?.let { castJsAny<NodePerformanceEntryListExternal>(it).getEntries() }
             callback(mapEntries(rawEntries))
         }
-        val raw = NodeJsModuleBridge.construct1(rawModule, "PerformanceObserver", cb)
-        return NativeObserver(raw)
+        val observer = castJsAny<NodePerformanceObserverExternal>(jsConstruct1(raw().PerformanceObserver, cb))
+        return NativeObserver(observer)
     }
 
     override fun monitorEventLoopDelay(resolutionMs: Int): KNodeEventLoopDelayMonitor {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "resolution", NodeJsModuleBridge.fromInt(resolutionMs))
-        val raw = NodeJsModuleBridge.call1(rawModule, "monitorEventLoopDelay", opts)!!
-        return NativeDelayMonitor(raw)
+        val opts = newJsObjectAs<NodeEventLoopDelayOptionsExternal>().apply { resolution = resolutionMs }
+        return NativeDelayMonitor(mapNodeError { raw().monitorEventLoopDelay(opts) })
     }
 
     private fun mapEntries(rawArray: JsAny?): List<KNodePerformanceEntry> {
-        if (rawArray == null || NodeJsModuleBridge.isNullOrUndefined(rawArray)) return emptyList()
-        val len = NodeJsModuleBridge.arrayLength(rawArray)
-        return List(len) { i -> mapEntry(NodeJsModuleBridge.arrayGet(rawArray, i)!!) }
+        if (rawArray == null || jsIsNullOrUndefined(rawArray)) return emptyList()
+        val len = jsArrayLength(rawArray)
+        return List(len) { i -> mapEntry(castJsAny(jsArrayGet(rawArray, i)!!)) }
     }
 
-    private fun mapEntry(raw: JsAny): KNodePerformanceEntry = KNodePerformanceEntry(
-        name = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "name")) ?: "",
-        entryType = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "entryType")) ?: "",
-        startTime = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "startTime")) ?: 0.0,
-        duration = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "duration")) ?: 0.0
+    private fun mapEntry(raw: NodePerformanceEntryExternal): KNodePerformanceEntry = KNodePerformanceEntry(
+        name = raw.name ?: "",
+        entryType = raw.entryType ?: "",
+        startTime = jsAsDouble(raw.startTime) ?: 0.0,
+        duration = jsAsDouble(raw.duration) ?: 0.0
     )
 
-    private inner class NativePerformance(private val raw: JsAny) : KNodePerformance {
+    private inner class NativePerformance(private val raw: NodePerformanceExternal) : KNodePerformance {
         override val timeOrigin: Double
-            get() = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "timeOrigin")) ?: 0.0
+            get() = jsAsDouble(raw.timeOrigin) ?: 0.0
 
-        override fun now(): Double =
-            NodeJsModuleBridge.asDouble(NodeJsModuleBridge.call0(raw, "now")) ?: 0.0
+        override fun now(): Double = raw.now()
 
         override fun mark(name: String): KNodePerformanceEntry =
-            mapEntry(NodeJsModuleBridge.call1(raw, "mark", NodeJsModuleBridge.fromString(name))!!)
+            mapEntry(raw.mark(name))
 
-        override fun measure(name: String, startMark: String?, endMark: String?): KNodePerformanceEntry {
-            val res = when {
-                startMark != null && endMark != null -> NodeJsModuleBridge.call3(
-                    raw,
-                    "measure",
-                    NodeJsModuleBridge.fromString(name),
-                    NodeJsModuleBridge.fromString(startMark),
-                    NodeJsModuleBridge.fromString(endMark)
-                )
-                startMark != null -> NodeJsModuleBridge.call2(
-                    raw,
-                    "measure",
-                    NodeJsModuleBridge.fromString(name),
-                    NodeJsModuleBridge.fromString(startMark)
-                )
-                else -> NodeJsModuleBridge.call1(raw, "measure", NodeJsModuleBridge.fromString(name))
-            }
-            return mapEntry(res!!)
-        }
+        override fun measure(name: String, startMark: String?, endMark: String?): KNodePerformanceEntry =
+            mapEntry(
+                mapNodeError {
+                    when {
+                        startMark != null && endMark != null -> raw.measure(name, startMark, endMark)
+                        startMark != null -> raw.measure(name, startMark)
+                        else -> raw.measure(name)
+                    }
+                }
+            )
 
         override fun clearMarks(name: String?) {
-            if (name != null) {
-                NodeJsModuleBridge.call1(raw, "clearMarks", NodeJsModuleBridge.fromString(name))
-            } else {
-                NodeJsModuleBridge.call0(raw, "clearMarks")
-            }
+            if (name != null) raw.clearMarks(name) else raw.clearMarks()
         }
 
         override fun clearMeasures(name: String?) {
-            if (name != null) {
-                NodeJsModuleBridge.call1(raw, "clearMeasures", NodeJsModuleBridge.fromString(name))
-            } else {
-                NodeJsModuleBridge.call0(raw, "clearMeasures")
-            }
+            if (name != null) raw.clearMeasures(name) else raw.clearMeasures()
         }
 
         override fun getEntries(): List<KNodePerformanceEntry> =
-            mapEntries(NodeJsModuleBridge.call0(raw, "getEntries"))
+            mapEntries(raw.getEntries())
 
-        override fun getEntriesByName(name: String, type: String?): List<KNodePerformanceEntry> {
-            val res = if (type != null) {
-                NodeJsModuleBridge.call2(
-                    raw,
-                    "getEntriesByName",
-                    NodeJsModuleBridge.fromString(name),
-                    NodeJsModuleBridge.fromString(type)
-                )
-            } else {
-                NodeJsModuleBridge.call1(raw, "getEntriesByName", NodeJsModuleBridge.fromString(name))
-            }
-            return mapEntries(res)
-        }
+        override fun getEntriesByName(name: String, type: String?): List<KNodePerformanceEntry> =
+            mapEntries(if (type != null) raw.getEntriesByName(name, type) else raw.getEntriesByName(name))
 
         override fun getEntriesByType(type: String): List<KNodePerformanceEntry> =
-            mapEntries(NodeJsModuleBridge.call1(raw, "getEntriesByType", NodeJsModuleBridge.fromString(type)))
+            mapEntries(raw.getEntriesByType(type))
     }
 
-    private class NativeObserver(private val raw: JsAny) : KNodePerformanceObserver {
+    private class NativeObserver(private val raw: NodePerformanceObserverExternal) : KNodePerformanceObserver {
         override var isDisposed: Boolean = false
 
         override fun observe(entryTypes: List<String>) {
-            val opts = NodeJsModuleBridge.newObject()
-            NodeJsModuleBridge.setProp(opts, "entryTypes", NodeJsHelpers.toJsStringArray(entryTypes))
-            NodeJsModuleBridge.call1(raw, "observe", opts)
+            val opts = newJsObjectAs<NodePerformanceObserverOptionsExternal>().apply {
+                this.entryTypes = NodeJsHelpers.toJsStringArray(entryTypes)
+            }
+            mapNodeError { raw.observe(opts) }
         }
 
         override fun disconnect() {
             if (!isDisposed) {
                 isDisposed = true
-                NodeJsModuleBridge.call0(raw, "disconnect")
+                raw.disconnect()
             }
         }
 
@@ -139,35 +110,31 @@ class NodeJsPerfHooksModule : KNodePerfHooksModule {
         }
     }
 
-    private class NativeDelayMonitor(private val raw: JsAny) : KNodeEventLoopDelayMonitor {
+    private class NativeDelayMonitor(private val raw: NodeEventLoopDelayMonitorExternal) : KNodeEventLoopDelayMonitor {
         override var isDisposed: Boolean = false
 
         override val min: Long
-            get() = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "min"))?.toLong() ?: 0L
+            get() = jsAsDouble(raw.min)?.toLong() ?: 0L
 
         override val max: Long
-            get() = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "max"))?.toLong() ?: 0L
+            get() = jsAsDouble(raw.max)?.toLong() ?: 0L
 
         override val mean: Double
-            get() = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "mean")) ?: 0.0
+            get() = jsAsDouble(raw.mean) ?: 0.0
 
         override val stddev: Double
-            get() = NodeJsModuleBridge.asDouble(NodeJsModuleBridge.getProp(raw, "stddev")) ?: 0.0
+            get() = jsAsDouble(raw.stddev) ?: 0.0
 
-        override fun enable(): Boolean =
-            NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "enable")) ?: false
+        override fun enable(): Boolean = raw.enable()
 
-        override fun disable(): Boolean =
-            NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "disable")) ?: false
+        override fun disable(): Boolean = raw.disable()
 
         override fun reset() {
-            NodeJsModuleBridge.call0(raw, "reset")
+            raw.reset()
         }
 
         override fun percentile(percentile: Double): Long =
-            NodeJsModuleBridge.asDouble(
-                NodeJsModuleBridge.call1(raw, "percentile", NodeJsModuleBridge.fromDouble(percentile))
-            )?.toLong() ?: 0L
+            jsAsDouble(raw.percentile(percentile))?.toLong() ?: 0L
 
         override fun dispose() {
             if (!isDisposed) {

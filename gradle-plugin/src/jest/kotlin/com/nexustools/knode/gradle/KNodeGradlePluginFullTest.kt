@@ -88,6 +88,7 @@ val kNodeGradlePluginFullSuite = jestSuite("KNodeGradlePluginFull") {
                 }
 
                 (project as ProjectInternal).evaluate()
+                expect(KNodeTestingConfig().allowLegacyTestSourceSets).toBe(false)
 
                 val kmp = project.extensions.getByType(KotlinMultiplatformExtension::class.java)
                 val targetNames = kmp.targets.names

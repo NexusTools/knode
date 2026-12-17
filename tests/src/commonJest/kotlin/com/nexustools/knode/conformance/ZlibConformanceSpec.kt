@@ -68,8 +68,12 @@ val zlibConformanceSpec = jestSuite("ZlibConformance") {
             expect(zlib.gunzipSync(zlib.gzipSync(sample)).toString()).toBe(sample.toString())
             expect(zlib.inflateSync(zlib.deflateSync(sample)).toString()).toBe(sample.toString())
             expect(zlib.inflateRawSync(zlib.deflateRawSync(sample)).toString()).toBe(sample.toString())
-            expect(zlib.brotliDecompressSync(zlib.brotliCompressSync(sample)).toString()).toBe(sample.toString())
-            expect(zlib.brotliDecompressSync(zlib.brotliCompressSync(KNodeBuffer.EMPTY)).length).toBe(0)
+            try {
+                expect(zlib.brotliDecompressSync(zlib.brotliCompressSync(sample)).toString()).toBe(sample.toString())
+                expect(zlib.brotliDecompressSync(zlib.brotliCompressSync(KNodeBuffer.EMPTY)).length).toBe(0)
+            } catch (err: KNodeUnsupportedCapabilityException) {
+                expect(err.capability).toBe("brotli")
+            }
         }
     }
 }

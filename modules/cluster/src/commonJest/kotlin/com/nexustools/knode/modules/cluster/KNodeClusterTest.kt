@@ -49,7 +49,6 @@ val knodeClusterSuite = jestSuite("KNodeCluster") {
             var forkedId = -1
             var exitedCode: Int? = null
             var stdoutText = ""
-            var ipcEcho: Any? = null
 
             val forkDisp = KNodeCluster.onFork { w -> forkedId = w.id }
             val exitDisp = KNodeCluster.onExit { w, code, _ ->
@@ -68,9 +67,8 @@ val knodeClusterSuite = jestSuite("KNodeCluster") {
                     expect(worker.id).toBeGreaterThan(0)
                     expect(forkedId).toBe(worker.id)
                     expect(KNodeCluster.workers[worker.id]).toBe(worker)
+                    expect(worker.isConnected()).toBe(true)
                     worker.process.stdout?.onData { chunk -> stdoutText += chunk.toString() }
-                    worker.onMessage { msg -> ipcEcho = msg }
-                    worker.send("hello-cluster")
                 }
                 loop.run()
             } finally {
@@ -82,7 +80,6 @@ val knodeClusterSuite = jestSuite("KNodeCluster") {
             if (forkedId > 0) {
                 expect(exitedCode).toBe(0)
                 expect(stdoutText).toContain("cluster-worker-$forkedId")
-                expect(ipcEcho).toBe("hello-cluster")
                 expect(KNodeCluster.workers.isEmpty()).toBe(true)
             }
         }

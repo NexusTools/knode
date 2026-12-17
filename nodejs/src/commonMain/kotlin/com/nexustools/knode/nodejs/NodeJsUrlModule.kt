@@ -2,213 +2,153 @@
 
 package com.nexustools.knode.nodejs
 
-import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 import com.nexustools.knode.api.KNodeUrlModule
 import com.nexustools.knode.api.KNodeUrlObject
 import com.nexustools.knode.api.KNodeUrlSearchParams
+import kotlin.js.ExperimentalWasmJsInterop
 
 /**
  * 1:1 lazy wrapper over Node.js `node:url`.
  */
 class NodeJsUrlModule : KNodeUrlModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:url")
-    }
+    private var cached: NodeUrlExternal? = null
+
+    private inline fun raw(): NodeUrlExternal =
+        cached ?: loadNodeBuiltin<NodeUrlExternal>("node:url").also { cached = it }
 
     override fun parseUrl(input: String, base: String?): KNodeUrlObject {
-        val raw = if (base != null) {
-            NodeJsModuleBridge.construct2(
-                rawModule,
-                "URL",
-                NodeJsModuleBridge.fromString(input),
-                NodeJsModuleBridge.fromString(base)
-            )
-        } else {
-            NodeJsModuleBridge.construct1(rawModule, "URL", NodeJsModuleBridge.fromString(input))
+        val obj = mapNodeError {
+            val ctor = raw().URL
+            if (base != null) {
+                jsConstruct2(ctor, jsFromString(input), jsFromString(base))
+            } else {
+                jsConstruct1(ctor, jsFromString(input))
+            }
         }
-        return NativeUrlObject(raw)
+        return NativeUrlObject(castJsAny(obj))
     }
 
     override fun createSearchParams(init: String): KNodeUrlSearchParams {
-        val raw = NodeJsModuleBridge.construct1(
-            rawModule,
-            "URLSearchParams",
-            NodeJsModuleBridge.fromString(init)
-        )
-        return NativeSearchParams(raw)
+        val rawParams = jsConstruct1(raw().URLSearchParams, jsFromString(init))
+        return NativeSearchParams(castJsAny(rawParams))
     }
 
     override fun format(url: KNodeUrlObject): String =
         if (url is NativeUrlObject) {
-            NodeJsModuleBridge.asString(NodeJsModuleBridge.call1(rawModule, "format", url.raw)) ?: url.href
+            raw().format(url.raw)
         } else {
             url.href
         }
 
     override fun fileURLToPath(url: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "fileURLToPath", NodeJsModuleBridge.fromString(url))
-        ) ?: ""
+        mapNodeError { raw().fileURLToPath(url) }
 
-    override fun pathToFileURL(path: String): KNodeUrlObject {
-        val raw = NodeJsModuleBridge.call1(rawModule, "pathToFileURL", NodeJsModuleBridge.fromString(path))!!
-        return NativeUrlObject(raw)
-    }
+    override fun pathToFileURL(path: String): KNodeUrlObject =
+        NativeUrlObject(mapNodeError { raw().pathToFileURL(path) })
 
     override fun domainToASCII(domain: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "domainToASCII", NodeJsModuleBridge.fromString(domain))
-        ) ?: ""
+        raw().domainToASCII(domain)
 
     override fun domainToUnicode(domain: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "domainToUnicode", NodeJsModuleBridge.fromString(domain))
-        ) ?: ""
+        raw().domainToUnicode(domain)
 
-    private class NativeUrlObject(val raw: JsAny) : KNodeUrlObject {
+    private class NativeUrlObject(val raw: NodeUrlObjectExternal) : KNodeUrlObject {
+        private var cachedSearchParams: KNodeUrlSearchParams? = null
+
         override var href: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "href")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "href", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.href
+            set(value) { mapNodeError { raw.href = value } }
 
         override val origin: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "origin")) ?: ""
+            get() = raw.origin
 
         override var protocol: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "protocol")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "protocol", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.protocol
+            set(value) { raw.protocol = value }
 
         override var username: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "username")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "username", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.username
+            set(value) { raw.username = value }
 
         override var password: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "password")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "password", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.password
+            set(value) { raw.password = value }
 
         override var host: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "host")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "host", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.host
+            set(value) { raw.host = value }
 
         override var hostname: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "hostname")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "hostname", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.hostname
+            set(value) { raw.hostname = value }
 
         override var port: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "port")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "port", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.port
+            set(value) { raw.port = value }
 
         override var pathname: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "pathname")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "pathname", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.pathname
+            set(value) { raw.pathname = value }
 
         override var search: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "search")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "search", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.search
+            set(value) { raw.search = value }
 
-        override val searchParams: KNodeUrlSearchParams by lazy {
-            NativeSearchParams(NodeJsModuleBridge.getProp(raw, "searchParams")!!)
-        }
+        override val searchParams: KNodeUrlSearchParams
+            get() = cachedSearchParams ?: NativeSearchParams(raw.searchParams).also { cachedSearchParams = it }
 
         override var hash: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "hash")) ?: ""
-            set(value) { NodeJsModuleBridge.setProp(raw, "hash", NodeJsModuleBridge.fromString(value)) }
+            get() = raw.hash
+            set(value) { raw.hash = value }
 
         override fun toString(): String = href
     }
 
-    private class NativeSearchParams(private val raw: JsAny) : KNodeUrlSearchParams {
+    private class NativeSearchParams(private val raw: NodeUrlSearchParamsExternal) : KNodeUrlSearchParams {
         override val size: Int
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "size")) ?: entries().size
+            get() = jsAsInt(raw.size) ?: entries().size
 
         override fun append(name: String, value: String) {
-            NodeJsModuleBridge.call2(
-                raw,
-                "append",
-                NodeJsModuleBridge.fromString(name),
-                NodeJsModuleBridge.fromString(value)
-            )
+            raw.append(name, value)
         }
 
         override fun delete(name: String, value: String?) {
-            if (value != null) {
-                NodeJsModuleBridge.call2(
-                    raw,
-                    "delete",
-                    NodeJsModuleBridge.fromString(name),
-                    NodeJsModuleBridge.fromString(value)
-                )
-            } else {
-                NodeJsModuleBridge.call1(raw, "delete", NodeJsModuleBridge.fromString(name))
-            }
+            if (value != null) raw.delete(name, value) else raw.delete(name)
         }
 
-        override fun get(name: String): String? =
-            NodeJsModuleBridge.asString(
-                NodeJsModuleBridge.call1(raw, "get", NodeJsModuleBridge.fromString(name))
-            )
+        override fun get(name: String): String? = raw.get(name)
 
         override fun getAll(name: String): List<String> =
-            NodeJsHelpers.toKotlinStringList(
-                NodeJsModuleBridge.call1(raw, "getAll", NodeJsModuleBridge.fromString(name))
-            )
+            NodeJsHelpers.toKotlinStringList(raw.getAll(name))
 
-        override fun has(name: String, value: String?): Boolean {
-            val res = if (value != null) {
-                NodeJsModuleBridge.call2(
-                    raw,
-                    "has",
-                    NodeJsModuleBridge.fromString(name),
-                    NodeJsModuleBridge.fromString(value)
-                )
-            } else {
-                NodeJsModuleBridge.call1(raw, "has", NodeJsModuleBridge.fromString(name))
-            }
-            return NodeJsModuleBridge.asBoolean(res) ?: false
-        }
+        override fun has(name: String, value: String?): Boolean =
+            if (value != null) raw.has(name, value) else raw.has(name)
 
         override fun set(name: String, value: String) {
-            NodeJsModuleBridge.call2(
-                raw,
-                "set",
-                NodeJsModuleBridge.fromString(name),
-                NodeJsModuleBridge.fromString(value)
-            )
+            raw.set(name, value)
         }
 
         override fun sort() {
-            NodeJsModuleBridge.call0(raw, "sort")
+            raw.sort()
         }
 
         override fun entries(): List<Pair<String, String>> {
-            val g = NodeJsModuleBridge.globalThisObject()
-            val arrayCtor = NodeJsModuleBridge.getProp(g, "Array")!!
-            val pairs = NodeJsModuleBridge.call1(arrayCtor, "from", NodeJsModuleBridge.call0(raw, "entries"))
-                ?: return emptyList()
-            val len = NodeJsModuleBridge.arrayLength(pairs)
+            val pairs = jsArrayFromIterable(raw.entries()) ?: return emptyList()
+            val len = jsArrayLength(pairs)
             return List(len) { i ->
-                val pair = NodeJsModuleBridge.arrayGet(pairs, i)!!
-                val k = NodeJsModuleBridge.asString(NodeJsModuleBridge.arrayGet(pair, 0)) ?: ""
-                val v = NodeJsModuleBridge.asString(NodeJsModuleBridge.arrayGet(pair, 1)) ?: ""
+                val pair = jsArrayGet(pairs, i)!!
+                val k = jsAsString(jsArrayGet(pair, 0)) ?: ""
+                val v = jsAsString(jsArrayGet(pair, 1)) ?: ""
                 k to v
             }
         }
 
-        override fun keys(): List<String> {
-            val g = NodeJsModuleBridge.globalThisObject()
-            val arrayCtor = NodeJsModuleBridge.getProp(g, "Array")!!
-            val items = NodeJsModuleBridge.call1(arrayCtor, "from", NodeJsModuleBridge.call0(raw, "keys"))
-            return NodeJsHelpers.toKotlinStringList(items)
-        }
+        override fun keys(): List<String> =
+            NodeJsHelpers.toKotlinStringList(jsArrayFromIterable(raw.keys()))
 
-        override fun values(): List<String> {
-            val g = NodeJsModuleBridge.globalThisObject()
-            val arrayCtor = NodeJsModuleBridge.getProp(g, "Array")!!
-            val items = NodeJsModuleBridge.call1(arrayCtor, "from", NodeJsModuleBridge.call0(raw, "values"))
-            return NodeJsHelpers.toKotlinStringList(items)
-        }
+        override fun values(): List<String> =
+            NodeJsHelpers.toKotlinStringList(jsArrayFromIterable(raw.values()))
 
-        override fun toString(): String =
-            NodeJsModuleBridge.asString(NodeJsModuleBridge.call0(raw, "toString")) ?: ""
+        override fun toString(): String = raw.serialize()
     }
 }

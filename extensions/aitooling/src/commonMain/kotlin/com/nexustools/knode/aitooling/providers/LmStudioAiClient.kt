@@ -8,6 +8,7 @@ import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.codecs.BinaryObjectCodec
 import com.nexustools.knode.events.KNodeAbortSignal
 import com.nexustools.knode.model.KNodeFetchRequestInit
+import kotlinx.coroutines.CancellationException
 
 /**
  * Multi-provider streaming AI client supporting LM Studio, OpenAI, Anthropic Claude,
@@ -41,6 +42,7 @@ class LmStudioAiClient<TContext : AiStreamClientHostContext>(
                 val ids = list?.map { it.id }?.filter { it.isNotBlank() }.orEmpty()
                 if (ids.isNotEmpty()) return ids
             } catch (err: Throwable) {
+                if (err is CancellationException) throw err
                 KNodeModuleAccess.logger.warn("Custom provider '$provider' model discovery failed:", err.message ?: err.toString())
             }
             if (customAdapter.fallbackModels.isNotEmpty()) {
@@ -75,6 +77,7 @@ class LmStudioAiClient<TContext : AiStreamClientHostContext>(
             val fallbacks = ModelCatalog.getFallbackModels(provider).map { it.id }
             fallbacks.ifEmpty { listOf(getModelName()) }
         } catch (err: Throwable) {
+            if (err is CancellationException) throw err
             KNodeModuleAccess.logger.warn("Failed to query $baseUrl/v1/models:", err.message ?: err.toString())
             val fallbacks = ModelCatalog.getFallbackModels(provider).map { it.id }
             fallbacks.ifEmpty { listOf(getModelName()) }
@@ -182,6 +185,7 @@ class LmStudioAiClient<TContext : AiStreamClientHostContext>(
                 val parsed = try {
                     OpenAiWire.parseSseJson(dataStr)
                 } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
                     sentDone = true
                     onEvent(AiStreamEvent.Error("Malformed SSE JSON from $providerLabel: ${err.message}"))
                     return@streamLines false
@@ -198,6 +202,7 @@ class LmStudioAiClient<TContext : AiStreamClientHostContext>(
                 onEvent(AiStreamEvent.Done)
             }
         } catch (err: Throwable) {
+            if (err is CancellationException) throw err
             if (signal?.aborted != true) {
                 onEvent(AiStreamEvent.Error("Cannot connect to $providerLabel at $baseUrl (${err.message})."))
             }
@@ -261,6 +266,7 @@ class LmStudioAiClient<TContext : AiStreamClientHostContext>(
                 val parsed = try {
                     AnthropicWire.parseSseJson(dataStr, toolIndex)
                 } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
                     sentDone = true
                     onEvent(AiStreamEvent.Error("Malformed Claude SSE JSON: ${err.message}"))
                     return@streamLines false
@@ -278,6 +284,7 @@ class LmStudioAiClient<TContext : AiStreamClientHostContext>(
                 onEvent(AiStreamEvent.Done)
             }
         } catch (err: Throwable) {
+            if (err is CancellationException) throw err
             if (signal?.aborted != true) {
                 onEvent(AiStreamEvent.Error("Claude error: ${err.message}"))
             }
@@ -349,6 +356,7 @@ class LmStudioAiClient<TContext : AiStreamClientHostContext>(
                 val parsed = try {
                     GeminiWire.parseSseJson(dataStr, toolIndex)
                 } catch (err: Throwable) {
+                    if (err is CancellationException) throw err
                     sentDone = true
                     onEvent(AiStreamEvent.Error("Malformed Gemini SSE JSON: ${err.message}"))
                     return@streamLines false
@@ -368,6 +376,7 @@ class LmStudioAiClient<TContext : AiStreamClientHostContext>(
                 onEvent(AiStreamEvent.Done)
             }
         } catch (err: Throwable) {
+            if (err is CancellationException) throw err
             if (signal?.aborted != true) {
                 onEvent(AiStreamEvent.Error("Gemini stream error: ${err.message}"))
             }

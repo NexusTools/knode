@@ -95,6 +95,14 @@ internal object LinuxIioSysfsParser {
             }
         }
 
+        enrichDerivedSensors(result, timestampMs)
+        return result
+    }
+
+    internal fun enrichDerivedSensors(
+        result: MutableMap<SensorKind, SensorSample>,
+        timestampMs: Double
+    ) {
         val accel = result[SensorKind.ACCELEROMETER]?.values
         val mag = result[SensorKind.MAGNETOMETER]?.values
         if (accel != null) {
@@ -140,8 +148,6 @@ internal object LinuxIioSysfsParser {
                 }
             }
         }
-
-        return result
     }
 
     fun deriveDeviceOrientation(
@@ -171,7 +177,10 @@ internal object LinuxIioSysfsParser {
         return DeviceOrientationData(alpha = alpha, beta = beta, gamma = gamma, absolute = absolute)
     }
 
-    fun deriveDeviceMotion(samples: Map<SensorKind, SensorSample>): DeviceMotionData? {
+    fun deriveDeviceMotion(
+        samples: Map<SensorKind, SensorSample>,
+        intervalMs: Double = 0.0
+    ): DeviceMotionData? {
         val accelG = samples[SensorKind.ACCELEROMETER]?.values
         val linAccel = samples[SensorKind.LINEAR_ACCELERATION]?.values
         val gyro = samples[SensorKind.GYROSCOPE]?.values
@@ -187,7 +196,7 @@ internal object LinuxIioSysfsParser {
             rotAlpha = gyro?.getOrNull(2)?.let { it * radToDeg },
             rotBeta = gyro?.getOrNull(0)?.let { it * radToDeg },
             rotGamma = gyro?.getOrNull(1)?.let { it * radToDeg },
-            intervalMs = 16.0
+            intervalMs = intervalMs
         )
     }
 

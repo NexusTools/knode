@@ -1,8 +1,10 @@
 package com.nexustools.knode.aitooling.providers
 
+import com.nexustools.knode.aitooling.internal.KNodeModuleAccess
 import com.nexustools.knode.api.KNodeFetchResponse
 import com.nexustools.knode.events.KNodeAbortSignal
 import com.nexustools.knode.io.KNodeDisposable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 
 internal object SseLineReader {
@@ -18,7 +20,9 @@ internal object SseLineReader {
 
     suspend fun readErrorBody(response: KNodeFetchResponse): String = try {
         response.text().await().trim()
-    } catch (_: Throwable) {
+    } catch (err: Throwable) {
+        if (err is CancellationException) throw err
+        KNodeModuleAccess.logger.warn("Failed to read SSE error response body:", err.message ?: err.toString())
         ""
     }
 
@@ -171,8 +175,9 @@ internal object SseLineReader {
             if (!endedNormally) {
                 try {
                     bodyStream.dispose()
-                } catch (_: Throwable) {
-                    // Stream may already be closed
+                } catch (disposeErr: Throwable) {
+                    if (disposeErr is CancellationException) throw disposeErr
+                    KNodeModuleAccess.logger.warn("Failed to dispose aborted SSE body stream:", disposeErr.message ?: disposeErr.toString())
                 }
             }
         }

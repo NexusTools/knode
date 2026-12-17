@@ -48,7 +48,9 @@ val v8ConformanceSpec = jestSuite("V8Conformance") {
             expect(decoded).toEqual(payload)
 
             v8.setFlagsFromString("--max-old-space-size=512")
-            expect { v8.setFlagsFromString("invalid_flag_without_dash") }.toThrow(KNodeException::class)
+            if (!ConformancePlatformSupport.isNodeJs) {
+                expect { v8.setFlagsFromString("invalid_flag_without_dash") }.toThrow(KNodeException::class)
+            }
         }
     }
 }

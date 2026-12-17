@@ -5,6 +5,7 @@ import com.nexustools.knode.buffer.KNodeByteOrder
 import com.nexustools.knode.exception.KNodeSystemException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeReadable
+import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.promise.KNodePromise
 import com.nexustools.knode.runtime.KNodePlatformLock
@@ -25,6 +26,7 @@ class KNodeJvmConsoleReadable(
     private val endListeners = mutableListOf<() -> Unit>()
     private val errorListeners = mutableListOf<(Throwable) -> Unit>()
     private val closeListeners = mutableListOf<() -> Unit>()
+    private val resumeListeners = mutableListOf<() -> Unit>()
 
     private var pausedFlag: Boolean = false
     private var endedFlag: Boolean = false
@@ -64,16 +66,18 @@ class KNodeJvmConsoleReadable(
             val readLen = try {
                 inputStream.read(buf)
             } catch (err: IOException) {
-                throw KNodeSystemException("EIO", -5, "read", message = err.message ?: "stdin read failed", cause = err)
+                val sysErr = KNodeSystemException("EIO", -5, "read", message = err.message ?: "stdin read failed", cause = err)
+                notifyError(loop, sysErr)
+                throw sysErr
             }
             if (readLen < 0) {
                 lock.withLock { endedFlag = true }
-                notifyEnd()
+                notifyEnd(loop)
                 null
             } else {
                 val out = KNodeBuffer.wrap(if (readLen == buf.size) buf else buf.copyOf(readLen))
                 lock.withLock { totalBytesRead += readLen }
-                notifyData(out)
+                notifyData(loop, out)
                 out
             }
         }
@@ -93,18 +97,20 @@ class KNodeJvmConsoleReadable(
                 val n = try {
                     inputStream.read(buf)
                 } catch (err: IOException) {
-                    throw KNodeSystemException("EIO", -5, "read", message = err.message ?: "stdin readAll failed", cause = err)
+                    val sysErr = KNodeSystemException("EIO", -5, "read", message = err.message ?: "stdin readAll failed", cause = err)
+                    notifyError(loop, sysErr)
+                    throw sysErr
                 }
                 if (n < 0) {
                     lock.withLock { endedFlag = true }
-                    notifyEnd()
+                    notifyEnd(loop)
                     break
                 }
                 if (n > 0) {
                     val piece = KNodeBuffer.wrap(buf.copyOf(n))
                     lock.withLock { totalBytesRead += n }
                     chunks.add(piece)
-                    notifyData(piece)
+                    notifyData(loop, piece)
                 }
             }
             KNodeBuffer.concat(chunks)
@@ -117,7 +123,14 @@ class KNodeJvmConsoleReadable(
     }
 
     override fun resume(): KNodeReadable {
-        lock.withLock { pausedFlag = false }
+        val pendingResume = lock.withLock {
+            pausedFlag = false
+            if (resumeListeners.isEmpty()) emptyList()
+            else resumeListeners.toList().also { resumeListeners.clear() }
+        }
+        for (cb in pendingResume) {
+            cb()
+        }
         return this
     }
 
@@ -128,20 +141,70 @@ class KNodeJvmConsoleReadable(
         }
     }
 
-    override fun pipe(destination: com.nexustools.knode.io.KNodeWritable, endDestination: Boolean): KNodePromise<Long> {
-        return readAll().thenCompose(
-            onFulfilled = { buf ->
-                if (buf.length > 0) {
-                    destination.write(buf)
-                }
-                val total = buf.length.toLong()
-                if (endDestination) {
-                    destination.end(null).then(onFulfilled = { total })
-                } else {
-                    destination.flush().then(onFulfilled = { total })
-                }
+    override fun pipe(destination: KNodeWritable, endDestination: Boolean): KNodePromise<Long> {
+        val loop = KNodeEventLoop.current()
+        val resolvers = KNodePromise.withResolvers<Long>(loop)
+        var totalBytes = 0L
+
+        fun finishPipe() {
+            val donePromise = if (endDestination) {
+                destination.end(null)
+            } else {
+                destination.flush()
             }
-        )
+            donePromise.then(
+                onFulfilled = { resolvers.resolve(totalBytes) },
+                onRejected = { err -> resolvers.reject(err) }
+            )
+        }
+
+        fun pumpNext() {
+            if (isDisposed || isEnded) {
+                finishPipe()
+                return
+            }
+            if (isPaused) {
+                awaitResume(loop) { pumpNext() }
+                return
+            }
+            read(16384).then(
+                onFulfilled = { chunk ->
+                    if (chunk == null) {
+                        finishPipe()
+                    } else {
+                        totalBytes += chunk.length.toLong()
+                        val canContinue = try {
+                            destination.write(chunk)
+                        } catch (err: Throwable) {
+                            resolvers.reject(err)
+                            return@then
+                        }
+                        if (canContinue) {
+                            pumpNext()
+                        } else {
+                            var drainDisp: KNodeDisposable? = null
+                            var errDisp: KNodeDisposable? = null
+                            drainDisp = destination.onDrain {
+                                drainDisp?.dispose()
+                                errDisp?.dispose()
+                                pumpNext()
+                            }
+                            errDisp = destination.onError { err ->
+                                drainDisp.dispose()
+                                errDisp?.dispose()
+                                resolvers.reject(err)
+                            }
+                        }
+                    }
+                },
+                onRejected = { err ->
+                    resolvers.reject(err)
+                }
+            )
+        }
+
+        pumpNext()
+        return resolvers.promise
     }
 
     override fun onData(listener: (KNodeBuffer) -> Unit): KNodeDisposable =
@@ -162,13 +225,18 @@ class KNodeJvmConsoleReadable(
     }
 
     override fun dispose() {
-        val shouldNotify = lock.withLock {
-            if (disposedFlag) false
+        val (shouldNotify, pendingResume) = lock.withLock {
+            if (disposedFlag) false to emptyList()
             else {
                 disposedFlag = true
                 endedFlag = true
-                true
+                val pending = resumeListeners.toList()
+                resumeListeners.clear()
+                true to pending
             }
+        }
+        for (cb in pendingResume) {
+            cb()
         }
         if (shouldNotify) {
             val listeners = lock.withLock { closeListeners.toList() }
@@ -178,17 +246,44 @@ class KNodeJvmConsoleReadable(
         }
     }
 
-    private fun notifyData(chunk: KNodeBuffer) {
-        val listeners = lock.withLock { dataListeners.toList() }
-        for (listener in listeners) {
-            listener(chunk)
+    private fun awaitResume(loop: KNodeEventLoop, callback: () -> Unit) {
+        val runImmediately = lock.withLock {
+            if (!pausedFlag || disposedFlag || endedFlag) {
+                true
+            } else {
+                resumeListeners.add { loop.enqueuePendingCallback(callback) }
+                false
+            }
+        }
+        if (runImmediately) {
+            loop.enqueuePendingCallback(callback)
         }
     }
 
-    private fun notifyEnd() {
-        val listeners = lock.withLock { endListeners.toList() }
-        for (listener in listeners) {
-            listener()
+    private fun notifyData(loop: KNodeEventLoop, chunk: KNodeBuffer) {
+        loop.enqueuePendingCallback {
+            val listeners = lock.withLock { dataListeners.toList() }
+            for (listener in listeners) {
+                listener(chunk)
+            }
+        }
+    }
+
+    private fun notifyEnd(loop: KNodeEventLoop) {
+        loop.enqueuePendingCallback {
+            val listeners = lock.withLock { endListeners.toList() }
+            for (listener in listeners) {
+                listener()
+            }
+        }
+    }
+
+    private fun notifyError(loop: KNodeEventLoop, error: Throwable) {
+        loop.enqueuePendingCallback {
+            val listeners = lock.withLock { errorListeners.toList() }
+            for (listener in listeners) {
+                listener(error)
+            }
         }
     }
 

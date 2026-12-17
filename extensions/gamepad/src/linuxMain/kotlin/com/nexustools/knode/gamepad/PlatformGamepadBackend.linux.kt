@@ -2,6 +2,7 @@
 
 package com.nexustools.knode.gamepad
 
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.allocArray
@@ -12,6 +13,9 @@ import kotlinx.cinterop.ptr
 import kotlinx.cinterop.set
 import kotlinx.cinterop.toKString
 import platform.posix.CLOCK_MONOTONIC
+import platform.posix.EAGAIN
+import platform.posix.EINTR
+import platform.posix.EWOULDBLOCK
 import platform.posix.O_NONBLOCK
 import platform.posix.O_RDONLY
 import platform.posix.O_RDWR
@@ -22,6 +26,7 @@ import platform.posix.closedir
 import platform.posix.ioctl
 import platform.posix.open
 import platform.posix.opendir
+import platform.posix.posix_errno
 import platform.posix.read
 import platform.posix.readdir
 import platform.posix.timespec
@@ -60,16 +65,16 @@ actual object PlatformGamepadBackend {
         val fusion: SixAxisSensorFusion = SixAxisSensorFusion()
     }
 
+    private val stateLock = KNodePlatformLock()
     private val slots = Array(GamepadManager.MAX_PLAYERS) { JsSlot(it) }
     private var switchPacketSeq: Byte = 0
 
     actual fun pollControllers(
         maxPlayers: Int,
         previousSnapshots: List<GamepadFrameSnapshot>
-    ): List<GamepadFrameSnapshot> {
+    ): List<GamepadFrameSnapshot> = stateLock.withLock {
         val result = mutableListOf<GamepadFrameSnapshot>()
         val limit = minOf(maxPlayers, GamepadManager.MAX_PLAYERS)
-        val evBuf = ByteArray(24)
 
         for (i in 0 until limit) {
             val s = slots[i]
@@ -79,6 +84,8 @@ actual object PlatformGamepadBackend {
                 s.fd = opened
                 s.buttons.fill(false)
                 s.axes.fill(0f)
+                s.ffEffectId = -1
+                s.hasImuData = false
                 s.deviceName = queryJsDeviceName(opened).ifEmpty { readSysfsName(i) ?: "Linux Gamepad #$i" }
                 s.vendorId = readSysfsHex("/sys/class/input/js$i/device/id/vendor")
                 s.productId = readSysfsHex("/sys/class/input/js$i/device/id/product")
@@ -91,7 +98,20 @@ actual object PlatformGamepadBackend {
                 val buf = allocArray<ByteVar>(8)
                 while (true) {
                     val bytes = read(s.fd, buf, 8uL)
-                    if (bytes < 0L) break
+                    if (bytes < 0L) {
+                        val err = posix_errno()
+                        if (err == EINTR) continue
+                        if (err == EAGAIN || err == EWOULDBLOCK) break
+                        close(s.fd)
+                        s.fd = -1
+                        if (s.eventFd >= 0) {
+                            close(s.eventFd)
+                            s.eventFd = -1
+                        }
+                        s.ffEffectId = -1
+                        s.hasImuData = false
+                        break
+                    }
                     if (bytes == 0L) {
                         close(s.fd)
                         s.fd = -1
@@ -99,6 +119,8 @@ actual object PlatformGamepadBackend {
                             close(s.eventFd)
                             s.eventFd = -1
                         }
+                        s.ffEffectId = -1
+                        s.hasImuData = false
                         break
                     }
                     if (bytes < 8L) break
@@ -117,7 +139,7 @@ actual object PlatformGamepadBackend {
             if (s.fd < 0) continue
 
             if (s.eventFd >= 0) {
-                pollEvdevImu(s, evBuf)
+                pollEvdevImu(s)
             }
 
             val prev = previousSnapshots.firstOrNull { it.playerIndex == i }
@@ -141,23 +163,23 @@ actual object PlatformGamepadBackend {
                 )
             )
         }
-        return result
+        return@withLock result
     }
 
-    actual fun setRumble(playerIndex: Int, request: GamepadRumbleRequest): Boolean {
+    actual fun setRumble(playerIndex: Int, request: GamepadRumbleRequest): Boolean = stateLock.withLock {
         val clamped = request.clamped()
-        val s = slots.getOrNull(playerIndex) ?: return false
+        val s = slots.getOrNull(playerIndex) ?: return@withLock false
         if (s.eventFd >= 0 && uploadAndPlayFfEffect(s, clamped)) {
-            return true
+            return@withLock true
         }
         if (s.vendorId == GamepadLayoutMapper.VENDOR_SONY) {
-            return sendDualSenseHidReport(
+            return@withLock sendDualSenseHidReport(
                 leftRumble = (clamped.lowFrequency * 255f).toInt(),
                 rightRumble = (clamped.highFrequency * 255f).toInt()
             )
         }
         if (s.vendorId == GamepadLayoutMapper.VENDOR_NINTENDO) {
-            return setSwitchHdRumble(
+            return@withLock setSwitchHdRumble(
                 playerIndex,
                 SwitchHdRumbleCommand(
                     leftLowAmp = clamped.lowFrequency,
@@ -168,7 +190,7 @@ actual object PlatformGamepadBackend {
                 )
             )
         }
-        return false
+        return@withLock false
     }
 
     actual fun setPlayStationLightbar(playerIndex: Int, r: Int, g: Int, b: Int): Boolean {
@@ -223,7 +245,7 @@ actual object PlatformGamepadBackend {
         val clamped = command.clamped()
         val packet = ByteArray(49)
         packet[0] = 0x10
-        packet[1] = (switchPacketSeq++.toInt() and 0x0F).toByte()
+        packet[1] = nextSwitchPacketSeq()
         encodeSwitchRumble(packet, 2, clamped.leftHighFreqHz, clamped.leftHighAmp, clamped.leftLowFreqHz, clamped.leftLowAmp)
         encodeSwitchRumble(packet, 6, clamped.rightHighFreqHz, clamped.rightHighAmp, clamped.rightLowFreqHz, clamped.rightLowAmp)
         return writeFirstHidrawMatching(GamepadLayoutMapper.VENDOR_NINTENDO, packet)
@@ -242,7 +264,7 @@ actual object PlatformGamepadBackend {
         if (wroteSysfs) return true
         val packet = ByteArray(49)
         packet[0] = 0x01
-        packet[1] = (switchPacketSeq++.toInt() and 0x0F).toByte()
+        packet[1] = nextSwitchPacketSeq()
         packet[10] = 0x30
         packet[11] = (mask and 0x0F).toByte()
         return writeFirstHidrawMatching(GamepadLayoutMapper.VENDOR_NINTENDO, packet)
@@ -252,7 +274,7 @@ actual object PlatformGamepadBackend {
         val p = pattern.clamped()
         val packet = ByteArray(49)
         packet[0] = 0x01
-        packet[1] = (switchPacketSeq++.toInt() and 0x0F).toByte()
+        packet[1] = nextSwitchPacketSeq()
         packet[10] = 0x38
         val miniDur = ((1f / p.pulseRateHz.coerceAtLeast(0.5f)) * 4f).toInt().coerceIn(0, 15)
         val maxL = (p.maxIntensity * 15f).toInt().coerceIn(0, 15)
@@ -263,7 +285,13 @@ actual object PlatformGamepadBackend {
         return writeFirstHidrawMatching(GamepadLayoutMapper.VENDOR_NINTENDO, packet)
     }
 
-    private fun pollEvdevImu(slot: JsSlot, evBuf: ByteArray) {
+    private fun nextSwitchPacketSeq(): Byte = stateLock.withLock {
+        val v = switchPacketSeq.toInt() and 0x0F
+        switchPacketSeq = ((v + 1) and 0x0F).toByte()
+        v.toByte()
+    }
+
+    private fun pollEvdevImu(slot: JsSlot) {
         var updated = false
         memScoped {
             val raw = allocArray<ByteVar>(24)

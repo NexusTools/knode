@@ -12,9 +12,14 @@ import com.nexustools.knode.runtime.KNodeProcess
  */
 object KNodeNodeJsRuntime {
     private var installed: Boolean = false
+    private var cachedEventLoopHook: NodeJsEventLoopHook? = null
+    private var cachedProcessBackend: NodeJsProcessBackend? = null
 
-    val eventLoopHook: NodeJsEventLoopHook by lazy { NodeJsEventLoopHook() }
-    val processBackend: NodeJsProcessBackend by lazy { NodeJsProcessBackend() }
+    val eventLoopHook: NodeJsEventLoopHook
+        get() = cachedEventLoopHook ?: NodeJsEventLoopHook().also { cachedEventLoopHook = it }
+
+    val processBackend: NodeJsProcessBackend
+        get() = cachedProcessBackend ?: NodeJsProcessBackend().also { cachedProcessBackend = it }
 
     val isInstalled: Boolean
         get() = installed

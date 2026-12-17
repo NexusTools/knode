@@ -2,23 +2,45 @@ package com.nexustools.knode.gamepad
 
 import java.io.File
 import java.io.IOException
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.nio.channels.FileChannel
-import java.nio.file.StandardOpenOption
+import java.lang.invoke.MethodHandle
+import java.lang.reflect.Array as ReflectArray
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * JVM desktop (`jvmMain`) [PlatformGamepadBackend] merging:
  * 1. Direct host snapshots via [JvmGamepadBridge].
- * 2. Native Linux `/dev/input/js*` + `/sys/class/input` + `/sys/class/leds` when running on Linux JVM.
+ * 2. Non-blocking native Linux `/dev/input/js*` (`O_RDONLY | O_NONBLOCK` via FFM `open`/`read`/`close`)
+ *    + `/sys/class/input` + `/sys/class/leds` + `/dev/hidraw*` when running on Linux JVM with FFM.
  * 3. Pluggable polling integrations registered via [JvmGamepadPollSource].
  */
 actual object PlatformGamepadBackend {
-    actual val isHardwarePollingSupported: Boolean = true
+    private const val LINUX_O_RDONLY = 0
+    private const val LINUX_O_NONBLOCK = 0x800
+    private const val LINUX_EINTR = 4
+    private const val LINUX_EAGAIN = 11
+    private const val JS_EVENT_BYTES = 8L
+
+    private class LinuxPosixBridge(
+        val arenaOfConfinedMethod: Method,
+        val arenaAllocateArrayMethod: Method,
+        val arenaAllocateUtf8Method: Method,
+        val arenaCloseMethod: Method,
+        val segGetByteMethod: Method,
+        val segGetIntMethod: Method,
+        val captureLayoutSize: Long,
+        val errnoOffset: Long,
+        val javaByteLayout: Any,
+        val javaIntLayout: Any,
+        val openFn: MethodHandle,
+        val readFn: MethodHandle,
+        val closeFn: MethodHandle
+    )
 
     private class LinuxJsJvmSlot(
-        val channel: FileChannel,
+        val fd: Int,
         val vendorId: Int,
         val productId: Int,
         val name: String,
@@ -28,6 +50,12 @@ actual object PlatformGamepadBackend {
 
     private val linuxSlots = ConcurrentHashMap<Int, LinuxJsJvmSlot>()
     private val isLinuxOs: Boolean = System.getProperty("os.name").orEmpty().lowercase().contains("linux")
+    private val linuxPosix: LinuxPosixBridge? by lazy {
+        if (isLinuxOs) initLinuxPosixBridgeOrNull() else null
+    }
+
+    actual val isHardwarePollingSupported: Boolean
+        get() = (isLinuxOs && linuxPosix != null) || JvmGamepadPollSource.registeredSources().isNotEmpty()
 
     actual fun pollControllers(
         maxPlayers: Int,
@@ -39,8 +67,9 @@ actual object PlatformGamepadBackend {
                 result[slot] = state
             }
         }
-        if (isLinuxOs) {
-            pollLinuxJsNodes(maxPlayers, previousSnapshots, result)
+        val posix = linuxPosix
+        if (isLinuxOs && posix != null) {
+            pollLinuxJsNodes(posix, maxPlayers, previousSnapshots, result)
         }
         for (source in JvmGamepadPollSource.registeredSources()) {
             source.pollControllers(maxPlayers, previousSnapshots, result)
@@ -135,37 +164,40 @@ actual object PlatformGamepadBackend {
     }
 
     private fun pollLinuxJsNodes(
+        posix: LinuxPosixBridge,
         maxPlayers: Int,
         previousSnapshots: List<GamepadFrameSnapshot>,
         out: MutableMap<Int, GamepadFrameSnapshot>
     ) {
-        val buf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+        val eventBytes = ByteArray(JS_EVENT_BYTES.toInt())
         for (slot in 0 until maxPlayers) {
             if (slot in out) continue
             val jsFile = File("/dev/input/js$slot")
             if (!jsFile.exists()) {
-                linuxSlots.remove(slot)?.channel?.close()
+                linuxSlots.remove(slot)?.let { closeLinuxFd(posix, it.fd) }
                 continue
             }
-            val entry = linuxSlots.getOrPut(slot) {
+            var entry = linuxSlots[slot]
+            if (entry == null) {
+                val openedFd = openLinuxNonBlocking(posix, jsFile.absolutePath)
+                if (openedFd < 0) continue
                 val vid = readTrimmedTextOrNull(File("/sys/class/input/js$slot/device/id/vendor"))
                     ?.toIntOrNull(16) ?: 0
                 val pid = readTrimmedTextOrNull(File("/sys/class/input/js$slot/device/id/product"))
                     ?.toIntOrNull(16) ?: 0
                 val name = readTrimmedTextOrNull(File("/sys/class/input/js$slot/device/name"))
                     ?.takeIf { it.isNotEmpty() } ?: "Linux JVM Gamepad #$slot"
-                val ch = FileChannel.open(jsFile.toPath(), StandardOpenOption.READ)
-                LinuxJsJvmSlot(ch, vid, pid, name)
+                entry = LinuxJsJvmSlot(openedFd, vid, pid, name)
+                val existing = linuxSlots.putIfAbsent(slot, entry)
+                if (existing != null) {
+                    closeLinuxFd(posix, openedFd)
+                    entry = existing
+                }
             }
 
-            try {
-                while (entry.channel.size() >= 0L) {
-                    buf.clear()
-                    // Avoid blocking on synchronous js* channel reads when no non-blocking descriptor is configured.
-                    break
-                }
-            } catch (e: IOException) {
-                linuxSlots.remove(slot)?.channel?.close()
+            if (!drainLinuxJsEvents(posix, entry, eventBytes)) {
+                linuxSlots.remove(slot, entry)
+                closeLinuxFd(posix, entry.fd)
                 continue
             }
 
@@ -184,6 +216,191 @@ actual object PlatformGamepadBackend {
                 triggersAreSigned = true,
                 usePositionalSwitchLayout = prev?.switchFeatures?.usePositionalActionButtons ?: true
             )
+        }
+    }
+
+    internal fun applyLinuxJsEventPacket(
+        packet: ByteArray,
+        buttons: BooleanArray,
+        axes: FloatArray
+    ): Boolean {
+        if (packet.size < 8) return false
+        val lo = packet[4].toInt() and 0xFF
+        val hi = packet[5].toInt()
+        val value = ((hi shl 8) or lo).toShort()
+        val type = packet[6].toInt() and 0x7F
+        val number = packet[7].toInt() and 0xFF
+        return when (type) {
+            1 -> {
+                if (number in buttons.indices) {
+                    buttons[number] = value.toInt() != 0
+                }
+                true
+            }
+            2 -> {
+                if (number in axes.indices) {
+                    axes[number] = (value / 32767f).coerceIn(-1f, 1f)
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun openLinuxNonBlocking(posix: LinuxPosixBridge, path: String): Int {
+        val arena = posix.arenaOfConfinedMethod.invoke(null)
+        try {
+            val capture = posix.arenaAllocateArrayMethod.invoke(arena, posix.javaByteLayout, posix.captureLayoutSize)
+            val pathSeg = posix.arenaAllocateUtf8Method.invoke(arena, path)
+            return posix.openFn.invokeWithArguments(capture, pathSeg, LINUX_O_RDONLY or LINUX_O_NONBLOCK) as Int
+        } finally {
+            posix.arenaCloseMethod.invoke(arena)
+        }
+    }
+
+    private fun drainLinuxJsEvents(
+        posix: LinuxPosixBridge,
+        slot: LinuxJsJvmSlot,
+        eventBytes: ByteArray
+    ): Boolean {
+        val arena = posix.arenaOfConfinedMethod.invoke(null)
+        try {
+            val capture = posix.arenaAllocateArrayMethod.invoke(arena, posix.javaByteLayout, posix.captureLayoutSize)
+            val bufSeg = posix.arenaAllocateArrayMethod.invoke(arena, posix.javaByteLayout, JS_EVENT_BYTES)
+            while (true) {
+                val got = posix.readFn.invokeWithArguments(capture, slot.fd, bufSeg, JS_EVENT_BYTES) as Long
+                if (got == 0L) {
+                    return false
+                }
+                if (got < 0L) {
+                    val err = posix.segGetIntMethod.invoke(capture, posix.javaIntLayout, posix.errnoOffset) as Int
+                    return if (err == LINUX_EAGAIN) {
+                        true
+                    } else if (err == LINUX_EINTR) {
+                        continue
+                    } else {
+                        false
+                    }
+                }
+                if (got < JS_EVENT_BYTES) {
+                    return true
+                }
+                for (i in 0 until JS_EVENT_BYTES.toInt()) {
+                    eventBytes[i] = posix.segGetByteMethod.invoke(bufSeg, posix.javaByteLayout, i.toLong()) as Byte
+                }
+                applyLinuxJsEventPacket(eventBytes, slot.buttons, slot.axes)
+            }
+        } finally {
+            posix.arenaCloseMethod.invoke(arena)
+        }
+    }
+
+    private fun closeLinuxFd(posix: LinuxPosixBridge, fd: Int) {
+        if (fd < 0) return
+        val arena = posix.arenaOfConfinedMethod.invoke(null)
+        try {
+            val capture = posix.arenaAllocateArrayMethod.invoke(arena, posix.javaByteLayout, posix.captureLayoutSize)
+            posix.closeFn.invokeWithArguments(capture, fd)
+        } finally {
+            posix.arenaCloseMethod.invoke(arena)
+        }
+    }
+
+    private fun initLinuxPosixBridgeOrNull(): LinuxPosixBridge? {
+        return try {
+            val linkerClass = Class.forName("java.lang.foreign.Linker")
+            val optionClass = Class.forName("java.lang.foreign.Linker\$Option")
+            val arenaClass = Class.forName("java.lang.foreign.Arena")
+            val lookupClass = Class.forName("java.lang.foreign.SymbolLookup")
+            val fdClass = Class.forName("java.lang.foreign.FunctionDescriptor")
+            val memLayoutClass = Class.forName("java.lang.foreign.MemoryLayout")
+            val pathElementClass = Class.forName("java.lang.foreign.MemoryLayout\$PathElement")
+            val valueLayoutClass = Class.forName("java.lang.foreign.ValueLayout")
+            val ofByteClass = Class.forName("java.lang.foreign.ValueLayout\$OfByte")
+            val ofIntClass = Class.forName("java.lang.foreign.ValueLayout\$OfInt")
+            val segClass = Class.forName("java.lang.foreign.MemorySegment")
+
+            val nativeLinker = linkerClass.getMethod("nativeLinker").invoke(null)
+            val defaultLookup = linkerClass.getMethod("defaultLookup").invoke(nativeLinker)
+            val findMethod = lookupClass.getMethod("find", String::class.java)
+
+            val captureCallStateMethod = optionClass.getMethod("captureCallState", Array<String>::class.java)
+            val captureStateLayoutMethod = optionClass.getMethod("captureStateLayout")
+            val captureOpt = captureCallStateMethod.invoke(null, arrayOf("errno"))
+            val captureLayout = captureStateLayoutMethod.invoke(null)
+            val captureLayoutSize = memLayoutClass.getMethod("byteSize").invoke(captureLayout) as Long
+
+            val groupElementMethod = pathElementClass.getMethod("groupElement", String::class.java)
+            val pathElemArray = ReflectArray.newInstance(pathElementClass, 1)
+            ReflectArray.set(pathElemArray, 0, groupElementMethod.invoke(null, "errno"))
+            val errnoOffset = memLayoutClass.getMethod("byteOffset", pathElemArray.javaClass)
+                .invoke(captureLayout, pathElemArray) as Long
+
+            val javaByte = valueLayoutClass.getField("JAVA_BYTE").get(null)
+            val javaInt = valueLayoutClass.getField("JAVA_INT").get(null)
+            val javaLong = valueLayoutClass.getField("JAVA_LONG").get(null)
+            val addressLayout = valueLayoutClass.getField("ADDRESS").get(null)
+
+            val layoutArrayType = ReflectArray.newInstance(memLayoutClass, 0).javaClass
+            val optionArrayType = ReflectArray.newInstance(optionClass, 0).javaClass
+            val fdOfMethod = fdClass.getMethod("of", memLayoutClass, layoutArrayType)
+            val downcallMethod = linkerClass.getMethod("downcallHandle", segClass, fdClass, optionArrayType)
+
+            val captureOptions = ReflectArray.newInstance(optionClass, 1)
+            ReflectArray.set(captureOptions, 0, captureOpt)
+
+            fun downcall(name: String, ret: Any, vararg args: Any): MethodHandle {
+                @Suppress("UNCHECKED_CAST")
+                val opt = findMethod.invoke(defaultLookup, name) as Optional<Any>
+                val symbol = opt.orElseThrow { NoSuchMethodException("Missing libc symbol: $name") }
+                val argArray = ReflectArray.newInstance(memLayoutClass, args.size)
+                for (i in args.indices) {
+                    ReflectArray.set(argArray, i, args[i])
+                }
+                val descriptor = fdOfMethod.invoke(null, ret, argArray)
+                return downcallMethod.invoke(nativeLinker, symbol, descriptor, captureOptions) as MethodHandle
+            }
+
+            LinuxPosixBridge(
+                arenaOfConfinedMethod = arenaClass.getMethod("ofConfined"),
+                arenaAllocateArrayMethod = arenaClass.getMethod("allocate", memLayoutClass, Long::class.javaPrimitiveType),
+                arenaAllocateUtf8Method = arenaClass.getMethod("allocateFrom", String::class.java),
+                arenaCloseMethod = arenaClass.getMethod("close"),
+                segGetByteMethod = segClass.getMethod("get", ofByteClass, Long::class.javaPrimitiveType),
+                segGetIntMethod = segClass.getMethod("get", ofIntClass, Long::class.javaPrimitiveType),
+                captureLayoutSize = captureLayoutSize,
+                errnoOffset = errnoOffset,
+                javaByteLayout = javaByte,
+                javaIntLayout = javaInt,
+                openFn = downcall("open", javaInt, addressLayout, javaInt),
+                readFn = downcall("read", javaLong, javaInt, addressLayout, javaLong),
+                closeFn = downcall("close", javaInt, javaInt)
+            )
+        } catch (_: ClassNotFoundException) {
+            null
+        } catch (_: NoSuchMethodException) {
+            null
+        } catch (_: NoSuchFieldException) {
+            null
+        } catch (_: LinkageError) {
+            null
+        } catch (_: SecurityException) {
+            null
+        } catch (_: UnsupportedOperationException) {
+            null
+        } catch (e: InvocationTargetException) {
+            val cause = e.cause
+            if (cause is IllegalCallerException ||
+                cause is SecurityException ||
+                cause is UnsupportedOperationException ||
+                cause is LinkageError
+            ) {
+                null
+            } else {
+                throw e
+            }
+        } catch (_: IllegalCallerException) {
+            null
         }
     }
 

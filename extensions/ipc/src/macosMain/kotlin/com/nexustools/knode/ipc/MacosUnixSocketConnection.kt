@@ -1,15 +1,16 @@
-@file:OptIn(
-    kotlinx.cinterop.ExperimentalForeignApi::class,
-    kotlin.concurrent.atomics.ExperimentalAtomicApi::class
-)
+@file:OptIn(kotlinx.cinterop.ExperimentalForeignApi::class)
 
 package com.nexustools.knode.ipc
 
 import com.nexustools.knode.codecs.BinaryValue
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.convert
+import kotlinx.cinterop.get
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.plus
 import kotlinx.cinterop.ptr
@@ -18,15 +19,19 @@ import kotlinx.cinterop.usePinned
 import platform.posix.EAGAIN
 import platform.posix.EINTR
 import platform.posix.EWOULDBLOCK
+import platform.posix.POLLERR
+import platform.posix.POLLHUP
 import platform.posix.POLLIN
+import platform.posix.POLLNVAL
 import platform.posix.SHUT_RDWR
 import platform.posix.close
 import platform.posix.errno
+import platform.posix.pipe
 import platform.posix.poll
 import platform.posix.pollfd
 import platform.posix.send
 import platform.posix.shutdown
-import kotlin.concurrent.atomics.AtomicBoolean
+import platform.posix.write
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -40,13 +45,30 @@ internal class MacosUnixSocketConnection(
     maxPacketBytes: Int = IpcPacketFramer.MAX_PACKET_BYTES
 ) : BaseFramedIpcConnection(maxPacketBytes = maxPacketBytes) {
 
-    private val fdClosed = AtomicBoolean(fd < 0)
-    private val receivedFdsMutex = IpcMutex()
+    private val closeStateLock = KNodePlatformLock()
+    private var wakeReadFd: Int = -1
+    private var wakeWriteFd: Int = -1
+    private var activeWaiters: Int = 0
+    private var transportClosed: Boolean = fd < 0
+    private var fdsClosed: Boolean = fd < 0
+    private val receivedFdsMutex = KNodePlatformLock()
     private val receivedFds = ArrayDeque<Int>()
 
     init {
         if (fd >= 0) {
             MacosUnixSocketSupport.configureSocketFd(fd)
+            val wakePair = memScoped {
+                val fds = allocArray<IntVar>(2)
+                if (pipe(fds) == 0) (fds[0] to fds[1]) else null
+            }
+            if (wakePair != null) {
+                MacosUnixSocketSupport.setCloseOnExec(wakePair.first)
+                MacosUnixSocketSupport.setCloseOnExec(wakePair.second)
+                MacosUnixSocketSupport.setNonBlocking(wakePair.first)
+                MacosUnixSocketSupport.setNonBlocking(wakePair.second)
+                wakeReadFd = wakePair.first
+                wakeWriteFd = wakePair.second
+            }
         } else {
             close()
         }
@@ -245,10 +267,33 @@ internal class MacosUnixSocketConnection(
     }
 
     override fun closeTransport() {
-        if (fdClosed.compareAndSet(expectedValue = false, newValue = true) && fd >= 0) {
-            shutdown(fd, SHUT_RDWR)
-            close(fd)
+        var closeFd = -1
+        var closeWakeRead = -1
+        var closeWakeWrite = -1
+        closeStateLock.withLock {
+            if (transportClosed) return@withLock
+            transportClosed = true
+            if (wakeWriteFd >= 0) {
+                memScoped {
+                    val signalByte = alloc<ByteVar>()
+                    write(wakeWriteFd, signalByte.ptr, 1.convert())
+                }
+            }
+            if (fd >= 0) {
+                shutdown(fd, SHUT_RDWR)
+            }
+            if (activeWaiters == 0 && !fdsClosed) {
+                fdsClosed = true
+                closeFd = fd
+                closeWakeRead = wakeReadFd
+                closeWakeWrite = wakeWriteFd
+                wakeReadFd = -1
+                wakeWriteFd = -1
+            }
         }
+        if (closeFd >= 0) close(closeFd)
+        if (closeWakeRead >= 0) close(closeWakeRead)
+        if (closeWakeWrite >= 0) close(closeWakeWrite)
         receivedFdsMutex.withLock {
             while (receivedFds.isNotEmpty()) {
                 val leakedFd = receivedFds.removeFirst()
@@ -257,18 +302,68 @@ internal class MacosUnixSocketConnection(
         }
     }
 
-    private fun waitReadable(timeoutMs: Int): Boolean = memScoped {
-        val pfd = alloc<pollfd>()
-        pfd.fd = fd
-        pfd.events = POLLIN.toShort()
-        pfd.revents = 0
-        while (!isClosed) {
-            val rc = poll(pfd.ptr, 1u, timeoutMs)
-            if (rc > 0) return@memScoped true
-            if (rc == 0) return@memScoped false
-            if (errno != EINTR) return@memScoped false
+    private fun waitReadable(timeoutMs: Int): Boolean {
+        var wRead = -1
+        val acquired = closeStateLock.withLock {
+            if (transportClosed || fdsClosed || fd < 0) {
+                false
+            } else {
+                activeWaiters++
+                wRead = wakeReadFd
+                true
+            }
         }
-        false
+        if (!acquired) return false
+        try {
+            return memScoped {
+                val hasWakePipe = wRead >= 0
+                val pfds = allocArray<pollfd>(if (hasWakePipe) 2 else 1)
+                pfds[0].fd = fd
+                pfds[0].events = POLLIN.toShort()
+                pfds[0].revents = 0
+                if (hasWakePipe) {
+                    pfds[1].fd = wRead
+                    pfds[1].events = POLLIN.toShort()
+                    pfds[1].revents = 0
+                }
+                val nfds = if (hasWakePipe) 2u else 1u
+                while (!isClosed) {
+                    if (closeStateLock.withLock { transportClosed }) return@memScoped false
+                    val rc = poll(pfds, nfds, timeoutMs)
+                    if (rc > 0) {
+                        if (hasWakePipe && (pfds[1].revents.toInt() and (POLLIN or POLLHUP or POLLERR or POLLNVAL)) != 0) {
+                            return@memScoped false
+                        }
+                        val rev = pfds[0].revents.toInt()
+                        if ((rev and (POLLERR or POLLNVAL)) != 0 && (rev and POLLIN) == 0) {
+                            return@memScoped false
+                        }
+                        return@memScoped (rev and (POLLIN or POLLHUP)) != 0
+                    }
+                    if (rc == 0) return@memScoped false
+                    if (errno != EINTR) return@memScoped false
+                }
+                false
+            }
+        } finally {
+            var closeFd = -1
+            var closeWakeRead = -1
+            var closeWakeWrite = -1
+            closeStateLock.withLock {
+                activeWaiters--
+                if (transportClosed && activeWaiters == 0 && !fdsClosed) {
+                    fdsClosed = true
+                    closeFd = fd
+                    closeWakeRead = wakeReadFd
+                    closeWakeWrite = wakeWriteFd
+                    wakeReadFd = -1
+                    wakeWriteFd = -1
+                }
+            }
+            if (closeFd >= 0) close(closeFd)
+            if (closeWakeRead >= 0) close(closeWakeRead)
+            if (closeWakeWrite >= 0) close(closeWakeWrite)
+        }
     }
 
     private companion object {

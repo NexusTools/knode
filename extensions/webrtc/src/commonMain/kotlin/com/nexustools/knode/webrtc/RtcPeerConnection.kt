@@ -1,18 +1,27 @@
 package com.nexustools.knode.webrtc
 
-import com.nexustools.knode.webrtc.internal.DtlsCertificateGenerator
-import com.nexustools.knode.webrtc.internal.DtlsTransportSession
-import com.nexustools.knode.webrtc.internal.ensureWebRtcKNodeModulesRegistered
-import com.nexustools.knode.webrtc.internal.webRtcCurrentEpochMs
 import com.nexustools.knode.api.KNodeDgramSocket
 import com.nexustools.knode.buffer.KNodeBuffer
+import com.nexustools.knode.exception.KNodeException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.loop.KNodeTimerHandle
 import com.nexustools.knode.model.KNodeDgramSocketType
+import com.nexustools.knode.model.KNodeDnsLookupOptions
 import com.nexustools.knode.modules.crypto.KNodeCrypto
 import com.nexustools.knode.modules.dgram.KNodeDgram
+import com.nexustools.knode.modules.dns.KNodeDns
+import com.nexustools.knode.modules.os.KNodeOs
 import com.nexustools.knode.runtime.KNodePlatformLock
+import com.nexustools.knode.webrtc.internal.DtlsCertificateGenerator
+import com.nexustools.knode.webrtc.internal.DtlsTransportSession
+import com.nexustools.knode.webrtc.internal.WebRtcBrowserPeerDriver
+import com.nexustools.knode.webrtc.internal.WebRtcBrowserPeerListener
+import com.nexustools.knode.webrtc.internal.ensureWebRtcKNodeModulesRegistered
+import com.nexustools.knode.webrtc.internal.webRtcCreateBrowserPeerDriver
+import com.nexustools.knode.webrtc.internal.webRtcCurrentEpochMs
+import com.nexustools.knode.webrtc.internal.webRtcRandomUuid
 import kotlin.time.TimeSource
 
 /**
@@ -53,6 +62,44 @@ class RtcPeerConnection(
         val socket: KNodeDgramSocket
     )
 
+    private enum class GatherTxKind { STUN_BINDING, TURN_ALLOCATE }
+
+    private data class IceServerEndpoint(
+        val scheme: String,
+        val host: String,
+        val port: Int,
+        val username: String?,
+        val credential: String?
+    )
+
+    private data class PendingGatherTx(
+        val kind: GatherTxKind,
+        var txId: ByteArray,
+        val endpoint: IceServerEndpoint,
+        val firstMid: String,
+        val localHost: String,
+        val localPort: Int,
+        val foundation: String,
+        var serverIp: String? = null,
+        var authenticatedRetry: Boolean = false,
+        var realm: String? = null,
+        var nonce: String? = null,
+        var longTermKey: ByteArray? = null,
+        var done: Boolean = false
+    )
+
+    private data class TurnAllocation(
+        val serverIp: String,
+        val serverPort: Int,
+        val relayedAddress: StunXorAddress,
+        val username: String?,
+        val realm: String?,
+        val nonce: String?,
+        val longTermKey: ByteArray?,
+        val permittedIps: MutableSet<String> = HashSet(),
+        val pendingPermTxIds: MutableMap<String, String> = HashMap()
+    )
+
     private class DataChannelState(
         val channel: RtcDataChannel,
         var dcepOpenSent: Boolean = false,
@@ -67,10 +114,11 @@ class RtcPeerConnection(
         const val DEFAULT_MAX_MESSAGE_SIZE: Long = 262_144L
         const val SCTP_ARWND: Long = 262_144L
         const val RETRANSMIT_TICK_MS: Long = 25L
+        const val GATHER_TIMEOUT_MS: Long = 1_500L
 
         private fun generatePeerId(): String {
             ensureWebRtcKNodeModulesRegistered()
-            return KNodeCrypto.randomUUID()
+            return webRtcRandomUuid()
         }
 
         private fun randomAlnum(length: Int): String {
@@ -99,22 +147,87 @@ class RtcPeerConnection(
             }
             return acc
         }
+
+        private fun isIpv4Literal(host: String): Boolean {
+            val parts = host.split('.')
+            if (parts.size != 4) return false
+            return parts.all { seg ->
+                val n = seg.toIntOrNull()
+                n != null && n in 0..255
+            }
+        }
+
+        private fun txKey(txId: ByteArray): String = buildString(txId.size * 2) {
+            for (b in txId) {
+                val v = b.toInt() and 0xFF
+                append("0123456789abcdef"[v ushr 4])
+                append("0123456789abcdef"[v and 0x0F])
+            }
+        }
     }
 
     private val lock = KNodePlatformLock()
     private val eventLoop: KNodeEventLoop = KNodeEventLoop.current()
     private var currentConfig: RtcConfiguration = configuration
 
-    private val localUfrag: String = randomAlnum(8)
-    private val localPwd: String = randomAlnum(24)
-    private val iceTieBreaker: ULong = randomULong()
-    private val localSdpSessionId: String = ((randomUInt32() and 0x7FFF_FFFFL) + 10000L).toString()
+    private val browserDriver: WebRtcBrowserPeerDriver? = webRtcCreateBrowserPeerDriver(
+        configuration = configuration,
+        listener = object : WebRtcBrowserPeerListener {
+            override fun onSignalingStateChange(state: RtcSignalingState) {
+                this@RtcPeerConnection.onSignalingStateChange?.invoke(state)
+            }
+
+            override fun onIceGatheringStateChange(state: RtcIceGatheringState) {
+                iceTransport.updateGatheringState(state)
+                this@RtcPeerConnection.onIceGatheringStateChange?.invoke(state)
+            }
+
+            override fun onIceConnectionStateChange(state: RtcIceConnectionState) {
+                iceTransport.updateState(state)
+                this@RtcPeerConnection.onIceConnectionStateChange?.invoke(state)
+            }
+
+            override fun onConnectionStateChange(state: RtcPeerConnectionState) {
+                this@RtcPeerConnection.onConnectionStateChange?.invoke(state)
+            }
+
+            override fun onIceCandidate(candidate: RtcIceCandidate?) {
+                if (candidate != null) {
+                    iceTransport.addLocalCandidate(candidate)
+                }
+                this@RtcPeerConnection.onIceCandidate?.invoke(candidate)
+            }
+
+            override fun onDataChannel(channel: RtcDataChannel) {
+                this@RtcPeerConnection.onDataChannel?.invoke(channel)
+            }
+
+            override fun onNegotiationNeeded() {
+                this@RtcPeerConnection.onNegotiationNeeded?.invoke()
+            }
+
+            override fun onIceCandidateError(message: String) {
+                this@RtcPeerConnection.onIceCandidateError?.invoke(701, message, "", 0)
+            }
+        }
+    )
+
+    private val localUfrag: String = if (browserDriver == null) randomAlnum(8) else ""
+    private val localPwd: String = if (browserDriver == null) randomAlnum(24) else ""
+    private val iceTieBreaker: ULong = if (browserDriver == null) randomULong() else 0UL
+    private val localSdpSessionId: String = if (browserDriver == null) {
+        ((randomUInt32() and 0x7FFF_FFFFL) + 10000L).toString()
+    } else {
+        "0"
+    }
     private var localSdpSessionVersion: Long = 2L
 
     private var cachedCertificate: RtcCertificate? = configuration.certificates.firstOrNull()
 
     val iceTransport: RtcIceTransport = RtcIceTransport().apply {
-        setLocalParameters(localUfrag, localPwd)
+        if (browserDriver == null) {
+            setLocalParameters(localUfrag, localPwd)
+        }
     }
     val sctp: RtcSctpTransport = RtcSctpTransport(iceTransport)
 
@@ -150,9 +263,13 @@ class RtcPeerConnection(
     private var boundPort: Int = 0
     private var bindInProgress: Boolean = false
     private var localCandidatesGathered: Boolean = false
+    private val pendingGatherTxs = LinkedHashMap<String, PendingGatherTx>()
+    private var gatherTimeoutTimer: KNodeTimerHandle? = null
+    private var turnAllocation: TurnAllocation? = null
 
     private var remoteHost: String? = null
     private var remotePort: Int = 0
+    private var selectedRemoteIsRelay: Boolean = false
     private var pendingStunTxId: ByteArray? = null
     private var localCheckSucceeded: Boolean = false
     private var remoteCheckReceived: Boolean = false
@@ -164,9 +281,9 @@ class RtcPeerConnection(
     // SCTP state
     private enum class SctpState { IDLE, INIT_SENT, COOKIE_ECHO_SENT, CONNECTED, CLOSED }
     private var sctpState: SctpState = SctpState.IDLE
-    private var localSctpTag: Long = (randomUInt32() and 0x7FFF_FFFFL).coerceAtLeast(1L)
+    private var localSctpTag: Long = if (browserDriver == null) (randomUInt32() and 0x7FFF_FFFFL).coerceAtLeast(1L) else 1L
     private var remoteSctpTag: Long = 0L
-    private var nextOutboundTsn: Long = (randomUInt32() and 0x0FFF_FFFFL) + 1L
+    private var nextOutboundTsn: Long = if (browserDriver == null) (randomUInt32() and 0x0FFF_FFFFL) + 1L else 1L
     private var remoteCumulativeTsn: Long = 0L
     private val unackedChunks = ArrayList<UnackedSctpChunk>()
     private var cachedInitChunk: SctpChunk? = null
@@ -202,44 +319,55 @@ class RtcPeerConnection(
     var onTrack: ((RtcRtpTransceiver) -> Unit)? = null
 
     val localDescription: RtcSessionDescription?
-        get() = lock.withLock { pendLocalDesc ?: curLocalDesc }
+        get() = browserDriver?.localDescription ?: lock.withLock { pendLocalDesc ?: curLocalDesc }
 
     val currentLocalDescription: RtcSessionDescription?
-        get() = lock.withLock { curLocalDesc }
+        get() = browserDriver?.currentLocalDescription ?: lock.withLock { curLocalDesc }
 
     val pendingLocalDescription: RtcSessionDescription?
-        get() = lock.withLock { pendLocalDesc }
+        get() = browserDriver?.pendingLocalDescription ?: lock.withLock { pendLocalDesc }
 
     val remoteDescription: RtcSessionDescription?
-        get() = lock.withLock { pendRemoteDesc ?: curRemoteDesc }
+        get() = browserDriver?.remoteDescription ?: lock.withLock { pendRemoteDesc ?: curRemoteDesc }
 
     val currentRemoteDescription: RtcSessionDescription?
-        get() = lock.withLock { curRemoteDesc }
+        get() = browserDriver?.currentRemoteDescription ?: lock.withLock { curRemoteDesc }
 
     val pendingRemoteDescription: RtcSessionDescription?
-        get() = lock.withLock { pendRemoteDesc }
+        get() = browserDriver?.pendingRemoteDescription ?: lock.withLock { pendRemoteDesc }
 
     val signalingState: RtcSignalingState
-        get() = lock.withLock { curSignalingState }
+        get() = browserDriver?.signalingState ?: lock.withLock { curSignalingState }
 
     val iceGatheringState: RtcIceGatheringState
-        get() = lock.withLock { curIceGatheringState }
+        get() = browserDriver?.iceGatheringState ?: lock.withLock { curIceGatheringState }
 
     val iceConnectionState: RtcIceConnectionState
-        get() = lock.withLock { curIceConnectionState }
+        get() = browserDriver?.iceConnectionState ?: lock.withLock { curIceConnectionState }
 
     val connectionState: RtcPeerConnectionState
-        get() = lock.withLock { curConnectionState }
+        get() = browserDriver?.connectionState ?: lock.withLock { curConnectionState }
 
     val canTrickleIceCandidates: Boolean?
-        get() = lock.withLock { if (curRemoteDesc != null || pendRemoteDesc != null) true else null }
+        get() = remoteDescription?.let { true }
 
     fun getConfiguration(): RtcConfiguration = lock.withLock { currentConfig }
 
     fun setConfiguration(config: RtcConfiguration) {
+        val driver = browserDriver
+        if (driver != null) {
+            lock.withLock {
+                if (curSignalingState == RtcSignalingState.CLOSED) {
+                    throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
+                }
+                currentConfig = config
+            }
+            driver.setConfiguration(config)
+            return
+        }
         lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
-                throw IllegalStateException("RTCPeerConnection is closed")
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
             }
             currentConfig = config
         }
@@ -252,9 +380,15 @@ class RtcPeerConnection(
     fun getTransceivers(): List<RtcRtpTransceiver> = lock.withLock { transceivers.toList() }
 
     fun addTrack(track: RtcMediaTrack, streamIds: List<String> = emptyList()): RtcRtpSender {
+        if (browserDriver != null) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "RTCPeerConnection.addTrack",
+                message = "Browser addTrack requires MediaStreamTrack interop; use createDataChannel or addTrack on system targets"
+            )
+        }
         val sender = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
-                throw IllegalStateException("RTCPeerConnection is closed")
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
             }
             val reusable = transceivers.firstOrNull {
                 !it.stopped && it.kind == track.kind && it.sender.track == null
@@ -264,10 +398,10 @@ class RtcPeerConnection(
                 reusable.sender
             } else {
                 val mid = (nextMidIndex++).toString()
-                val snd = RtcRtpSender(KNodeCrypto.randomUUID(), track, streamIds, iceTransport)
+                val snd = RtcRtpSender(webRtcRandomUuid(), track, streamIds, iceTransport)
                 val rcv = RtcRtpReceiver(
-                    KNodeCrypto.randomUUID(),
-                    RtcMediaTrack(KNodeCrypto.randomUUID(), track.kind, "remote-${track.kind}"),
+                    webRtcRandomUuid(),
+                    RtcMediaTrack(webRtcRandomUuid(), track.kind, "remote-${track.kind}"),
                     iceTransport
                 )
                 transceivers.add(
@@ -289,7 +423,7 @@ class RtcPeerConnection(
     fun removeTrack(sender: RtcRtpSender) {
         val changed = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
-                throw IllegalStateException("RTCPeerConnection is closed")
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
             }
             val tr = transceivers.firstOrNull { it.sender === sender } ?: return@withLock false
             if (tr.sender.track != null) {
@@ -313,19 +447,25 @@ class RtcPeerConnection(
         direction: RtcRtpTransceiverDirection = RtcRtpTransceiverDirection.SENDRECV,
         streamIds: List<String> = emptyList()
     ): RtcRtpTransceiver {
+        if (browserDriver != null) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "RTCPeerConnection.addTransceiver",
+                message = "Browser addTransceiver requires MediaStreamTrack interop; use createDataChannel on web targets"
+            )
+        }
         val normKind = kind.trim().lowercase()
         require(normKind == "audio" || normKind == "video") {
             "Unsupported media kind '$kind'"
         }
         val tr = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
-                throw IllegalStateException("RTCPeerConnection is closed")
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
             }
             val mid = (nextMidIndex++).toString()
-            val snd = RtcRtpSender(KNodeCrypto.randomUUID(), track, streamIds, iceTransport)
+            val snd = RtcRtpSender(webRtcRandomUuid(), track, streamIds, iceTransport)
             val rcv = RtcRtpReceiver(
-                KNodeCrypto.randomUUID(),
-                RtcMediaTrack(KNodeCrypto.randomUUID(), normKind, "remote-$normKind"),
+                webRtcRandomUuid(),
+                RtcMediaTrack(webRtcRandomUuid(), normKind, "remote-$normKind"),
                 iceTransport
             )
             RtcRtpTransceiver(
@@ -344,15 +484,22 @@ class RtcPeerConnection(
         label: String,
         options: RtcDataChannelInit = RtcDataChannelInit()
     ): RtcDataChannel {
+        val driver = browserDriver
+        if (driver != null) {
+            if (lock.withLock { curSignalingState == RtcSignalingState.CLOSED }) {
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
+            }
+            return driver.createDataChannel(label, options)
+        }
         val (dcState, needsNegotiation, isSctpReady) = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
-                throw IllegalStateException("RTCPeerConnection is closed")
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
             }
             val explicitId = options.id
             if (explicitId != null) {
                 require(explicitId in 0..65534) { "Invalid RTCDataChannel id $explicitId" }
                 if (explicitId in dataChannelsByKey) {
-                    throw IllegalStateException("DataChannel id $explicitId is already in use")
+                    throw WebRtcException("DataChannel id $explicitId is already in use", code = "ERR_WEBRTC_INVALID_STATE")
                 }
             }
             val channel = RtcDataChannel(
@@ -387,10 +534,16 @@ class RtcPeerConnection(
     }
 
     fun createOffer(iceRestart: Boolean = false): RtcSessionDescription {
+        if (browserDriver != null) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "RTCPeerConnection.createOffer.sync",
+                message = "Browser RTCPeerConnection operations are async; call createOfferAsync()"
+            )
+        }
         val cert = ensureCertificate()
         val sdp = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
-                throw IllegalStateException("RTCPeerConnection is closed")
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
             }
             isControlling = true
             iceTransport.setRole("controlling")
@@ -404,17 +557,32 @@ class RtcPeerConnection(
         return RtcSessionDescription(RtcSdpType.OFFER, sdp)
     }
 
+    suspend fun createOfferAsync(iceRestart: Boolean = false): RtcSessionDescription {
+        val driver = browserDriver
+        if (driver != null) {
+            return driver.createOffer(iceRestart)
+        }
+        return createOffer(iceRestart)
+    }
+
     fun createAnswer(): RtcSessionDescription {
+        if (browserDriver != null) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "RTCPeerConnection.createAnswer.sync",
+                message = "Browser RTCPeerConnection operations are async; call createAnswerAsync()"
+            )
+        }
         val cert = ensureCertificate()
         val sdp = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
-                throw IllegalStateException("RTCPeerConnection is closed")
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
             }
             if (curSignalingState != RtcSignalingState.HAVE_REMOTE_OFFER &&
                 curSignalingState != RtcSignalingState.HAVE_LOCAL_PRANSWER
             ) {
-                throw IllegalStateException(
-                    "Cannot createAnswer in signalingState '${curSignalingState.wireValue}'"
+                throw WebRtcException(
+                    message = "Cannot createAnswer in signalingState '${curSignalingState.wireValue}'",
+                    code = "ERR_WEBRTC_INVALID_STATE"
                 )
             }
             isControlling = false
@@ -431,7 +599,21 @@ class RtcPeerConnection(
         return RtcSessionDescription(RtcSdpType.ANSWER, sdp)
     }
 
+    suspend fun createAnswerAsync(): RtcSessionDescription {
+        val driver = browserDriver
+        if (driver != null) {
+            return driver.createAnswer()
+        }
+        return createAnswer()
+    }
+
     fun setLocalDescription(description: RtcSessionDescription? = null) {
+        if (browserDriver != null) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "RTCPeerConnection.setLocalDescription.sync",
+                message = "Browser RTCPeerConnection operations are async; call setLocalDescriptionAsync()"
+            )
+        }
         val target = description ?: when (lock.withLock { curSignalingState }) {
             RtcSignalingState.HAVE_REMOTE_OFFER,
             RtcSignalingState.HAVE_LOCAL_PRANSWER -> createAnswer()
@@ -440,7 +622,7 @@ class RtcPeerConnection(
 
         val (prevSigState, nextSigState, parsedSetup) = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
-                throw IllegalStateException("RTCPeerConnection is closed")
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
             }
             val parsed = SdpParser.parse(target.sdp)
             val mSetup = parsed.mediaSections.firstOrNull()?.setup
@@ -448,21 +630,30 @@ class RtcPeerConnection(
             val newState = when (target.type) {
                 RtcSdpType.OFFER -> {
                     if (oldState != RtcSignalingState.STABLE && oldState != RtcSignalingState.HAVE_LOCAL_OFFER) {
-                        throw IllegalStateException("Cannot apply local offer in state '${oldState.wireValue}'")
+                        throw WebRtcException(
+                            message = "Cannot apply local offer in state '${oldState.wireValue}'",
+                            code = "ERR_WEBRTC_INVALID_STATE"
+                        )
                     }
                     pendLocalDesc = target
                     RtcSignalingState.HAVE_LOCAL_OFFER
                 }
                 RtcSdpType.PRANSWER -> {
                     if (oldState != RtcSignalingState.HAVE_REMOTE_OFFER && oldState != RtcSignalingState.HAVE_LOCAL_PRANSWER) {
-                        throw IllegalStateException("Cannot apply local pranswer in state '${oldState.wireValue}'")
+                        throw WebRtcException(
+                            message = "Cannot apply local pranswer in state '${oldState.wireValue}'",
+                            code = "ERR_WEBRTC_INVALID_STATE"
+                        )
                     }
                     pendLocalDesc = target
                     RtcSignalingState.HAVE_LOCAL_PRANSWER
                 }
                 RtcSdpType.ANSWER -> {
                     if (oldState != RtcSignalingState.HAVE_REMOTE_OFFER && oldState != RtcSignalingState.HAVE_LOCAL_PRANSWER) {
-                        throw IllegalStateException("Cannot apply local answer in state '${oldState.wireValue}'")
+                        throw WebRtcException(
+                            message = "Cannot apply local answer in state '${oldState.wireValue}'",
+                            code = "ERR_WEBRTC_INVALID_STATE"
+                        )
                     }
                     curLocalDesc = target
                     curRemoteDesc = pendRemoteDesc ?: curRemoteDesc
@@ -494,7 +685,22 @@ class RtcPeerConnection(
         maybeStartIceChecks()
     }
 
+    suspend fun setLocalDescriptionAsync(description: RtcSessionDescription? = null) {
+        val driver = browserDriver
+        if (driver != null) {
+            driver.setLocalDescription(description)
+            return
+        }
+        setLocalDescription(description)
+    }
+
     fun setRemoteDescription(description: RtcSessionDescription) {
+        if (browserDriver != null) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "RTCPeerConnection.setRemoteDescription.sync",
+                message = "Browser RTCPeerConnection operations are async; call setRemoteDescriptionAsync()"
+            )
+        }
         val parsed = SdpParser.parse(description.sdp)
         val firstMedia = parsed.mediaSections.firstOrNull()
         val ufrag = firstMedia?.iceUfrag ?: parsed.sessionIceUfrag ?: ""
@@ -508,27 +714,36 @@ class RtcPeerConnection(
 
         val (prevSigState, nextSigState, newRemoteTransceivers) = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
-                throw IllegalStateException("RTCPeerConnection is closed")
+                throw WebRtcException("RTCPeerConnection is closed", code = "ERR_WEBRTC_INVALID_STATE")
             }
             val oldState = curSignalingState
             val newState = when (description.type) {
                 RtcSdpType.OFFER -> {
                     if (oldState != RtcSignalingState.STABLE && oldState != RtcSignalingState.HAVE_REMOTE_OFFER) {
-                        throw IllegalStateException("Cannot apply remote offer in state '${oldState.wireValue}'")
+                        throw WebRtcException(
+                            message = "Cannot apply remote offer in state '${oldState.wireValue}'",
+                            code = "ERR_WEBRTC_INVALID_STATE"
+                        )
                     }
                     pendRemoteDesc = description
                     RtcSignalingState.HAVE_REMOTE_OFFER
                 }
                 RtcSdpType.PRANSWER -> {
                     if (oldState != RtcSignalingState.HAVE_LOCAL_OFFER && oldState != RtcSignalingState.HAVE_REMOTE_PRANSWER) {
-                        throw IllegalStateException("Cannot apply remote pranswer in state '${oldState.wireValue}'")
+                        throw WebRtcException(
+                            message = "Cannot apply remote pranswer in state '${oldState.wireValue}'",
+                            code = "ERR_WEBRTC_INVALID_STATE"
+                        )
                     }
                     pendRemoteDesc = description
                     RtcSignalingState.HAVE_REMOTE_PRANSWER
                 }
                 RtcSdpType.ANSWER -> {
                     if (oldState != RtcSignalingState.HAVE_LOCAL_OFFER && oldState != RtcSignalingState.HAVE_REMOTE_PRANSWER) {
-                        throw IllegalStateException("Cannot apply remote answer in state '${oldState.wireValue}'")
+                        throw WebRtcException(
+                            message = "Cannot apply remote answer in state '${oldState.wireValue}'",
+                            code = "ERR_WEBRTC_INVALID_STATE"
+                        )
                     }
                     curRemoteDesc = description
                     curLocalDesc = pendLocalDesc ?: curLocalDesc
@@ -560,10 +775,10 @@ class RtcPeerConnection(
                         val tr = RtcRtpTransceiver(
                             mid = mid,
                             kind = sec.kind,
-                            sender = RtcRtpSender(KNodeCrypto.randomUUID(), null, emptyList(), iceTransport),
+                            sender = RtcRtpSender(webRtcRandomUuid(), null, emptyList(), iceTransport),
                             receiver = RtcRtpReceiver(
-                                KNodeCrypto.randomUUID(),
-                                RtcMediaTrack(KNodeCrypto.randomUUID(), sec.kind, "remote-${sec.kind}"),
+                                webRtcRandomUuid(),
+                                RtcMediaTrack(webRtcRandomUuid(), sec.kind, "remote-${sec.kind}"),
                                 iceTransport
                             ),
                             direction = RtcRtpTransceiverDirection.RECVONLY,
@@ -597,7 +812,22 @@ class RtcPeerConnection(
         maybeStartIceChecks()
     }
 
+    suspend fun setRemoteDescriptionAsync(description: RtcSessionDescription) {
+        val driver = browserDriver
+        if (driver != null) {
+            driver.setRemoteDescription(description)
+            return
+        }
+        setRemoteDescription(description)
+    }
+
     fun addIceCandidate(candidate: RtcIceCandidate?) {
+        if (browserDriver != null) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "RTCPeerConnection.addIceCandidate.sync",
+                message = "Browser RTCPeerConnection operations are async; call addIceCandidateAsync()"
+            )
+        }
         if (candidate == null || candidate.candidate.isBlank()) {
             lock.withLock { remoteCandidatesComplete = true }
             return
@@ -610,25 +840,54 @@ class RtcPeerConnection(
                 sdpMid = candidate.sdpMid,
                 sdpMLineIndex = candidate.sdpMLineIndex,
                 ufrag = candidate.usernameFragment
-            ) ?: throw IllegalArgumentException("Invalid ICE candidate '${candidate.candidate}'")
+            ) ?: throw WebRtcException(
+                message = "Invalid ICE candidate '${candidate.candidate}'",
+                code = "ERR_WEBRTC_INVALID_CANDIDATE"
+            )
         }
-        val shouldStart = lock.withLock {
-            if (curSignalingState == RtcSignalingState.CLOSED) return@withLock false
+        val (shouldStart, permPeerIp) = lock.withLock {
+            if (curSignalingState == RtcSignalingState.CLOSED) return@withLock false to null
             iceTransport.addRemoteCandidate(normalized)
-            if (remoteHost == null && normalized.address != null && normalized.port != null) {
-                remoteHost = normalized.address
-                remotePort = normalized.port
-                true
+            val addr = normalized.address
+            val port = normalized.port
+            if (addr != null && port != null) {
+                val candIsRelay = normalized.type == "relay"
+                val shouldAdopt = remoteHost == null || (candIsRelay && !selectedRemoteIsRelay)
+                if (shouldAdopt) {
+                    remoteHost = addr
+                    remotePort = port
+                    selectedRemoteIsRelay = candIsRelay
+                    true to addr
+                } else {
+                    false to addr
+                }
             } else {
-                false
+                false to null
             }
+        }
+        if (permPeerIp != null) {
+            ensureTurnPermissionIfAllocated(permPeerIp)
         }
         if (shouldStart) {
             maybeStartIceChecks()
         }
     }
 
+    suspend fun addIceCandidateAsync(candidate: RtcIceCandidate?) {
+        val driver = browserDriver
+        if (driver != null) {
+            driver.addIceCandidate(candidate)
+            return
+        }
+        addIceCandidate(candidate)
+    }
+
     fun restartIce() {
+        val driver = browserDriver
+        if (driver != null) {
+            driver.restartIce()
+            return
+        }
         lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) return@withLock
             localSdpSessionVersion++
@@ -640,6 +899,12 @@ class RtcPeerConnection(
     }
 
     fun getStats(): RtcStatsReport {
+        if (browserDriver != null) {
+            throw KNodeUnsupportedCapabilityException(
+                capability = "RTCPeerConnection.getStats.sync",
+                message = "Browser RTCPeerConnection.getStats is async; call getStatsAsync()"
+            )
+        }
         val now = webRtcCurrentEpochMs().toDouble()
         val entries = LinkedHashMap<String, RtcStatsEntry>()
         val snap = lock.withLock {
@@ -727,7 +992,32 @@ class RtcPeerConnection(
         return RtcStatsReport(entries)
     }
 
+    suspend fun getStatsAsync(): RtcStatsReport {
+        val driver = browserDriver
+        if (driver != null) {
+            return driver.getStats()
+        }
+        return getStats()
+    }
+
     fun close() {
+        val driver = browserDriver
+        if (driver != null) {
+            val alreadyClosed = lock.withLock {
+                if (curSignalingState == RtcSignalingState.CLOSED) true
+                else {
+                    curSignalingState = RtcSignalingState.CLOSED
+                    curIceConnectionState = RtcIceConnectionState.CLOSED
+                    curConnectionState = RtcPeerConnectionState.CLOSED
+                    false
+                }
+            }
+            if (!alreadyClosed) {
+                driver.close()
+                onInternalClosed?.invoke()
+            }
+            return
+        }
         val closeInfo = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED) {
                 return@withLock null
@@ -735,6 +1025,15 @@ class RtcPeerConnection(
             val sendShutdown = sctpState == SctpState.CONNECTED && dtlsSession?.isEstablished == true
             val rTag = remoteSctpTag
             val rCum = remoteCumulativeTsn
+            val rSctpPort = remoteSctpPort
+            val dtls = dtlsSession
+            val rHost = remoteHost
+            val rPort = remotePort
+            val relayedRoute = turnAllocation?.let { alloc ->
+                val mustRelay = currentConfig.iceTransportPolicy == RtcIceTransportPolicy.RELAY || selectedRemoteIsRelay
+                if (mustRelay) alloc.serverIp to alloc.serverPort else null
+            }
+            val allowDirect = currentConfig.iceTransportPolicy != RtcIceTransportPolicy.RELAY
             curSignalingState = RtcSignalingState.CLOSED
             curIceConnectionState = RtcIceConnectionState.CLOSED
             curConnectionState = RtcPeerConnectionState.CLOSED
@@ -747,32 +1046,86 @@ class RtcPeerConnection(
             socketErrDisposable = null
             val timer = retransmitTimer
             retransmitTimer = null
+            gatherTimeoutTimer?.cancel()
+            gatherTimeoutTimer = null
+            pendingGatherTxs.clear()
+            turnAllocation = null
             val channels = (dataChannelsByKey.values.map { it.channel } + unindexedDataChannels.map { it.channel }).toList()
             unackedChunks.clear()
             pendingInboundDatagrams.clear()
             inboundDrainActive = false
             pendingOutboundDatagrams.clear()
             outboundSendActive = false
-            CloseInfo(sendShutdown, rTag, rCum, sock, msgDisp, errDisp, timer, channels)
+            CloseInfo(
+                sendShutdown = sendShutdown,
+                remoteTag = rTag,
+                remoteCumTsn = rCum,
+                remoteSctpPort = rSctpPort,
+                dtlsSession = dtls,
+                remoteHost = rHost,
+                remotePort = rPort,
+                relayedRoute = relayedRoute,
+                allowDirect = allowDirect,
+                socket = sock,
+                msgDisposable = msgDisp,
+                errDisposable = errDisp,
+                timer = timer,
+                channels = channels
+            )
         } ?: return
 
-        if (closeInfo.sendShutdown) {
+        var deferredSocketClose = false
+        if (closeInfo.sendShutdown && closeInfo.remoteHost != null && closeInfo.remotePort > 0) {
             try {
                 val pkt = SctpAssociationCodec.encodePacket(
                     sourcePort = DEFAULT_SCTP_PORT,
-                    destinationPort = remoteSctpPort,
+                    destinationPort = closeInfo.remoteSctpPort,
                     verificationTag = closeInfo.remoteTag,
                     chunks = listOf(SctpAssociationCodec.buildShutdownChunk(closeInfo.remoteCumTsn))
                 )
-                dtlsSession?.sendApplicationData(pkt)
-            } catch (_: Throwable) {
+                val encrypted = closeInfo.dtlsSession?.encryptApplicationData(pkt)
+                val wirePacket = if (encrypted != null) {
+                    if (closeInfo.relayedRoute != null) {
+                        StunCodec.buildSendIndication(
+                            peerAddress = StunXorAddress(closeInfo.remoteHost, closeInfo.remotePort, family = 1),
+                            data = encrypted
+                        ) to closeInfo.relayedRoute
+                    } else if (closeInfo.allowDirect) {
+                        encrypted to (closeInfo.remoteHost to closeInfo.remotePort)
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+                val sock = closeInfo.socket
+                if (wirePacket != null && sock != null && !sock.isDisposed) {
+                    deferredSocketClose = true
+                    eventLoop.withCurrent {
+                        sock.send(
+                            KNodeBuffer.from(wirePacket.first),
+                            port = wirePacket.second.second,
+                            address = wirePacket.second.first
+                        ).then(
+                            onFulfilled = { sock.close() },
+                            onRejected = { err ->
+                                onIceCandidateError?.invoke(701, err.message ?: "SCTP shutdown send failed", boundHost, boundPort)
+                                sock.close()
+                            }
+                        )
+                    }
+                }
+            } catch (err: KNodeException) {
+                onIceCandidateError?.invoke(701, err.message ?: "SCTP shutdown send failed", boundHost, boundPort)
             }
         }
 
         closeInfo.timer?.cancel()
         closeInfo.msgDisposable?.dispose()
         closeInfo.errDisposable?.dispose()
-        closeInfo.socket?.close()
+        if (!deferredSocketClose) {
+            closeInfo.socket?.close()
+        }
 
         for (ch in closeInfo.channels) {
             ch.markClosed()
@@ -932,11 +1285,8 @@ class RtcPeerConnection(
 
         eventLoop.withCurrent {
             sockToBind.bind(0, currentConfig.localBindAddress).then { bound ->
-                val resolvedAddr = if (bound.address == "0.0.0.0" || bound.address.isBlank()) {
-                    currentConfig.localBindAddress
-                } else {
-                    bound.address
-                }
+                val hostAddrs = resolveHostCandidateAddresses(currentConfig.localBindAddress, bound.address)
+                val primaryHost = hostAddrs.firstOrNull() ?: currentConfig.localBindAddress
                 val firstMid = lock.withLock {
                     val desc = pendLocalDesc ?: curLocalDesc
                     if (desc != null) {
@@ -945,47 +1295,93 @@ class RtcPeerConnection(
                         "0"
                     }
                 }
-                val hostCandStr = SdpParser.formatHostCandidateString(
-                    foundation = "1",
-                    component = 1,
-                    protocol = "udp",
-                    priority = 2_122_260_223L,
-                    address = resolvedAddr,
-                    port = bound.port
-                )
-                val hostCandidate = RtcIceCandidate(
-                    candidate = hostCandStr,
-                    sdpMid = firstMid,
-                    sdpMLineIndex = 0,
-                    usernameFragment = localUfrag,
-                    foundation = "1",
-                    component = 1,
-                    protocol = "udp",
-                    priority = 2_122_260_223L,
-                    address = resolvedAddr,
-                    port = bound.port,
-                    type = "host"
-                )
+                val policy = lock.withLock { currentConfig.iceTransportPolicy }
+                val emittedHostCands = ArrayList<RtcIceCandidate>()
+                if (policy == RtcIceTransportPolicy.ALL) {
+                    for ((idx, addr) in hostAddrs.withIndex()) {
+                        val foundation = (idx + 1).toString()
+                        val priority = (2_122_260_223L - idx).coerceAtLeast(1L)
+                        val hostCandStr = SdpParser.formatHostCandidateString(
+                            foundation = foundation,
+                            component = 1,
+                            protocol = "udp",
+                            priority = priority,
+                            address = addr,
+                            port = bound.port
+                        )
+                        emittedHostCands.add(
+                            RtcIceCandidate(
+                                candidate = hostCandStr,
+                                sdpMid = firstMid,
+                                sdpMLineIndex = 0,
+                                usernameFragment = localUfrag,
+                                foundation = foundation,
+                                component = 1,
+                                protocol = "udp",
+                                priority = priority,
+                                address = addr,
+                                port = bound.port,
+                                type = "host"
+                            )
+                        )
+                    }
+                }
+
+                val endpoints = parseIceServerEndpoints(lock.withLock { currentConfig.iceServers })
+                    .filter { ep ->
+                        ep.scheme == "turn" || (ep.scheme == "stun" && policy == RtcIceTransportPolicy.ALL)
+                    }
+
+                val txsToRun = ArrayList<PendingGatherTx>()
                 val closedNow = lock.withLock {
                     bindInProgress = false
                     if (curSignalingState == RtcSignalingState.CLOSED) {
                         true
                     } else {
-                        boundHost = resolvedAddr
+                        boundHost = primaryHost
                         boundPort = bound.port
-                        localCandidatesGathered = true
-                        curIceGatheringState = RtcIceGatheringState.COMPLETE
-                        iceTransport.addLocalCandidate(hostCandidate)
-                        appendCandidateToLocalDescriptionLocked(hostCandidate)
+                        for (cand in emittedHostCands) {
+                            iceTransport.addLocalCandidate(cand)
+                            appendCandidateToLocalDescriptionLocked(cand)
+                        }
+                        if (endpoints.isEmpty()) {
+                            localCandidatesGathered = true
+                            curIceGatheringState = RtcIceGatheringState.COMPLETE
+                        } else {
+                            endpoints.forEachIndexed { idx, ep ->
+                                val txId = StunCodec.generateTransactionId()
+                                val tx = PendingGatherTx(
+                                    kind = if (ep.scheme == "turn") GatherTxKind.TURN_ALLOCATE else GatherTxKind.STUN_BINDING,
+                                    txId = txId,
+                                    endpoint = ep,
+                                    firstMid = firstMid,
+                                    localHost = primaryHost,
+                                    localPort = bound.port,
+                                    foundation = (emittedHostCands.size + idx + 1).toString()
+                                )
+                                pendingGatherTxs[txKey(txId)] = tx
+                                txsToRun.add(tx)
+                            }
+                            gatherTimeoutTimer?.cancel()
+                            gatherTimeoutTimer = eventLoop.setTimeout(GATHER_TIMEOUT_MS) {
+                                handleIceGatherTimeout()
+                            }
+                        }
                         false
                     }
                 }
                 if (!closedNow) {
-                    iceTransport.updateGatheringState(RtcIceGatheringState.COMPLETE)
-                    onIceCandidate?.invoke(hostCandidate)
-                    onIceCandidate?.invoke(null)
-                    onIceGatheringStateChange?.invoke(RtcIceGatheringState.COMPLETE)
-                    maybeStartIceChecks()
+                    for (cand in emittedHostCands) {
+                        onIceCandidate?.invoke(cand)
+                    }
+                    if (txsToRun.isEmpty()) {
+                        iceTransport.updateGatheringState(RtcIceGatheringState.COMPLETE)
+                        onIceCandidate?.invoke(null)
+                        onIceGatheringStateChange?.invoke(RtcIceGatheringState.COMPLETE)
+                        maybeStartIceChecks()
+                    } else {
+                        dispatchIceServerGatherRequests(txsToRun)
+                    }
                 }
             }.catchError { err ->
                 lock.withLock {
@@ -996,6 +1392,201 @@ class RtcPeerConnection(
                 onIceGatheringStateChange?.invoke(RtcIceGatheringState.COMPLETE)
             }
         }
+    }
+
+    private fun resolveHostCandidateAddresses(bindAddress: String, actualAddress: String): List<String> {
+        val normBind = bindAddress.trim()
+        if (normBind != "0.0.0.0" && normBind != "::" && normBind.isNotEmpty()) {
+            val resolved = if (actualAddress == "0.0.0.0" || actualAddress.isBlank()) normBind else actualAddress
+            return listOf(resolved)
+        }
+        val discovered = ArrayList<String>()
+        val ifaces = KNodeOs.networkInterfaces()
+        for (entries in ifaces.values) {
+            for (info in entries) {
+                if (info.internal) continue
+                val addr = info.address.trim()
+                if (addr.isEmpty() || addr.startsWith("127.") || addr == "0.0.0.0") continue
+                if (isIpv4Literal(addr) && addr !in discovered) {
+                    discovered.add(addr)
+                }
+            }
+        }
+        if (discovered.isNotEmpty()) {
+            return discovered
+        }
+        val fallback = actualAddress.takeIf { it.isNotBlank() && it != "0.0.0.0" } ?: "127.0.0.1"
+        return listOf(fallback)
+    }
+
+    private fun parseIceServerEndpoints(servers: List<RtcIceServer>): List<IceServerEndpoint> {
+        val out = ArrayList<IceServerEndpoint>()
+        for (server in servers) {
+            for (rawUrl in server.urls) {
+                val parsed = parseIceUri(rawUrl, server.username, server.credential)
+                if (parsed != null) {
+                    out.add(parsed)
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseIceUri(rawUrl: String, username: String?, credential: String?): IceServerEndpoint? {
+        val trimmed = rawUrl.trim()
+        val colon = trimmed.indexOf(':')
+        if (colon <= 0) return null
+        val scheme = trimmed.substring(0, colon).lowercase()
+        if (scheme != "stun" && scheme != "turn") return null
+        var rest = trimmed.substring(colon + 1)
+        val qIdx = rest.indexOf('?')
+        if (qIdx >= 0) {
+            val query = rest.substring(qIdx + 1).lowercase()
+            rest = rest.substring(0, qIdx)
+            if ("transport=tcp" in query) return null
+        }
+        if (rest.startsWith("//")) rest = rest.substring(2)
+        val lastColon = rest.lastIndexOf(':')
+        val (host, port) = if (lastColon > 0 && !rest.endsWith("]")) {
+            val h = rest.substring(0, lastColon).trim('[', ']')
+            val p = rest.substring(lastColon + 1).toIntOrNull() ?: return null
+            h to p
+        } else {
+            rest.trim('[', ']') to 3478
+        }
+        if (host.isEmpty() || port !in 1..65535) return null
+        return IceServerEndpoint(
+            scheme = scheme,
+            host = host,
+            port = port,
+            username = username,
+            credential = credential
+        )
+    }
+
+    private fun dispatchIceServerGatherRequests(txs: List<PendingGatherTx>) {
+        for (tx in txs) {
+            val host = tx.endpoint.host
+            if (isIpv4Literal(host)) {
+                sendGatherTxPacket(tx, host)
+            } else {
+                eventLoop.withCurrent {
+                    KNodeDns.lookup(host, KNodeDnsLookupOptions(family = 4)).then { results ->
+                        val resolvedIp = results.firstOrNull { isIpv4Literal(it.address) }?.address
+                        if (resolvedIp != null) {
+                            sendGatherTxPacket(tx, resolvedIp)
+                        } else {
+                            completeGatherTx(tx, error = "Unable to resolve ICE server '$host'")
+                        }
+                    }.catchError { err ->
+                        completeGatherTx(tx, error = err.message ?: "DNS lookup failed for '$host'")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sendGatherTxPacket(tx: PendingGatherTx, serverIp: String) {
+        val closed = lock.withLock {
+            if (curSignalingState == RtcSignalingState.CLOSED || tx.done) {
+                true
+            } else {
+                tx.serverIp = serverIp
+                false
+            }
+        }
+        if (closed) return
+        val pkt = when (tx.kind) {
+            GatherTxKind.STUN_BINDING -> StunCodec.buildBindingRequest(
+                transactionId = tx.txId,
+                includeFingerprint = true
+            )
+            GatherTxKind.TURN_ALLOCATE -> StunCodec.buildAllocateRequest(
+                transactionId = tx.txId,
+                requestedTransport = StunCodec.TRANSPORT_UDP
+            )
+        }
+        sendRawDatagramTo(pkt, serverIp, tx.endpoint.port)
+    }
+
+    private fun handleIceGatherTimeout() {
+        val timedOut = lock.withLock {
+            gatherTimeoutTimer = null
+            if (curSignalingState == RtcSignalingState.CLOSED || localCandidatesGathered) {
+                return@withLock emptyList<PendingGatherTx>()
+            }
+            val pending = pendingGatherTxs.values.filter { !it.done }
+            for (tx in pending) {
+                tx.done = true
+            }
+            pendingGatherTxs.clear()
+            localCandidatesGathered = true
+            curIceGatheringState = RtcIceGatheringState.COMPLETE
+            pending
+        }
+        if (timedOut.isEmpty()) return
+        for (tx in timedOut) {
+            onIceCandidateError?.invoke(
+                701,
+                "ICE gathering timed out for ${tx.endpoint.scheme}:${tx.endpoint.host}:${tx.endpoint.port}",
+                tx.localHost,
+                tx.localPort
+            )
+        }
+        iceTransport.updateGatheringState(RtcIceGatheringState.COMPLETE)
+        onIceCandidate?.invoke(null)
+        onIceGatheringStateChange?.invoke(RtcIceGatheringState.COMPLETE)
+        maybeStartIceChecks()
+    }
+
+    private fun completeGatherTx(tx: PendingGatherTx, error: String? = null) {
+        val finishNow = lock.withLock {
+            if (curSignalingState == RtcSignalingState.CLOSED || tx.done) {
+                return@withLock false
+            }
+            tx.done = true
+            val allDone = pendingGatherTxs.values.all { it.done }
+            if (allDone && !localCandidatesGathered) {
+                pendingGatherTxs.clear()
+                gatherTimeoutTimer?.cancel()
+                gatherTimeoutTimer = null
+                localCandidatesGathered = true
+                curIceGatheringState = RtcIceGatheringState.COMPLETE
+                true
+            } else {
+                false
+            }
+        }
+        if (error != null) {
+            onIceCandidateError?.invoke(701, error, tx.localHost, tx.localPort)
+        }
+        if (finishNow) {
+            iceTransport.updateGatheringState(RtcIceGatheringState.COMPLETE)
+            onIceCandidate?.invoke(null)
+            onIceGatheringStateChange?.invoke(RtcIceGatheringState.COMPLETE)
+            maybeStartIceChecks()
+        }
+    }
+
+    private fun ensureTurnPermissionIfAllocated(peerIp: String) {
+        val permReq = lock.withLock {
+            val alloc = turnAllocation ?: return@withLock null
+            if (peerIp in alloc.permittedIps || peerIp in alloc.pendingPermTxIds.values) {
+                return@withLock null
+            }
+            val txId = StunCodec.generateTransactionId()
+            alloc.pendingPermTxIds[txKey(txId)] = peerIp
+            val pkt = StunCodec.buildCreatePermissionRequest(
+                transactionId = txId,
+                peerAddresses = listOf(StunXorAddress(peerIp, 0, family = 1)),
+                username = alloc.username,
+                realm = alloc.realm,
+                nonce = alloc.nonce,
+                integrityKey = alloc.longTermKey
+            )
+            Triple(pkt, alloc.serverIp, alloc.serverPort)
+        } ?: return
+        sendRawDatagramTo(permReq.first, permReq.second, permReq.third)
     }
 
     private fun appendCandidateToLocalDescriptionLocked(candidate: RtcIceCandidate) {
@@ -1029,7 +1620,8 @@ class RtcPeerConnection(
                 remoteHost == null ||
                 remotePort <= 0 ||
                 remoteUfrag.isEmpty() ||
-                remotePwd.isEmpty()
+                remotePwd.isEmpty() ||
+                (currentConfig.iceTransportPolicy == RtcIceTransportPolicy.RELAY && turnAllocation == null)
             ) {
                 return@withLock Triple(false, false, false)
             }
@@ -1068,6 +1660,9 @@ class RtcPeerConnection(
     private fun sendStunBindingCheck() {
         val reqInfo = lock.withLock {
             if (curSignalingState == RtcSignalingState.CLOSED || localCheckSucceeded) return@withLock null
+            if (currentConfig.iceTransportPolicy == RtcIceTransportPolicy.RELAY && turnAllocation == null) {
+                return@withLock null
+            }
             val rHost = remoteHost ?: return@withLock null
             val rPort = remotePort
             if (rPort <= 0 || remoteUfrag.isEmpty() || remotePwd.isEmpty()) return@withLock null
@@ -1086,7 +1681,7 @@ class RtcPeerConnection(
             Triple(pkt, rHost, rPort)
         } ?: return
 
-        sendRawDatagramTo(reqInfo.first, reqInfo.second, reqInfo.third)
+        sendPeerDatagram(reqInfo.first, reqInfo.second, reqInfo.third)
     }
 
     private fun handleIncomingDatagram(bytes: ByteArray, srcAddr: String, srcPort: Int) {
@@ -1119,18 +1714,58 @@ class RtcPeerConnection(
                 }
             } ?: break
 
-            if (StunCodec.isStunPacket(next.bytes)) {
-                handleStunPacket(next.bytes, next.srcAddr, next.srcPort)
-            } else if (DtlsTransportSession.isDtlsPacket(next.bytes)) {
-                configureDtlsRoleIfReady()
-                ensureDtlsSession().receiveDatagram(next.bytes)
-            }
+            dispatchInboundPayload(next.bytes, next.srcAddr, next.srcPort, viaTurnRelay = false)
         }
     }
 
-    private fun handleStunPacket(bytes: ByteArray, srcAddr: String, srcPort: Int) {
+    private fun dispatchInboundPayload(bytes: ByteArray, srcAddr: String, srcPort: Int, viaTurnRelay: Boolean) {
+        if (StunCodec.isStunPacket(bytes)) {
+            handleStunPacket(bytes, srcAddr, srcPort, viaTurnRelay)
+        } else if (DtlsTransportSession.isDtlsPacket(bytes)) {
+            val allowDirect = viaTurnRelay || lock.withLock {
+                currentConfig.iceTransportPolicy != RtcIceTransportPolicy.RELAY
+            }
+            if (!allowDirect) return
+            configureDtlsRoleIfReady()
+            ensureDtlsSession().receiveDatagram(bytes)
+        }
+    }
+
+    private fun handleStunPacket(bytes: ByteArray, srcAddr: String, srcPort: Int, viaTurnRelay: Boolean) {
         val peek = StunCodec.parse(bytes, integrityKey = null) ?: return
-        if (peek.isRequest) {
+        val key = txKey(peek.transactionId)
+
+        val gatherTx = lock.withLock { pendingGatherTxs[key] }
+        if (gatherTx != null) {
+            handleGatherTransactionResponse(gatherTx, peek, srcAddr, srcPort)
+            return
+        }
+
+        if (peek.messageType == StunCodec.TYPE_DATA_INDICATION) {
+            val inner = peek.data ?: return
+            val peerAddr = peek.xorPeerAddress?.address ?: srcAddr
+            val peerPort = peek.xorPeerAddress?.port ?: srcPort
+            dispatchInboundPayload(inner, peerAddr, peerPort, viaTurnRelay = true)
+            return
+        }
+
+        if (peek.messageType == StunCodec.TYPE_CREATE_PERMISSION_RESPONSE) {
+            lock.withLock {
+                val alloc = turnAllocation ?: return@withLock
+                val peerIp = alloc.pendingPermTxIds.remove(key)
+                if (peerIp != null) {
+                    alloc.permittedIps.add(peerIp)
+                }
+            }
+            return
+        }
+
+        val allowDirect = viaTurnRelay || lock.withLock {
+            currentConfig.iceTransportPolicy != RtcIceTransportPolicy.RELAY
+        }
+        if (!allowDirect) return
+
+        if (peek.isRequest && peek.messageType == StunCodec.TYPE_BINDING_REQUEST) {
             val localKey = localPwd.encodeToByteArray()
             val verified = StunCodec.parse(bytes, integrityKey = localKey) ?: return
             if (verified.messageIntegrityValid == false || verified.fingerprintValid == false) return
@@ -1140,20 +1775,21 @@ class RtcPeerConnection(
                 integrityKey = localKey,
                 includeFingerprint = true
             )
-            sendRawDatagramTo(response, srcAddr, srcPort)
+            sendPeerDatagram(response, srcAddr, srcPort)
 
-            val shouldTriggerCheck = lock.withLock {
+            val (shouldTriggerCheck, permIp) = lock.withLock {
                 if (remoteHost == null) {
                     remoteHost = srcAddr
                     remotePort = srcPort
                 }
                 remoteCheckReceived = true
-                !localCheckSucceeded
+                (!localCheckSucceeded) to srcAddr
             }
+            ensureTurnPermissionIfAllocated(permIp)
             if (shouldTriggerCheck) {
                 maybeStartIceChecks()
             }
-        } else if (peek.isSuccessResponse) {
+        } else if (peek.isSuccessResponse && peek.messageType == StunCodec.TYPE_BINDING_RESPONSE) {
             val rKey = lock.withLock { remotePwd.encodeToByteArray() }
             if (rKey.isEmpty()) return
             val verified = StunCodec.parse(bytes, integrityKey = rKey) ?: return
@@ -1168,8 +1804,14 @@ class RtcPeerConnection(
                 localCheckSucceeded = true
                 val iceChanged = curIceConnectionState != RtcIceConnectionState.CONNECTED
                 curIceConnectionState = RtcIceConnectionState.CONNECTED
-                val localCand = iceTransport.getLocalCandidates().firstOrNull()
-                val remoteCand = iceTransport.getRemoteCandidates().firstOrNull()
+                val localCand = if (currentConfig.iceTransportPolicy == RtcIceTransportPolicy.RELAY) {
+                    iceTransport.getLocalCandidates().firstOrNull { it.type == "relay" }
+                } else {
+                    iceTransport.getLocalCandidates().firstOrNull()
+                }
+                val remoteCand = iceTransport.getRemoteCandidates().firstOrNull {
+                    it.address == srcAddr && it.port == srcPort
+                } ?: iceTransport.getRemoteCandidates().firstOrNull()
                     ?: RtcIceCandidate(
                         candidate = SdpParser.formatHostCandidateString("1", 1, "udp", 2_122_260_223L, srcAddr, srcPort),
                         address = srcAddr,
@@ -1188,6 +1830,174 @@ class RtcPeerConnection(
             if (!stateTransition.first) {
                 configureDtlsRoleIfReady()
                 ensureDtlsSession().startIfReady()
+            }
+        }
+    }
+
+    private fun handleGatherTransactionResponse(
+        tx: PendingGatherTx,
+        peek: StunMessage,
+        srcAddr: String,
+        srcPort: Int
+    ) {
+        when (tx.kind) {
+            GatherTxKind.STUN_BINDING -> {
+                if (peek.isErrorResponse) {
+                    completeGatherTx(tx, error = "STUN binding failed (${peek.errorCode ?: 0})")
+                    return
+                }
+                val mapped = peek.xorMappedAddress ?: peek.mappedAddress
+                if (mapped == null) {
+                    completeGatherTx(tx, error = "STUN response missing XOR-MAPPED-ADDRESS")
+                    return
+                }
+                val srflxStr = SdpParser.formatSrflxCandidateString(
+                    foundation = tx.foundation,
+                    component = 1,
+                    protocol = "udp",
+                    priority = 1_686_052_607L,
+                    address = mapped.address,
+                    port = mapped.port,
+                    relatedAddress = tx.localHost,
+                    relatedPort = tx.localPort
+                )
+                val srflxCand = RtcIceCandidate(
+                    candidate = srflxStr,
+                    sdpMid = tx.firstMid,
+                    sdpMLineIndex = 0,
+                    usernameFragment = localUfrag,
+                    foundation = tx.foundation,
+                    component = 1,
+                    protocol = "udp",
+                    priority = 1_686_052_607L,
+                    address = mapped.address,
+                    port = mapped.port,
+                    type = "srflx",
+                    relatedAddress = tx.localHost,
+                    relatedPort = tx.localPort
+                )
+                val emit = lock.withLock {
+                    if (curSignalingState != RtcSignalingState.CLOSED &&
+                        currentConfig.iceTransportPolicy == RtcIceTransportPolicy.ALL
+                    ) {
+                        iceTransport.addLocalCandidate(srflxCand)
+                        appendCandidateToLocalDescriptionLocked(srflxCand)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (emit) {
+                    onIceCandidate?.invoke(srflxCand)
+                }
+                completeGatherTx(tx)
+            }
+            GatherTxKind.TURN_ALLOCATE -> {
+                if (peek.isErrorResponse) {
+                    val realm = peek.realm
+                    val nonce = peek.nonce
+                    val user = tx.endpoint.username
+                    val cred = tx.endpoint.credential
+                    if ((peek.errorCode == 401 || peek.errorCode == 438) &&
+                        !tx.authenticatedRetry &&
+                        realm != null &&
+                        nonce != null &&
+                        user != null &&
+                        cred != null
+                    ) {
+                        val ltKey = StunCodec.computeLongTermKey(user, realm, cred)
+                        val nextTxId = StunCodec.generateTransactionId()
+                        val serverIp = lock.withLock {
+                            pendingGatherTxs.remove(txKey(tx.txId))
+                            tx.authenticatedRetry = true
+                            tx.txId = nextTxId
+                            tx.realm = realm
+                            tx.nonce = nonce
+                            tx.longTermKey = ltKey
+                            pendingGatherTxs[txKey(nextTxId)] = tx
+                            tx.serverIp ?: srcAddr
+                        }
+                        val authAlloc = StunCodec.buildAllocateRequest(
+                            transactionId = nextTxId,
+                            requestedTransport = StunCodec.TRANSPORT_UDP,
+                            username = user,
+                            realm = realm,
+                            nonce = nonce,
+                            integrityKey = ltKey
+                        )
+                        sendRawDatagramTo(authAlloc, serverIp, tx.endpoint.port)
+                        return
+                    }
+                    completeGatherTx(tx, error = "TURN allocation failed (${peek.errorCode ?: 0})")
+                    return
+                }
+                val user = tx.endpoint.username
+                val cred = tx.endpoint.credential
+                val realm = peek.realm ?: lock.withLock { tx.realm }
+                val activeNonce = peek.nonce ?: lock.withLock { tx.nonce }
+                val cachedKey = lock.withLock { tx.longTermKey }
+                val activeKey = cachedKey ?: if (user != null && cred != null && realm != null) {
+                    StunCodec.computeLongTermKey(user, realm, cred)
+                } else {
+                    null
+                }
+                val relayed = peek.xorRelayedAddress
+                if (relayed == null) {
+                    completeGatherTx(tx, error = "TURN Allocate response missing XOR-RELAYED-ADDRESS")
+                    return
+                }
+                val mapped = peek.xorMappedAddress
+                val serverIp = lock.withLock { tx.serverIp ?: srcAddr }
+                val relayStr = SdpParser.formatRelayCandidateString(
+                    foundation = tx.foundation,
+                    component = 1,
+                    protocol = "udp",
+                    priority = 16_777_215L,
+                    address = relayed.address,
+                    port = relayed.port,
+                    relatedAddress = mapped?.address ?: tx.localHost,
+                    relatedPort = mapped?.port ?: tx.localPort
+                )
+                val relayCand = RtcIceCandidate(
+                    candidate = relayStr,
+                    sdpMid = tx.firstMid,
+                    sdpMLineIndex = 0,
+                    usernameFragment = localUfrag,
+                    foundation = tx.foundation,
+                    component = 1,
+                    protocol = "udp",
+                    priority = 16_777_215L,
+                    address = relayed.address,
+                    port = relayed.port,
+                    type = "relay",
+                    relatedAddress = mapped?.address ?: tx.localHost,
+                    relatedPort = mapped?.port ?: tx.localPort
+                )
+                val (emit, existingRemoteIp) = lock.withLock {
+                    if (curSignalingState == RtcSignalingState.CLOSED) {
+                        false to null
+                    } else {
+                        turnAllocation = TurnAllocation(
+                            serverIp = serverIp,
+                            serverPort = srcPort,
+                            relayedAddress = relayed,
+                            username = user,
+                            realm = realm,
+                            nonce = activeNonce,
+                            longTermKey = activeKey
+                        )
+                        iceTransport.addLocalCandidate(relayCand)
+                        appendCandidateToLocalDescriptionLocked(relayCand)
+                        true to remoteHost
+                    }
+                }
+                if (existingRemoteIp != null) {
+                    ensureTurnPermissionIfAllocated(existingRemoteIp)
+                }
+                if (emit) {
+                    onIceCandidate?.invoke(relayCand)
+                }
+                completeGatherTx(tx)
             }
         }
     }
@@ -1540,7 +2350,10 @@ class RtcPeerConnection(
     }
 
     private fun sendDataChannelPayload(channel: RtcDataChannel, bytes: ByteArray, isBinary: Boolean) {
-        val streamId = channel.id ?: throw IllegalStateException("RTCDataChannel has no assigned stream id")
+        val streamId = channel.id ?: throw WebRtcException(
+            message = "RTCDataChannel has no assigned stream id",
+            code = "ERR_WEBRTC_INVALID_STATE"
+        )
         val ppid = when {
             isBinary && bytes.isEmpty() -> SctpAssociationCodec.PPID_BINARY_EMPTY
             isBinary -> SctpAssociationCodec.PPID_BINARY
@@ -1695,7 +2508,32 @@ class RtcPeerConnection(
     private fun sendRawDatagram(bytes: ByteArray) {
         val (addr, port) = lock.withLock { remoteHost to remotePort }
         if (addr != null && port > 0) {
-            sendRawDatagramTo(bytes, addr, port)
+            sendPeerDatagram(bytes, addr, port)
+        }
+    }
+
+    private fun sendPeerDatagram(bytes: ByteArray, address: String, port: Int) {
+        val relayedRoute = lock.withLock {
+            val alloc = turnAllocation
+            val mustRelay = currentConfig.iceTransportPolicy == RtcIceTransportPolicy.RELAY || selectedRemoteIsRelay
+            if (alloc != null && mustRelay) {
+                alloc.serverIp to alloc.serverPort
+            } else {
+                null
+            }
+        }
+        if (relayedRoute != null) {
+            ensureTurnPermissionIfAllocated(address)
+            val ind = StunCodec.buildSendIndication(
+                peerAddress = StunXorAddress(address, port, family = 1),
+                data = bytes
+            )
+            sendRawDatagramTo(ind, relayedRoute.first, relayedRoute.second)
+        } else {
+            val allowDirect = lock.withLock { currentConfig.iceTransportPolicy != RtcIceTransportPolicy.RELAY }
+            if (allowDirect) {
+                sendRawDatagramTo(bytes, address, port)
+            }
         }
     }
 
@@ -1733,10 +2571,21 @@ class RtcPeerConnection(
             }
         } ?: return
 
+        if (task.socket.isDisposed) {
+            drainNextOutboundDatagram()
+            return
+        }
+
         eventLoop.withCurrent {
+            if (task.socket.isDisposed) {
+                drainNextOutboundDatagram()
+                return@withCurrent
+            }
             task.socket.send(KNodeBuffer.from(task.bytes), port = task.port, address = task.address)
-                .then { drainNextOutboundDatagram() }
-                .catchError { drainNextOutboundDatagram() }
+                .then(
+                    onFulfilled = { drainNextOutboundDatagram() },
+                    onRejected = { drainNextOutboundDatagram() }
+                )
         }
     }
 
@@ -1775,6 +2624,12 @@ class RtcPeerConnection(
         val sendShutdown: Boolean,
         val remoteTag: Long,
         val remoteCumTsn: Long,
+        val remoteSctpPort: Int,
+        val dtlsSession: DtlsTransportSession?,
+        val remoteHost: String?,
+        val remotePort: Int,
+        val relayedRoute: Pair<String, Int>?,
+        val allowDirect: Boolean,
         val socket: KNodeDgramSocket?,
         val msgDisposable: KNodeDisposable?,
         val errDisposable: KNodeDisposable?,

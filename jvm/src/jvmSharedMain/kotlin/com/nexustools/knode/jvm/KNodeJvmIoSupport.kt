@@ -5,6 +5,8 @@ import com.nexustools.knode.exception.KNodeSystemException
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import java.io.IOException
 import java.lang.reflect.InvocationTargetException
+import java.net.BindException
+import java.net.ConnectException
 import java.net.ProtocolFamily
 import java.net.SocketAddress
 import java.net.StandardProtocolFamily
@@ -17,6 +19,8 @@ import java.nio.channels.Selector
 import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
 import java.nio.channels.WritableByteChannel
+import java.nio.file.AccessDeniedException
+import java.nio.file.NoSuchFileException
 
 /**
  * Headless NIO channel/buffer helpers, JDK 16+ reflective `UnixDomainSocketAddress` support,
@@ -136,7 +140,8 @@ object KNodeJvmIoSupport {
                 } catch (err: Throwable) {
                     try {
                         channel.close()
-                    } catch (_: IOException) {
+                    } catch (closeErr: IOException) {
+                        err.addSuppressed(closeErr)
                     }
                     throw err
                 }
@@ -149,23 +154,18 @@ object KNodeJvmIoSupport {
                 cause = err
             )
         } catch (err: InvocationTargetException) {
-            val cause = err.targetException ?: err
-            throw KNodeSystemException(
-                code = "ECONNREFUSED",
-                errno = -111,
+            throw mapUnixSocketError(
+                err.targetException ?: err,
                 syscall = "connect",
                 path = path,
-                message = cause.message ?: "Failed to open/connect UNIX SocketChannel",
-                cause = cause
+                fallbackMessage = "Failed to open/connect UNIX SocketChannel"
             )
         } catch (err: IOException) {
-            throw KNodeSystemException(
-                code = "ECONNREFUSED",
-                errno = -111,
+            throw mapUnixSocketError(
+                err,
                 syscall = "connect",
                 path = path,
-                message = err.message ?: "Failed to open/connect UNIX SocketChannel",
-                cause = err
+                fallbackMessage = "Failed to open/connect UNIX SocketChannel"
             )
         }
     }
@@ -181,7 +181,8 @@ object KNodeJvmIoSupport {
                 } catch (err: Throwable) {
                     try {
                         server.close()
-                    } catch (_: IOException) {
+                    } catch (closeErr: IOException) {
+                        err.addSuppressed(closeErr)
                     }
                     throw err
                 }
@@ -194,23 +195,18 @@ object KNodeJvmIoSupport {
                 cause = err
             )
         } catch (err: InvocationTargetException) {
-            val cause = err.targetException ?: err
-            throw KNodeSystemException(
-                code = "EADDRINUSE",
-                errno = -98,
+            throw mapUnixSocketError(
+                err.targetException ?: err,
                 syscall = "bind",
                 path = bindPath,
-                message = cause.message ?: "Failed to bind UNIX ServerSocketChannel",
-                cause = cause
+                fallbackMessage = "Failed to bind UNIX ServerSocketChannel"
             )
         } catch (err: IOException) {
-            throw KNodeSystemException(
-                code = "EADDRINUSE",
-                errno = -98,
+            throw mapUnixSocketError(
+                err,
                 syscall = "bind",
                 path = bindPath,
-                message = err.message ?: "Failed to bind UNIX ServerSocketChannel",
-                cause = err
+                fallbackMessage = "Failed to bind UNIX ServerSocketChannel"
             )
         }
     }
@@ -232,6 +228,36 @@ object KNodeJvmIoSupport {
         } catch (err: IOException) {
             throw KNodeSystemException("EIO", -5, "transferTo", message = err.message ?: "FileChannel.transferTo failed", cause = err)
         }
+    }
+
+    private fun mapUnixSocketError(
+        cause: Throwable,
+        syscall: String,
+        path: String?,
+        fallbackMessage: String
+    ): RuntimeException {
+        if (cause is UnsupportedOperationException) {
+            return KNodeUnsupportedCapabilityException(
+                capability = "net.unixDomainSockets",
+                message = cause.message ?: fallbackMessage,
+                cause = cause
+            )
+        }
+        val (code, errno) = when (cause) {
+            is NoSuchFileException -> "ENOENT" to -2
+            is AccessDeniedException -> "EACCES" to -13
+            is BindException -> "EADDRINUSE" to -98
+            is ConnectException -> "ECONNREFUSED" to -111
+            else -> "EIO" to -5
+        }
+        return KNodeSystemException(
+            code = code,
+            errno = errno,
+            syscall = syscall,
+            path = path,
+            message = cause.message ?: fallbackMessage,
+            cause = cause
+        )
     }
 
     private fun resolveUnixProtocolFamily(): ProtocolFamily {

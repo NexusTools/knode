@@ -1,10 +1,12 @@
 package com.nexustools.knode.daemon
 
 import com.nexustools.knode.codecs.BinaryValue
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -201,6 +203,8 @@ val daemonCoreIpcAndLogBufferSuite: JestSuiteNode = jestSuite("DaemonCoreIpcAndL
                 caught = e
             }
             expect(caught).toBeNotNull()
+            expect(caught is KNodeUnsupportedCapabilityException).toBe(true)
+            expect(caught?.code).toBe("ERR_DAEMON_UNSUPPORTED")
         }
 
         expectUnsupported { transport.startServer("ep", "") { req -> DaemonIpcResponse.ok(req.id) } }
@@ -211,5 +215,43 @@ val daemonCoreIpcAndLogBufferSuite: JestSuiteNode = jestSuite("DaemonCoreIpcAndL
         val resp = transport.sendRequest(DaemonIpcRequest(id = 1L, op = DaemonIpcOp.PING))
         expect(resp.ok).toBe(false)
         expect(resp.error).toBe("Local daemon IPC is unsupported on this target.")
+    }
+
+    it("DaemonIpcBridge propagates CancellationException instead of swallowing it as an error response", timeoutMs = 5_000L) {
+        var capturedHandler: (suspend (DaemonIpcRequest) -> DaemonIpcResponse)? = null
+        val captureTransport = object : DaemonIpcTransport {
+            override val isSupported: Boolean = true
+            override val isServerRunning: Boolean = false
+            override val isClientConnected: Boolean = false
+            override val resolvedEndpoint: String? = null
+            override fun startServer(
+                endpointName: String,
+                runtimeDir: String,
+                onRequest: suspend (DaemonIpcRequest) -> DaemonIpcResponse
+            ): Boolean {
+                capturedHandler = onRequest
+                return true
+            }
+            override fun stopServer() {}
+            override fun connectClient(endpointName: String, runtimeDir: String, timeoutMs: Int): Boolean = false
+            override fun disconnectClient() {}
+            override suspend fun sendRequest(request: DaemonIpcRequest, timeoutMs: Long): DaemonIpcResponse =
+                DaemonIpcResponse.error(request.id, "unused")
+            override fun publishEvent(event: DaemonIpcEvent): Boolean = false
+            override fun onEvent(listener: (DaemonIpcEvent) -> Unit): () -> Unit = {}
+        }
+        val bridge = DaemonIpcBridge(captureTransport)
+        bridge.registerHandler("cancel.op") {
+            throw CancellationException("caller cancelled")
+        }
+        expect(bridge.startServer("cancel-ep")).toBe(true)
+        var rethrown = false
+        try {
+            capturedHandler!!.invoke(DaemonIpcRequest(id = 9L, op = "cancel.op"))
+        } catch (_: CancellationException) {
+            rethrown = true
+        }
+        expect(rethrown).toBe(true)
+        bridge.close()
     }
 }

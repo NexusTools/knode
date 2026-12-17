@@ -63,3 +63,5 @@ interface UsbProvider {
 
     fun dispose()
 }
+
+internal expect fun createPlatformUsbProvider(): UsbProvider

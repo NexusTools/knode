@@ -10,6 +10,7 @@ import com.nexustools.knode.location.LocationPermissionStatus
 import com.nexustools.knode.location.SensorKind
 import com.nexustools.knode.location.SensorSample
 import com.nexustools.knode.location.internal.platformCurrentEpochMs
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CFunction
 import kotlinx.cinterop.COpaque
@@ -63,8 +64,11 @@ internal object WindowsLocationComBindings {
     private const val SENSOR_STATE_READY = 0
     private const val SENSOR_STATE_ACCESS_DENIED = 4
 
+    private val lock = KNodePlatformLock()
+
     private var ole32Loaded = false
     private var fnCoInitializeEx: CPointer<CFunction<(COpaquePointer?, UInt) -> HRESULT>>? = null
+    private var fnCoUninitialize: CPointer<CFunction<() -> Unit>>? = null
     private var fnCoCreateInstance: CPointer<
         CFunction<(COpaquePointer?, COpaquePointer?, UInt, COpaquePointer?, CPointer<COpaquePointerVar>?) -> HRESULT>
         >? = null
@@ -78,54 +82,69 @@ internal object WindowsLocationComBindings {
         >? = null
     private var fnRegCloseKey: CPointer<CFunction<(HKEY?) -> Int>>? = null
 
-    private fun ensureOle32(): Boolean {
-        if (ole32Loaded) return fnCoInitializeEx != null && fnCoCreateInstance != null
+    private fun ensureOle32(): Boolean = lock.withLock {
+        if (ole32Loaded) return@withLock fnCoInitializeEx != null && fnCoUninitialize != null && fnCoCreateInstance != null
         ole32Loaded = true
-        val ole32 = LoadLibraryW("ole32.dll") ?: return false
+        val ole32 = LoadLibraryW("ole32.dll") ?: return@withLock false
         fnCoInitializeEx = GetProcAddress(ole32, "CoInitializeEx")?.reinterpret()
+        fnCoUninitialize = GetProcAddress(ole32, "CoUninitialize")?.reinterpret()
         fnCoCreateInstance = GetProcAddress(ole32, "CoCreateInstance")?.reinterpret()
-        return fnCoInitializeEx != null && fnCoCreateInstance != null
+        fnCoInitializeEx != null && fnCoUninitialize != null && fnCoCreateInstance != null
     }
 
-    private fun ensureAdvapi32(): Boolean {
-        if (advapiLoaded) return fnRegOpenKeyExW != null && fnRegQueryValueExW != null && fnRegCloseKey != null
+    private fun ensureAdvapi32(): Boolean = lock.withLock {
+        if (advapiLoaded) return@withLock fnRegOpenKeyExW != null && fnRegQueryValueExW != null && fnRegCloseKey != null
         advapiLoaded = true
-        val advapi = LoadLibraryW("advapi32.dll") ?: return false
+        val advapi = LoadLibraryW("advapi32.dll") ?: return@withLock false
         fnRegOpenKeyExW = GetProcAddress(advapi, "RegOpenKeyExW")?.reinterpret()
         fnRegQueryValueExW = GetProcAddress(advapi, "RegQueryValueExW")?.reinterpret()
         fnRegCloseKey = GetProcAddress(advapi, "RegCloseKey")?.reinterpret()
-        return fnRegOpenKeyExW != null && fnRegQueryValueExW != null && fnRegCloseKey != null
+        fnRegOpenKeyExW != null && fnRegQueryValueExW != null && fnRegCloseKey != null
     }
 
-    private fun ensureComInitialized(): Boolean {
-        if (!ensureOle32()) return false
-        val hr = fnCoInitializeEx?.invoke(null, COINIT_MULTITHREADED) ?: -1
-        return hr >= 0 || hr == 0x80010106.toInt()
+    private inline fun <T> withComInitialized(block: () -> T): T? {
+        if (!ensureOle32()) return null
+        val (coInit, coUninit) = lock.withLock { fnCoInitializeEx to fnCoUninitialize }
+        val initFn = coInit ?: return null
+        val hr = initFn.invoke(null, COINIT_MULTITHREADED)
+        // S_OK (0) or S_FALSE (1) incremented COM init count; RPC_E_CHANGED_MODE means existing apartment is active.
+        val needsUninit = hr == 0 || hr == 1
+        if (hr < 0 && hr != 0x80010106.toInt()) {
+            return null
+        }
+        return try {
+            block()
+        } finally {
+            if (needsUninit) {
+                coUninit?.invoke()
+            }
+        }
     }
 
     fun queryLocationPermission(): LocationPermissionStatus {
         val consent = readLocationConsentRegistry()
         if (consent == LocationPermissionStatus.DENIED) return LocationPermissionStatus.DENIED
-        if (!ensureComInitialized()) return consent ?: LocationPermissionStatus.PROMPT
-        return memScoped {
-            val locPtr = createLocationInstance() ?: return@memScoped consent ?: LocationPermissionStatus.PROMPT
-            try {
-                val latLonIid = allocLatLongReportIid()
-                val statusVar = alloc<IntVar>()
-                val getStatusFn = vtableSlot(locPtr, 6)
-                    ?.reinterpret<CFunction<(COpaquePointer?, COpaquePointer?, CPointer<IntVar>?) -> HRESULT>>()
-                    ?: return@memScoped consent ?: LocationPermissionStatus.PROMPT
-                val hr = getStatusFn.invoke(locPtr, latLonIid, statusVar.ptr)
-                if (hr < 0) return@memScoped consent ?: LocationPermissionStatus.PROMPT
-                when (statusVar.value) {
-                    REPORT_ACCESS_DENIED -> LocationPermissionStatus.DENIED
-                    REPORT_RUNNING, REPORT_INITIALIZING -> LocationPermissionStatus.GRANTED
-                    else -> consent ?: LocationPermissionStatus.PROMPT
+        return withComInitialized {
+            memScoped {
+                val locPtr = createLocationInstance() ?: return@memScoped consent ?: LocationPermissionStatus.PROMPT
+                try {
+                    val latLonIid = allocLatLongReportIid()
+                    val statusVar = alloc<IntVar>()
+                    val getStatusFn = vtableSlot(locPtr, 6)
+                        ?.reinterpret<CFunction<(COpaquePointer?, COpaquePointer?, CPointer<IntVar>?) -> HRESULT>>()
+                        ?: return@memScoped consent ?: LocationPermissionStatus.PROMPT
+                    val hr = getStatusFn.invoke(locPtr, latLonIid, statusVar.ptr)
+                    if (hr < 0) return@memScoped consent ?: LocationPermissionStatus.PROMPT
+                    when (statusVar.value) {
+                        REPORT_ACCESS_DENIED -> LocationPermissionStatus.DENIED
+                        REPORT_RUNNING, REPORT_INITIALIZING -> LocationPermissionStatus.GRANTED
+                        else -> consent ?: LocationPermissionStatus.PROMPT
+                    }
+                } finally {
+                    release(locPtr)
                 }
-            } finally {
-                release(locPtr)
             }
-        }
+        } ?: (consent ?: LocationPermissionStatus.PROMPT)
     }
 
     fun queryCurrentPosition(
@@ -136,175 +155,221 @@ internal object WindowsLocationComBindings {
             onError(GeolocationError(GeolocationErrorCode.PERMISSION_DENIED, "Windows location permission is denied."))
             return
         }
-        if (!ensureComInitialized()) {
-            onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "COM ole32.dll is unavailable."))
-            return
-        }
-        memScoped {
-            val locPtr = createLocationInstance()
-            if (locPtr == null) {
-                onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "Windows ILocation COM service is unavailable."))
-                return
-            }
-            try {
-                val latLonIid = allocLatLongReportIid()
-                val statusVar = alloc<IntVar>()
-                val getStatusFn = vtableSlot(locPtr, 6)
-                    ?.reinterpret<CFunction<(COpaquePointer?, COpaquePointer?, CPointer<IntVar>?) -> HRESULT>>()
-                if (getStatusFn != null && getStatusFn.invoke(locPtr, latLonIid, statusVar.ptr) >= 0) {
-                    when (statusVar.value) {
-                        REPORT_ACCESS_DENIED -> {
-                            onError(GeolocationError(GeolocationErrorCode.PERMISSION_DENIED, "Windows location access denied."))
-                            return
-                        }
-                        REPORT_NOT_SUPPORTED, REPORT_ERROR -> {
-                            onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "Windows location hardware/service is unavailable."))
-                            return
-                        }
-                    }
-                }
-                val getReportFn = vtableSlot(locPtr, 5)
-                    ?.reinterpret<CFunction<(COpaquePointer?, COpaquePointer?, CPointer<COpaquePointerVar>?) -> HRESULT>>()
-                if (getReportFn == null) {
-                    onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "ILocation::GetReport vtable slot unavailable."))
-                    return
-                }
-                val outReport = alloc<COpaquePointerVar>()
-                outReport.value = null
-                val hr = getReportFn.invoke(locPtr, latLonIid, outReport.ptr)
-                val reportPtr = outReport.value
-                if (hr < 0 || reportPtr == null) {
-                    onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "Windows ILocation::GetReport returned no position fix."))
-                    return
+        var ran = false
+        withComInitialized {
+            ran = true
+            memScoped {
+                val locPtr = createLocationInstance()
+                if (locPtr == null) {
+                    onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "Windows ILocation COM service is unavailable."))
+                    return@memScoped
                 }
                 try {
-                    val latVar = alloc<DoubleVar>()
-                    val lonVar = alloc<DoubleVar>()
-                    val errRadVar = alloc<DoubleVar>()
-                    val altVar = alloc<DoubleVar>()
-                    val altErrVar = alloc<DoubleVar>()
+                    val latLonIid = allocLatLongReportIid()
+                    val statusVar = alloc<IntVar>()
+                    val getStatusFn = vtableSlot(locPtr, 6)
+                        ?.reinterpret<CFunction<(COpaquePointer?, COpaquePointer?, CPointer<IntVar>?) -> HRESULT>>()
+                    if (getStatusFn != null && getStatusFn.invoke(locPtr, latLonIid, statusVar.ptr) >= 0) {
+                        when (statusVar.value) {
+                            REPORT_ACCESS_DENIED -> {
+                                onError(GeolocationError(GeolocationErrorCode.PERMISSION_DENIED, "Windows location access denied."))
+                                return@memScoped
+                            }
+                            REPORT_NOT_SUPPORTED, REPORT_ERROR -> {
+                                onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "Windows location hardware/service is unavailable."))
+                                return@memScoped
+                            }
+                        }
+                    }
+                    val getReportFn = vtableSlot(locPtr, 5)
+                        ?.reinterpret<CFunction<(COpaquePointer?, COpaquePointer?, CPointer<COpaquePointerVar>?) -> HRESULT>>()
+                    if (getReportFn == null) {
+                        onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "ILocation::GetReport vtable slot unavailable."))
+                        return@memScoped
+                    }
+                    val outReport = alloc<COpaquePointerVar>()
+                    outReport.value = null
+                    val hr = getReportFn.invoke(locPtr, latLonIid, outReport.ptr)
+                    val reportPtr = outReport.value
+                    if (hr < 0 || reportPtr == null) {
+                        onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "Windows ILocation::GetReport returned no position fix."))
+                        return@memScoped
+                    }
+                    try {
+                        val latVar = alloc<DoubleVar>()
+                        val lonVar = alloc<DoubleVar>()
+                        val errRadVar = alloc<DoubleVar>()
+                        val altVar = alloc<DoubleVar>()
+                        val altErrVar = alloc<DoubleVar>()
 
-                    val getLat = vtableSlot(reportPtr, 6)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
-                    val getLon = vtableSlot(reportPtr, 7)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
-                    if (getLat == null || getLon == null || getLat.invoke(reportPtr, latVar.ptr) < 0 || getLon.invoke(reportPtr, lonVar.ptr) < 0) {
-                        onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "Windows ILatLongReport coordinates unavailable."))
-                        return
-                    }
-                    val getErr = vtableSlot(reportPtr, 8)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
-                    val getAlt = vtableSlot(reportPtr, 9)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
-                    val getAltErr = vtableSlot(reportPtr, 10)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
+                        val getLat = vtableSlot(reportPtr, 6)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
+                        val getLon = vtableSlot(reportPtr, 7)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
+                        if (getLat == null || getLon == null || getLat.invoke(reportPtr, latVar.ptr) < 0 || getLon.invoke(reportPtr, lonVar.ptr) < 0) {
+                            onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "Windows ILatLongReport coordinates unavailable."))
+                            return@memScoped
+                        }
+                        val getErr = vtableSlot(reportPtr, 8)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
+                        val getAlt = vtableSlot(reportPtr, 9)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
+                        val getAltErr = vtableSlot(reportPtr, 10)?.reinterpret<CFunction<(COpaquePointer?, CPointer<DoubleVar>?) -> HRESULT>>()
 
-                    val accuracy = if (getErr != null && getErr.invoke(reportPtr, errRadVar.ptr) >= 0 && errRadVar.value > 0.0) {
-                        errRadVar.value
-                    } else {
-                        100.0
-                    }
-                    val altitude = if (getAlt != null && getAlt.invoke(reportPtr, altVar.ptr) >= 0 && !altVar.value.isNaN()) {
-                        altVar.value
-                    } else {
-                        null
-                    }
-                    val altAcc = if (getAltErr != null && getAltErr.invoke(reportPtr, altErrVar.ptr) >= 0 && !altErrVar.value.isNaN()) {
-                        altErrVar.value
-                    } else {
-                        null
-                    }
-                    onSuccess(
-                        GeolocationPositionData(
-                            coords = GeolocationCoords(
-                                latitude = latVar.value,
-                                longitude = lonVar.value,
-                                altitude = altitude,
-                                accuracy = accuracy,
-                                altitudeAccuracy = altAcc
-                            ),
-                            timestampEpochMs = platformCurrentEpochMs()
+                        val accuracy = if (getErr != null && getErr.invoke(reportPtr, errRadVar.ptr) >= 0 && errRadVar.value > 0.0) {
+                            errRadVar.value
+                        } else {
+                            100.0
+                        }
+                        val altitude = if (getAlt != null && getAlt.invoke(reportPtr, altVar.ptr) >= 0 && !altVar.value.isNaN()) {
+                            altVar.value
+                        } else {
+                            null
+                        }
+                        val altAcc = if (getAltErr != null && getAltErr.invoke(reportPtr, altErrVar.ptr) >= 0 && !altErrVar.value.isNaN()) {
+                            altErrVar.value
+                        } else {
+                            null
+                        }
+                        onSuccess(
+                            GeolocationPositionData(
+                                coords = GeolocationCoords(
+                                    latitude = latVar.value,
+                                    longitude = lonVar.value,
+                                    altitude = altitude,
+                                    accuracy = accuracy,
+                                    altitudeAccuracy = altAcc
+                                ),
+                                timestampEpochMs = platformCurrentEpochMs()
+                            )
                         )
-                    )
+                    } finally {
+                        release(reportPtr)
+                    }
                 } finally {
-                    release(reportPtr)
+                    release(locPtr)
                 }
-            } finally {
-                release(locPtr)
             }
+        }
+        if (!ran) {
+            onError(GeolocationError(GeolocationErrorCode.POSITION_UNAVAILABLE, "COM ole32.dll initialization failed."))
         }
     }
 
     fun isSensorAvailable(kind: SensorKind): Boolean {
-        if (!ensureComInitialized()) return false
-        return memScoped {
-            val mgr = createSensorManagerInstance() ?: return@memScoped false
-            try {
-                val typeGuid = allocSensorTypeGuid(kind) ?: return@memScoped false
-                val sensor = findFirstSensorByType(mgr, typeGuid) ?: return@memScoped false
+        return withComInitialized {
+            memScoped {
+                val mgr = createSensorManagerInstance() ?: return@memScoped false
                 try {
-                    val stateVar = alloc<IntVar>()
-                    val getState = vtableSlot(sensor, 7)?.reinterpret<CFunction<(COpaquePointer?, CPointer<IntVar>?) -> HRESULT>>()
-                    if (getState != null && getState.invoke(sensor, stateVar.ptr) >= 0) {
-                        stateVar.value == SENSOR_STATE_READY
-                    } else {
-                        true
+                    val typeGuid = allocSensorTypeGuid(kind) ?: return@memScoped false
+                    val sensor = findFirstSensorByType(mgr, typeGuid) ?: return@memScoped false
+                    try {
+                        val stateVar = alloc<IntVar>()
+                        val getState = vtableSlot(sensor, 7)?.reinterpret<CFunction<(COpaquePointer?, CPointer<IntVar>?) -> HRESULT>>()
+                        if (getState != null && getState.invoke(sensor, stateVar.ptr) >= 0) {
+                            stateVar.value == SENSOR_STATE_READY
+                        } else {
+                            true
+                        }
+                    } finally {
+                        release(sensor)
                     }
                 } finally {
-                    release(sensor)
+                    release(mgr)
                 }
-            } finally {
-                release(mgr)
             }
-        }
+        } ?: false
     }
 
     fun isSensorPermitted(kind: SensorKind): Boolean {
-        if (!ensureComInitialized()) return true
-        return memScoped {
-            val mgr = createSensorManagerInstance() ?: return@memScoped true
-            try {
-                val typeGuid = allocSensorTypeGuid(kind) ?: return@memScoped true
-                val sensor = findFirstSensorByType(mgr, typeGuid) ?: return@memScoped true
+        return withComInitialized {
+            memScoped {
+                val mgr = createSensorManagerInstance() ?: return@memScoped true
                 try {
-                    val stateVar = alloc<IntVar>()
-                    val getState = vtableSlot(sensor, 7)?.reinterpret<CFunction<(COpaquePointer?, CPointer<IntVar>?) -> HRESULT>>()
-                    if (getState != null && getState.invoke(sensor, stateVar.ptr) >= 0) {
-                        stateVar.value != SENSOR_STATE_ACCESS_DENIED
-                    } else {
-                        true
+                    val typeGuid = allocSensorTypeGuid(kind) ?: return@memScoped true
+                    val sensor = findFirstSensorByType(mgr, typeGuid) ?: return@memScoped true
+                    try {
+                        val stateVar = alloc<IntVar>()
+                        val getState = vtableSlot(sensor, 7)?.reinterpret<CFunction<(COpaquePointer?, CPointer<IntVar>?) -> HRESULT>>()
+                        if (getState != null && getState.invoke(sensor, stateVar.ptr) >= 0) {
+                            stateVar.value != SENSOR_STATE_ACCESS_DENIED
+                        } else {
+                            true
+                        }
+                    } finally {
+                        release(sensor)
                     }
                 } finally {
-                    release(sensor)
+                    release(mgr)
                 }
-            } finally {
-                release(mgr)
+            }
+        } ?: true
+    }
+
+    fun readSensor(kind: SensorKind, timestampMs: Double): SensorSample? {
+        return withComInitialized {
+            memScoped {
+                val mgr = createSensorManagerInstance() ?: return@memScoped null
+                try {
+                    val typeGuid = allocSensorTypeGuid(kind) ?: return@memScoped null
+                    val sensor = findFirstSensorByType(mgr, typeGuid) ?: return@memScoped null
+                    try {
+                        val getData = vtableSlot(sensor, 8)
+                            ?.reinterpret<CFunction<(COpaquePointer?, CPointer<COpaquePointerVar>?) -> HRESULT>>()
+                            ?: return@memScoped null
+                        val outReport = alloc<COpaquePointerVar>()
+                        outReport.value = null
+                        if (getData.invoke(sensor, outReport.ptr) < 0) return@memScoped null
+                        val report = outReport.value ?: return@memScoped null
+                        try {
+                            extractSensorReport(report, kind, timestampMs)
+                        } finally {
+                            release(report)
+                        }
+                    } finally {
+                        release(sensor)
+                    }
+                } finally {
+                    release(mgr)
+                }
             }
         }
     }
 
-    fun readSensor(kind: SensorKind, timestampMs: Double): SensorSample? {
-        if (!ensureComInitialized()) return null
-        return memScoped {
-            val mgr = createSensorManagerInstance() ?: return@memScoped null
-            try {
-                val typeGuid = allocSensorTypeGuid(kind) ?: return@memScoped null
-                val sensor = findFirstSensorByType(mgr, typeGuid) ?: return@memScoped null
+    fun readCoreSensors(timestampMs: Double): Map<SensorKind, SensorSample> {
+        val kinds = listOf(
+            SensorKind.ACCELEROMETER,
+            SensorKind.GYROSCOPE,
+            SensorKind.MAGNETOMETER,
+            SensorKind.AMBIENT_LIGHT
+        )
+        return withComInitialized {
+            memScoped {
+                val mgr = createSensorManagerInstance() ?: return@memScoped emptyMap()
+                val out = LinkedHashMap<SensorKind, SensorSample>()
                 try {
-                    val getData = vtableSlot(sensor, 8)
-                        ?.reinterpret<CFunction<(COpaquePointer?, CPointer<COpaquePointerVar>?) -> HRESULT>>()
-                        ?: return@memScoped null
-                    val outReport = alloc<COpaquePointerVar>()
-                    outReport.value = null
-                    if (getData.invoke(sensor, outReport.ptr) < 0) return@memScoped null
-                    val report = outReport.value ?: return@memScoped null
-                    try {
-                        extractSensorReport(report, kind, timestampMs)
-                    } finally {
-                        release(report)
+                    for (kind in kinds) {
+                        val typeGuid = allocSensorTypeGuid(kind) ?: continue
+                        val sensor = findFirstSensorByType(mgr, typeGuid) ?: continue
+                        try {
+                            val getData = vtableSlot(sensor, 8)
+                                ?.reinterpret<CFunction<(COpaquePointer?, CPointer<COpaquePointerVar>?) -> HRESULT>>()
+                                ?: continue
+                            val outReport = alloc<COpaquePointerVar>()
+                            outReport.value = null
+                            if (getData.invoke(sensor, outReport.ptr) < 0) continue
+                            val report = outReport.value ?: continue
+                            try {
+                                extractSensorReport(report, kind, timestampMs)?.let { out[kind] = it }
+                            } finally {
+                                release(report)
+                            }
+                        } finally {
+                            release(sensor)
+                        }
                     }
                 } finally {
-                    release(sensor)
+                    release(mgr)
                 }
-            } finally {
-                release(mgr)
+                out
             }
-        }
+        } ?: emptyMap()
     }
 
     private fun MemScope.extractSensorReport(

@@ -175,7 +175,7 @@ object KJestTestDiscoveryTaskTest {
             }
         }
 
-        test("supports custom generatedPackage and JestElectricRunner.suite across 1-4 lines") {
+        test("supports custom generatedPackage and extraSuiteFactoryPatterns across 1-4 lines") {
             withTempDir { dir ->
                 val project = ProjectBuilder.builder().withProjectDir(dir).build()
                 val task = project.tasks.register("discoverElectric", KJestTestDiscoveryTask::class.java).get()
@@ -185,10 +185,10 @@ object KJestTestDiscoveryTaskTest {
                         """
                         package com.example.electric
 
-                        val singleLineElectric = JestElectricRunner.suite("single") {}
+                        val singleLineElectric = CustomElectricRunner.suite("single") {}
 
                         val multilineElectric =
-                            JestElectricRunner
+                            CustomElectricRunner
                                 .suite("multi") {
                                 }
 
@@ -201,6 +201,7 @@ object KJestTestDiscoveryTaskTest {
                 val outDir = File(dir, "out")
                 task.targetName.set("jvm")
                 task.autoDiscoverSuites.set(true)
+                task.extraSuiteFactoryPatterns.set(listOf("""CustomElectricRunner\s*\.\s*suite"""))
                 task.generatedPackage.set("com.example.custom.generated")
                 task.outputDir.set(outDir)
                 task.sourceFiles.from(srcFile)

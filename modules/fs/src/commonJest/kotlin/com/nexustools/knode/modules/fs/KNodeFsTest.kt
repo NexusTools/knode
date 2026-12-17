@@ -4,6 +4,7 @@ import com.nexustools.knode.KNode
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.exception.KNodeModuleNotEnabledException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop
@@ -24,16 +25,16 @@ val knodeFsSuite = jestSuite("KNodeFs") {
         }
 
         it("fileDirectoryFdStreamsAndPromisesOperateEndToEnd") {
-            val baseDir = try {
-                KNodeOs.tmpdir()
+            val workDir = try {
+                val baseDir = KNodeOs.tmpdir()
+                val pathMod = if (baseDir.contains('\\') || (baseDir.length >= 2 && baseDir[1] == ':')) KNodePath.win32 else KNodePath.posix
+                KNodeFs.mkdtempSync("${baseDir.trimEnd('/', '\\')}${pathMod.sep}knode-fs-test-${KNodeProcess.pid}-")
             } catch (_: KNodeModuleNotEnabledException) {
                 return@it
-            }
-            if (KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) == null && KNodeFs.resolveBackend() == null) {
+            } catch (_: KNodeUnsupportedCapabilityException) {
                 return@it
             }
-            val pathMod = if (baseDir.contains('\\') || (baseDir.length >= 2 && baseDir[1] == ':')) KNodePath.win32 else KNodePath.posix
-            val workDir = KNodeFs.mkdtempSync("${baseDir.trimEnd('/', '\\')}${pathMod.sep}knode-fs-test-${KNodeProcess.pid}-")
+            val pathMod = if (workDir.contains('\\') || (workDir.length >= 2 && workDir[1] == ':')) KNodePath.win32 else KNodePath.posix
             try {
                 val nested = pathMod.join(workDir, "a", "b")
                 val createdRoot = KNodeFs.mkdirSync(nested, KNodeFsMkdirOptions(recursive = true))

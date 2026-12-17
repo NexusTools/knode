@@ -6,164 +6,141 @@ import com.nexustools.knode.api.KNodeFetchHeaders
 import com.nexustools.knode.api.KNodeFetchModule
 import com.nexustools.knode.api.KNodeFetchResponse
 import com.nexustools.knode.buffer.KNodeBuffer
-import com.nexustools.knode.buffer.KNodeByteOrder
-import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.io.KNodeReadable
-import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.model.KNodeFetchRequestInit
 import com.nexustools.knode.promise.KNodePromise
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js built-in `fetch` / `Headers` / `Request` / `Response`.
  */
 class NodeJsFetchModule : KNodeFetchModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltinOrNull("node:fetch")
-            ?: NodeJsModuleBridge.globalFetchNamespace()
-    }
+    private var cached: NodeFetchModuleExternal? = null
+
+    private inline fun raw(): NodeFetchModuleExternal =
+        cached ?: (loadNodeBuiltinOrNullRaw("node:fetch")?.let { castJsAny<NodeFetchModuleExternal>(it) }
+            ?: jsGlobalFetchNamespace()).also { cached = it }
 
     override fun fetch(url: String, init: KNodeFetchRequestInit): KNodePromise<KNodeFetchResponse> {
         KNodeFetchRequestInit.invalidCacheModeException(init.cache)?.let { err ->
             return KNodePromise.reject(err, NodeJsHelpers.activeEventLoop())
         }
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "method", NodeJsModuleBridge.fromString(init.method))
-        if (init.headers.isNotEmpty()) {
-            NodeJsModuleBridge.setProp(opts, "headers", NodeJsHelpers.toJsStringMap(init.headers))
+        val opts = newJsObjectAs<NodeFetchRequestInitExternal>().apply {
+            method = init.method
+            if (init.headers.isNotEmpty()) headers = NodeJsHelpers.toJsStringMap(init.headers)
+            init.body?.let { body = kBufferToJsView(it) }
+            redirect = init.redirect
+            cache = init.cache
         }
-        init.body?.let {
-            NodeJsModuleBridge.setProp(opts, "body", NodeJsModuleBridge.toUint8Array(it))
-        }
-        NodeJsModuleBridge.setProp(opts, "redirect", NodeJsModuleBridge.fromString(init.redirect))
-        NodeJsModuleBridge.setProp(opts, "cache", NodeJsModuleBridge.fromString(init.cache))
         val (jsSig, disp) = NodeJsHelpers.attachAbortSignal(init.signal) {}
-        if (jsSig != null) {
-            NodeJsModuleBridge.setProp(opts, "signal", jsSig)
-        }
-        val promise = NodeJsModuleBridge.call2(rawModule, "fetch", NodeJsModuleBridge.fromString(url), opts)!!
-        return NodeJsModuleBridge.promiseToKNodeFinally(
+        if (jsSig != null) opts.signal = jsSig
+        val promise = raw().fetch(url, opts)
+        return jsPromiseToKNodeFinally(
             rawPromise = promise,
             onFinally = { disp?.dispose() }
         ) { resp ->
-            NativeFetchResponse(resp!!)
+            NativeFetchResponse(castJsAny(resp!!))
         }
     }
 
     override fun createHeaders(init: Map<String, String>): KNodeFetchHeaders {
-        val jsHeaders = NodeJsModuleBridge.construct1(
-            rawModule,
-            "Headers",
-            if (init.isEmpty()) null else NodeJsHelpers.toJsStringMap(init)
-        )
-        return NativeFetchHeaders(jsHeaders)
+        val ctor = raw().Headers
+        val jsHeaders = if (init.isEmpty()) jsConstruct0(ctor) else jsConstruct1(ctor, NodeJsHelpers.toJsStringMap(init))
+        return NativeFetchHeaders(castJsAny(jsHeaders))
     }
 
-    private class NativeFetchHeaders(private val raw: JsAny) : KNodeFetchHeaders {
+    private class NativeFetchHeaders(private val raw: NodeFetchHeadersExternal) : KNodeFetchHeaders {
         override fun append(name: String, value: String) {
-            NodeJsModuleBridge.call2(raw, "append", NodeJsModuleBridge.fromString(name), NodeJsModuleBridge.fromString(value))
+            mapNodeError { raw.append(name, value) }
         }
 
         override fun delete(name: String) {
-            NodeJsModuleBridge.call1(raw, "delete", NodeJsModuleBridge.fromString(name))
+            mapNodeError { raw.delete(name) }
         }
 
         override fun get(name: String): String? =
-            NodeJsModuleBridge.asString(NodeJsModuleBridge.call1(raw, "get", NodeJsModuleBridge.fromString(name)))
+            mapNodeError { raw.get(name) }
 
         override fun has(name: String): Boolean =
-            NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call1(raw, "has", NodeJsModuleBridge.fromString(name))) ?: false
+            mapNodeError { raw.has(name) }
 
         override fun set(name: String, value: String) {
-            NodeJsModuleBridge.call2(raw, "set", NodeJsModuleBridge.fromString(name), NodeJsModuleBridge.fromString(value))
+            mapNodeError { raw.set(name, value) }
         }
 
         override fun entries(): List<Pair<String, String>> {
-            val g = NodeJsModuleBridge.globalThisObject()
-            val arrayCtor = NodeJsModuleBridge.getProp(g, "Array")!!
-            val arr = NodeJsModuleBridge.call1(arrayCtor, "from", NodeJsModuleBridge.call0(raw, "entries"))
-                ?: return emptyList()
-            val len = NodeJsModuleBridge.arrayLength(arr)
+            val arr = jsArrayFromIterable(raw.entries()) ?: return emptyList()
+            val len = jsArrayLength(arr)
             return List(len) { i ->
-                val pair = NodeJsModuleBridge.arrayGet(arr, i)!!
-                val k = NodeJsModuleBridge.asString(NodeJsModuleBridge.arrayGet(pair, 0)) ?: ""
-                val v = NodeJsModuleBridge.asString(NodeJsModuleBridge.arrayGet(pair, 1)) ?: ""
+                val pair = jsArrayGet(arr, i)!!
+                val k = jsAsString(jsArrayGet(pair, 0)) ?: ""
+                val v = jsAsString(jsArrayGet(pair, 1)) ?: ""
                 k to v
             }
         }
 
-        override fun keys(): List<String> {
-            val g = NodeJsModuleBridge.globalThisObject()
-            val arrayCtor = NodeJsModuleBridge.getProp(g, "Array")!!
-            return NodeJsHelpers.toKotlinStringList(
-                NodeJsModuleBridge.call1(arrayCtor, "from", NodeJsModuleBridge.call0(raw, "keys"))
-            )
-        }
+        override fun keys(): List<String> =
+            NodeJsHelpers.toKotlinStringList(jsArrayFromIterable(raw.keys()))
 
-        override fun values(): List<String> {
-            val g = NodeJsModuleBridge.globalThisObject()
-            val arrayCtor = NodeJsModuleBridge.getProp(g, "Array")!!
-            return NodeJsHelpers.toKotlinStringList(
-                NodeJsModuleBridge.call1(arrayCtor, "from", NodeJsModuleBridge.call0(raw, "values"))
-            )
-        }
+        override fun values(): List<String> =
+            NodeJsHelpers.toKotlinStringList(jsArrayFromIterable(raw.values()))
     }
 
-    private class NativeFetchResponse(private val raw: JsAny) : KNodeFetchResponse {
+    private class NativeFetchResponse(private val raw: NodeFetchResponseExternal) : KNodeFetchResponse {
+        private var cachedHeaders: KNodeFetchHeaders? = null
+        private var cachedBody: KNodeReadable? = null
+        private var bodyResolved = false
+
         override val status: Int
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "status")) ?: 0
+            get() = jsAsInt(raw.status) ?: 0
 
         override val statusText: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "statusText")) ?: ""
+            get() = raw.statusText ?: ""
 
         override val ok: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "ok")) ?: false
+            get() = raw.ok
 
         override val url: String
-            get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(raw, "url")) ?: ""
+            get() = raw.url ?: ""
 
         override val redirected: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "redirected")) ?: false
+            get() = raw.redirected
 
-        override val headers: KNodeFetchHeaders by lazy {
-            NativeFetchHeaders(NodeJsModuleBridge.getProp(raw, "headers")!!)
-        }
+        override val headers: KNodeFetchHeaders
+            get() = cachedHeaders ?: NativeFetchHeaders(raw.headers).also { cachedHeaders = it }
 
-        override val body: KNodeReadable? by lazy {
-            val rawBody = NodeJsModuleBridge.getProp(raw, "body") ?: return@lazy null
-            val streamMod = NodeJsModuleBridge.requireBuiltin("node:stream")
-            val readableCls = NodeJsModuleBridge.getProp(streamMod, "Readable")!!
-            val nodeStream = NodeJsModuleBridge.call1(readableCls, "fromWeb", rawBody)!!
-            NodeJsReadableAdapter(nodeStream)
-        }
+        override val body: KNodeReadable?
+            get() {
+                if (!bodyResolved) {
+                    bodyResolved = true
+                    val rawBody = raw.body
+                    if (rawBody != null && !jsIsNullOrUndefined(rawBody)) {
+                        val streamMod = loadNodeBuiltin<NodeStreamModuleExternal>("node:stream")
+                        cachedBody = NodeJsReadableAdapter(streamMod.Readable.fromWeb(rawBody))
+                    }
+                }
+                return cachedBody
+            }
 
         override val bodyUsed: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "bodyUsed")) ?: false
+            get() = raw.bodyUsed
 
-        override fun arrayBuffer(): KNodePromise<KNodeBuffer> {
-            val p = NodeJsModuleBridge.call0(raw, "arrayBuffer")!!
-            return NodeJsModuleBridge.promiseToKNode(p) { ab ->
-                val g = NodeJsModuleBridge.globalThisObject()
-                val u8 = NodeJsModuleBridge.construct1(g, "Uint8Array", ab)
-                NodeJsModuleBridge.fromUint8Array(u8)
+        override fun arrayBuffer(): KNodePromise<KNodeBuffer> =
+            jsPromiseToKNode(raw.arrayBuffer()) { ab ->
+                jsViewToKBuffer(jsNewUint8ArrayView(ab!!))
             }
-        }
 
-        override fun bytes(): KNodePromise<KNodeBuffer> {
-            if (NodeJsModuleBridge.hasProp(raw, "bytes") || NodeJsModuleBridge.typeOf(NodeJsModuleBridge.getProp(raw, "bytes")) == "function") {
-                val p = NodeJsModuleBridge.call0(raw, "bytes")!!
-                return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.toKNodeBufferAny(it) }
+        override fun bytes(): KNodePromise<KNodeBuffer> =
+            if (jsHasFunction(raw, "bytes")) {
+                jsPromiseToKNode(raw.bytes()) { NodeJsHelpers.toKNodeBufferAny(it) }
+            } else {
+                arrayBuffer()
             }
-            return arrayBuffer()
-        }
 
-        override fun text(): KNodePromise<String> {
-            val p = NodeJsModuleBridge.call0(raw, "text")!!
-            return NodeJsModuleBridge.promiseToKNode(p) { NodeJsModuleBridge.asString(it) ?: "" }
-        }
+        override fun text(): KNodePromise<String> =
+            jsPromiseToKNode(raw.text()) { jsAsString(it) ?: "" }
 
         override fun clone(): KNodeFetchResponse =
-            NativeFetchResponse(NodeJsModuleBridge.call0(raw, "clone")!!)
+            NativeFetchResponse(mapNodeError { raw.clone() })
     }
 }

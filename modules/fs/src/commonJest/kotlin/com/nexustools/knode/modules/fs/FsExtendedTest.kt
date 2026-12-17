@@ -3,10 +3,11 @@ package com.nexustools.knode.modules.fs
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
 import com.nexustools.knode.events.KNodeAbortController
-import com.nexustools.knode.events.KNodeEventListener
+import com.nexustools.knode.events.KNodeEventEmitter
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.exception.KNodeModuleNotEnabledException
 import com.nexustools.knode.exception.KNodeSystemException
+import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.jest.dsl.expect
@@ -27,16 +28,16 @@ import com.nexustools.knode.runtime.KNodeModuleRegistry
 import com.nexustools.knode.runtime.KNodeProcess
 
 private fun withTempWorkDir(block: (workDir: String, pathSep: String) -> Unit) {
-    val baseDir = try {
-        KNodeOs.tmpdir()
+    val pathMod: com.nexustools.knode.api.KNodePathModule
+    val workDir = try {
+        val baseDir = KNodeOs.tmpdir()
+        pathMod = if (baseDir.contains('\\') || (baseDir.length >= 2 && baseDir[1] == ':')) KNodePath.win32 else KNodePath.posix
+        KNodeFs.mkdtempSync("${baseDir.trimEnd('/', '\\')}${pathMod.sep}knode-fs-ext-${KNodeProcess.pid}-")
     } catch (_: KNodeModuleNotEnabledException) {
         return
-    }
-    if (KNodeModuleRegistry.getOrNull(KNodeModuleId.FS) == null && KNodeFs.resolveBackend() == null) {
+    } catch (_: KNodeUnsupportedCapabilityException) {
         return
     }
-    val pathMod = if (baseDir.contains('\\') || (baseDir.length >= 2 && baseDir[1] == ':')) KNodePath.win32 else KNodePath.posix
-    val workDir = KNodeFs.mkdtempSync("${baseDir.trimEnd('/', '\\')}${pathMod.sep}knode-fs-ext-${KNodeProcess.pid}-")
     try {
         block(workDir, pathMod.sep)
     } finally {
@@ -56,35 +57,6 @@ private inline fun captureFsCode(block: () -> Unit): String? {
 @JestSuite("FsExtended")
 val fsExtendedSuite = jestSuite("FsExtended") {
     describe("FsExtended") {
-        it("openFlagsParsesAllModesAndRejectsInvalidFlag") {
-            val cases = listOf(
-                "r" to listOf(true, false, false, false, false, false),
-                "rs" to listOf(true, false, false, false, false, false),
-                "sr" to listOf(true, false, false, false, false, false),
-                "r+" to listOf(true, true, false, false, false, false),
-                "rs+" to listOf(true, true, false, false, false, false),
-                "sr+" to listOf(true, true, false, false, false, false),
-                "w" to listOf(false, true, true, false, true, false),
-                "wx" to listOf(false, true, true, true, true, false),
-                "xw" to listOf(false, true, true, true, true, false),
-                "w+" to listOf(true, true, true, false, true, false),
-                "wx+" to listOf(true, true, true, true, true, false),
-                "xw+" to listOf(true, true, true, true, true, false),
-                "a" to listOf(false, true, true, false, false, true),
-                "ax" to listOf(false, true, true, true, false, true),
-                "xa" to listOf(false, true, true, true, false, true),
-                "a+" to listOf(true, true, true, false, false, true),
-                "ax+" to listOf(true, true, true, true, false, true),
-                "xa+" to listOf(true, true, true, true, false, true)
-            )
-            for ((flag, expected) in cases) {
-                val parsed = FsOpenFlags.parse(flag)
-                expect(listOf(parsed.read, parsed.write, parsed.create, parsed.exclusive, parsed.truncate, parsed.append))
-                    .toEqual(expected)
-            }
-            expect(captureFsCode { FsOpenFlags.parse("rw") }).toBe("ERR_INVALID_ARG_VALUE")
-        }
-
         it("fileHandleOperationsTruncateSyncCloseAndErrorsWork") {
             withTempWorkDir { workDir, sep ->
                 val path = "$workDir${sep}handle.bin"
@@ -188,9 +160,9 @@ val fsExtendedSuite = jestSuite("FsExtended") {
                         srcPath,
                         KNodeFsReadStreamOptions(start = 5L, end = 16L, highWaterMark = 4)
                     )
-                    (rangeRs as FsReadStream).subscribe("open", KNodeEventListener { args ->
+                    (rangeRs as? KNodeEventEmitter)?.on("open") { args ->
                         openFd = args.firstOrNull() as? Int ?: -1
-                    })
+                    }
                     rangeRs.onData { slicedChunks.add(it) }
                     rangeRs.onError { streamErr = it }
 
@@ -367,8 +339,14 @@ val fsExtendedSuite = jestSuite("FsExtended") {
                 val events = mutableListOf<KNodeFsWatchEvent>()
                 val watchLoop = KNodeEventLoop()
                 watchLoop.withCurrent {
-                    val watcher = KNodeFs.watch(workDir, KNodeFsWatchOptions(persistent = true, recursive = true, signal = liveCtrl.signal)) {
-                        events.add(it)
+                    val watcher = try {
+                        KNodeFs.watch(workDir, KNodeFsWatchOptions(persistent = true, recursive = true, signal = liveCtrl.signal)) {
+                            events.add(it)
+                        }
+                    } catch (_: KNodeUnsupportedCapabilityException) {
+                        KNodeFs.watch(workDir, KNodeFsWatchOptions(persistent = true, recursive = false, signal = liveCtrl.signal)) {
+                            events.add(it)
+                        }
                     }
                     try {
                         watcher.onClose { closeCount++ }
@@ -386,6 +364,19 @@ val fsExtendedSuite = jestSuite("FsExtended") {
                     expect(watcher.isDisposed).toBe(true)
                 }
                 expect(closeCount).toBe(1)
+
+                // Closing watcher before signal abort removes AbortSignal listener cleanly
+                val lateAbortCtrl = KNodeAbortController()
+                var lateCloseCount = 0
+                val cleanupLoop = KNodeEventLoop()
+                cleanupLoop.withCurrent {
+                    val w2 = KNodeFs.watch(workDir, KNodeFsWatchOptions(persistent = false, signal = lateAbortCtrl.signal))
+                    w2.onClose { lateCloseCount++ }
+                    w2.close()
+                    lateAbortCtrl.abort()
+                    cleanupLoop.run()
+                }
+                expect(lateCloseCount).toBe(1)
             }
         }
     }

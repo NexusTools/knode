@@ -4,7 +4,6 @@ import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.modules.crypto.KNodeCrypto
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
-import kotlin.random.Random
 
 internal actual object WsCryptoHelper {
     actual fun sha1(input: ByteArray): KNodeBuffer {
@@ -24,7 +23,7 @@ internal actual object WsCryptoHelper {
         if (KNodeModuleRegistry.isRegistered(KNodeModuleId.CRYPTO)) {
             return KNodeCrypto.randomBytes(size)
         }
-        return KNodeBuffer.wrap(Random.nextBytes(size))
+        return KNodeBuffer.wrap(wsPlatformCryptoRandomBytes(size))
     }
 
     private fun computeSha1Pure(message: ByteArray): ByteArray {

@@ -319,5 +319,56 @@ object KJestExecTaskTest {
                 )
             }
         }
+
+        test("parses iOS simulator UDIDs and CDP JSON arrays via shared KJestJsonParser") {
+            val simJson = """
+                {
+                  "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.tvOS-18-0": [
+                      {"name": "Apple TV", "udid": "TV-1", "isAvailable": true, "state": "Booted"}
+                    ],
+                    "com.apple.CoreSimulator.SimRuntime.iOS-18-2": [
+                      {"name": "iPad Air", "udid": "IPAD-1", "isAvailable": true, "state": "Booted"},
+                      {"name": "iPhone 17", "udid": "IPHONE-17", "isAvailable": true, "state": "Shutdown"},
+                      {"name": "iPhone 18 Pro", "udid": "IPHONE-18-BOOTED", "isAvailable": true, "state": "Booted"}
+                    ]
+                  }
+                }
+            """.trimIndent()
+            assertEquals("IPHONE-18-BOOTED", KJestExecTask.findIosSimulatorUdid(simJson, requireBooted = true))
+            assertEquals("IPHONE-17", KJestExecTask.findIosSimulatorUdid(simJson, requireBooted = false))
+
+            val parsed = KJestJsonParser.parse("""{"id":3,"result":{"result":[{"scriptId":"1","url":"file:///a.js"}]}}""") as Map<*, *>
+            val res = (parsed["result"] as Map<*, *>)["result"] as List<*>
+            assertContains(KJestJsonParser.stringify(res), "\"scriptId\":\"1\"")
+        }
+
+        test("deleteTempProfileWithRetry retries transient IOException and absorbs persistent IOException") {
+            withTempDir { dir ->
+                val project = ProjectBuilder.builder().withProjectDir(dir).build()
+                val task = project.tasks.register("browserCleanup", KJestExecTask::class.java).get()
+
+                val profileDir = File(dir, "profile").apply { mkdirs() }
+                File(profileDir, "Cache_Data").apply { mkdirs() }.let { File(it, "entry").writeText("x") }
+
+                var attempts = 0
+                task.deleteTempProfileWithRetry(profileDir.toPath()) { path ->
+                    attempts++
+                    if (attempts == 1) {
+                        throw java.nio.file.DirectoryNotEmptyException(path.toString())
+                    }
+                    KJestExecTask.deletePathNoFollow(path)
+                }
+                assertEquals(2, attempts)
+                assertTrue(!profileDir.exists(), "Temp profile directory should be deleted on retry")
+
+                var failAttempts = 0
+                task.deleteTempProfileWithRetry(profileDir.toPath()) { path ->
+                    failAttempts++
+                    throw java.nio.file.DirectoryNotEmptyException(path.toString())
+                }
+                assertEquals(2, failAttempts)
+            }
+        }
     }
 }

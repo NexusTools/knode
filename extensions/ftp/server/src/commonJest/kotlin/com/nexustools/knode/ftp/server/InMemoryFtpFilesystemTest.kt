@@ -3,6 +3,7 @@ package com.nexustools.knode.ftp.server
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.ftp.common.FtpException
 import com.nexustools.knode.ftp.common.FtpFileType
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.loop.KNodeEventLoop

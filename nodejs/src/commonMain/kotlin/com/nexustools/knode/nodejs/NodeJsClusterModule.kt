@@ -8,160 +8,151 @@ import com.nexustools.knode.api.KNodeClusterWorker
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.model.KNodeClusterSettings
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:cluster`.
  */
 class NodeJsClusterModule : KNodeClusterModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:cluster")
-    }
+    private var cached: NodeClusterExternal? = null
+
+    private inline fun raw(): NodeClusterExternal =
+        cached ?: loadNodeBuiltin<NodeClusterExternal>("node:cluster").also { cached = it }
 
     override val isPrimary: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawModule, "isPrimary")) ?: true
+        get() = jsAsBoolean(raw().isPrimary) ?: true
 
     override val isWorker: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawModule, "isWorker")) ?: false
+        get() = raw().isWorker
 
     override val worker: KNodeClusterWorker?
-        get() = NodeJsModuleBridge.getProp(rawModule, "worker")?.let { NativeClusterWorker(it) }
+        get() = raw().worker?.let { NativeClusterWorker(it) }
 
     override val workers: Map<Int, KNodeClusterWorker>
         get() {
-            val mapObj = NodeJsModuleBridge.getProp(rawModule, "workers") ?: return emptyMap()
+            val mapObj = raw().workers ?: return emptyMap()
             val out = linkedMapOf<Int, KNodeClusterWorker>()
-            for (k in NodeJsModuleBridge.objectKeys(mapObj)) {
+            for (k in jsObjectKeys(mapObj)) {
                 val id = k.toIntOrNull() ?: continue
-                val w = NodeJsModuleBridge.getProp(mapObj, k) ?: continue
-                out[id] = NativeClusterWorker(w)
+                val w = jsGetProp(mapObj, k) ?: continue
+                out[id] = NativeClusterWorker(castJsAny(w))
             }
             return out
         }
 
     override val settings: KNodeClusterSettings
         get() {
-            val s = NodeJsModuleBridge.getProp(rawModule, "settings") ?: return KNodeClusterSettings()
+            val s = raw().settings ?: return KNodeClusterSettings()
             return KNodeClusterSettings(
-                exec = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(s, "exec")),
-                args = NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.getProp(s, "args")),
-                silent = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(s, "silent")) ?: false,
-                execArgv = NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.getProp(s, "execArgv")),
-                cwd = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(s, "cwd"))
+                exec = s.exec,
+                args = NodeJsHelpers.toKotlinStringList(s.args),
+                silent = s.silent,
+                execArgv = NodeJsHelpers.toKotlinStringList(s.execArgv),
+                cwd = s.cwd
             )
         }
 
     override fun setupPrimary(settings: KNodeClusterSettings) {
-        val opts = NodeJsModuleBridge.newObject()
-        settings.exec?.let { NodeJsModuleBridge.setProp(opts, "exec", NodeJsModuleBridge.fromString(it)) }
+        val opts = newJsObjectAs<NodeClusterSettingsExternal>()
+        settings.exec?.let { opts.exec = it }
         if (settings.args.isNotEmpty()) {
-            NodeJsModuleBridge.setProp(opts, "args", NodeJsHelpers.toJsStringArray(settings.args))
+            opts.args = NodeJsHelpers.toJsStringArray(settings.args)
         }
-        NodeJsModuleBridge.setProp(opts, "silent", NodeJsModuleBridge.fromBoolean(settings.silent))
+        opts.silent = settings.silent
         if (settings.execArgv.isNotEmpty()) {
-            NodeJsModuleBridge.setProp(opts, "execArgv", NodeJsHelpers.toJsStringArray(settings.execArgv))
+            opts.execArgv = NodeJsHelpers.toJsStringArray(settings.execArgv)
         }
-        settings.cwd?.let { NodeJsModuleBridge.setProp(opts, "cwd", NodeJsModuleBridge.fromString(it)) }
-        NodeJsModuleBridge.call1(rawModule, "setupPrimary", opts)
+        settings.cwd?.let { opts.cwd = it }
+        mapNodeError { raw().setupPrimary(opts) }
     }
 
-    override fun fork(env: Map<String, String>): KNodeClusterWorker {
-        val w = if (env.isNotEmpty()) {
-            NodeJsModuleBridge.call1(rawModule, "fork", NodeJsHelpers.toJsStringMap(env))!!
-        } else {
-            NodeJsModuleBridge.call0(rawModule, "fork")!!
+    override fun fork(env: Map<String, String>): KNodeClusterWorker = NativeClusterWorker(
+        mapNodeError {
+            if (env.isNotEmpty()) raw().fork(NodeJsHelpers.toJsStringMap(env)) else raw().fork()
         }
-        return NativeClusterWorker(w)
-    }
+    )
 
     override fun disconnect(callback: (() -> Unit)?) {
         if (callback != null) {
-            NodeJsModuleBridge.call1(rawModule, "disconnect", NodeJsModuleBridge.fn0(callback))
+            raw().disconnect(jsFn0(callback))
         } else {
-            NodeJsModuleBridge.call0(rawModule, "disconnect")
+            raw().disconnect()
         }
     }
 
     override fun onFork(listener: (KNodeClusterWorker) -> Unit): KNodeDisposable =
         NodeJsHelpers.emitterListenerDisposable(
-            rawModule,
+            raw(),
             "fork",
-            NodeJsModuleBridge.fn1 { w -> listener(NativeClusterWorker(w!!)) }
+            jsFn1 { w -> listener(NativeClusterWorker(castJsAny(w!!))) }
         )
 
     override fun onExit(listener: (KNodeClusterWorker, code: Int?, signal: String?) -> Unit): KNodeDisposable =
         NodeJsHelpers.emitterListenerDisposable(
-            rawModule,
+            raw(),
             "exit",
-            NodeJsModuleBridge.fn3 { w, code, sig ->
+            jsFn3 { w, code, sig ->
                 listener(
-                    NativeClusterWorker(w!!),
-                    NodeJsModuleBridge.asInt(code),
-                    NodeJsModuleBridge.asString(sig)
+                    NativeClusterWorker(castJsAny(w!!)),
+                    jsAsInt(code),
+                    jsAsString(sig)
                 )
             }
         )
 
-    private class NativeClusterWorker(private val raw: JsAny) : KNodeClusterWorker {
+    private class NativeClusterWorker(private val raw: NodeClusterWorkerExternal) : KNodeClusterWorker {
         private var disposedFlag = false
+        private var cachedProcess: KNodeChildProcess? = null
 
         override val id: Int
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "id")) ?: 0
+            get() = jsAsInt(raw.id) ?: 0
 
-        override val process: KNodeChildProcess by lazy {
-            NodeJsChildProcessAdapter(NodeJsModuleBridge.getProp(raw, "process")!!)
-        }
+        override val process: KNodeChildProcess
+            get() = cachedProcess ?: NodeJsChildProcessAdapter(raw.process).also { cachedProcess = it }
 
         override val exitedAfterDisconnect: Boolean
-            get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(raw, "exitedAfterDisconnect")) ?: false
+            get() = raw.exitedAfterDisconnect
 
         override val isDisposed: Boolean
             get() = disposedFlag
 
         override fun send(message: Any?): Boolean =
-            NodeJsModuleBridge.asBoolean(
-                NodeJsModuleBridge.call1(raw, "send", NodeJsHelpers.toJsValue(message))
-            ) ?: false
+            mapNodeError { raw.send(NodeJsHelpers.toJsValue(message)) }
 
         override fun kill(signal: String) {
             disposedFlag = true
-            NodeJsModuleBridge.call1(raw, "kill", NodeJsModuleBridge.fromString(signal))
+            raw.kill(signal)
         }
 
         override fun disconnect() {
-            NodeJsModuleBridge.call0(raw, "disconnect")
+            raw.disconnect()
         }
 
-        override fun isConnected(): Boolean =
-            NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isConnected")) ?: false
+        override fun isConnected(): Boolean = raw.isConnected()
 
-        override fun isDead(): Boolean =
-            NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.call0(raw, "isDead")) ?: false
+        override fun isDead(): Boolean = raw.isDead()
 
         override fun onMessage(listener: (Any?) -> Unit): KNodeDisposable =
             NodeJsHelpers.emitterListenerDisposable(
                 raw,
                 "message",
-                NodeJsModuleBridge.fn1 { msg -> listener(msg) }
+                jsFn1 { msg -> listener(msg) }
             )
 
         override fun onExit(listener: (code: Int?, signal: String?) -> Unit): KNodeDisposable =
             NodeJsHelpers.emitterListenerDisposable(
                 raw,
                 "exit",
-                NodeJsModuleBridge.fn2 { code, sig ->
-                    listener(NodeJsModuleBridge.asInt(code), NodeJsModuleBridge.asString(sig))
-                }
+                jsFn2 { code, sig -> listener(jsAsInt(code), jsAsString(sig)) }
             )
 
         override fun onDisconnect(listener: () -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(raw, "disconnect", NodeJsModuleBridge.fn0(listener))
+            NodeJsHelpers.emitterListenerDisposable(raw, "disconnect", jsFn0(listener))
 
         override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
             NodeJsHelpers.emitterListenerDisposable(
                 raw,
                 "error",
-                NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
+                jsFn1 { err -> listener(mapJsFailure(err)) }
             )
 
         override fun dispose() {

@@ -8,13 +8,21 @@ import com.nexustools.knode.io.KNodeReadable
 import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.runtime.KNodeMemoryUsage
 import com.nexustools.knode.runtime.KNodeProcessBackend
+import com.nexustools.knode.runtime.KNodeSignalSupport
+import kotlinx.cinterop.ByteVar
+import kotlinx.cinterop.CFunction
+import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.UIntVar
+import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.alloc
+import kotlinx.cinterop.invoke
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.reinterpret
 import kotlinx.cinterop.toKString
+import kotlinx.cinterop.usePinned
 import kotlinx.cinterop.value
+import platform.Foundation.NSBundle
 import platform.Foundation.NSFileManager
 import platform.Foundation.NSProcessInfo
 import platform.darwin.KERN_SUCCESS
@@ -46,10 +54,12 @@ import platform.posix.SIGQUIT
 import platform.posix.SIGTERM
 import platform.posix.SIGUSR1
 import platform.posix.SIGUSR2
+import platform.posix.RTLD_DEFAULT
 import platform.posix.STDERR_FILENO
 import platform.posix.STDIN_FILENO
 import platform.posix.STDOUT_FILENO
 import platform.posix.abort as posixAbort
+import platform.posix.dlsym
 import platform.posix.getenv
 import platform.posix.getpid
 import platform.posix.getppid
@@ -94,8 +104,11 @@ open class AppleProcessBackend(
     override val argv: List<String>
         get() = NSProcessInfo.processInfo.arguments.mapNotNull { it?.toString() }
 
+    private val nsGetExecutablePathFn: CPointer<CFunction<(CPointer<ByteVar>?, CPointer<UIntVar>?) -> Int>>? =
+        dlsym(RTLD_DEFAULT, "_NSGetExecutablePath")?.reinterpret()
+
     override val execPath: String
-        get() = argv.firstOrNull().orEmpty()
+        get() = resolveAppleExecutablePath() ?: NSBundle.mainBundle.executablePath ?: argv.firstOrNull().orEmpty()
 
     override val execArgv: List<String> = emptyList()
 
@@ -170,7 +183,12 @@ open class AppleProcessBackend(
                     arrayBuffers = 0L
                 )
             } else {
-                KNodeMemoryUsage(rss = 0L, heapTotal = 0L, heapUsed = 0L)
+                throw KNodeSystemException(
+                    code = "ENOMEM",
+                    errno = -ENOMEM,
+                    syscall = "task_info",
+                    message = "task_info(MACH_TASK_BASIC_INFO) failed with kern_return_t=$kr"
+                )
             }
         }
     }
@@ -200,20 +218,30 @@ open class AppleProcessBackend(
         return true
     }
 
-    private fun parseSignal(signal: String): Int {
-        val norm = signal.trim().uppercase()
-        return when (norm) {
-            "", "0" -> 0
-            "SIGHUP", "1" -> SIGHUP
-            "SIGINT", "2" -> SIGINT
-            "SIGQUIT", "3" -> SIGQUIT
-            "SIGABRT", "6" -> SIGABRT
-            "SIGKILL", "9" -> SIGKILL
-            "SIGTERM", "15" -> SIGTERM
-            "SIGUSR1", "30" -> SIGUSR1
-            "SIGUSR2", "31" -> SIGUSR2
-            else -> norm.toIntOrNull()
-                ?: throw KNodeException("Unknown POSIX signal: '$signal'", code = "ERR_UNKNOWN_SIGNAL")
+    private fun parseSignal(signal: String): Int =
+        KNodeSignalSupport.parsePosixSignalNumber(signal, darwin = true)
+
+    private fun resolveAppleExecutablePath(): String? {
+        val fn = nsGetExecutablePathFn ?: return null
+        return memScoped {
+            val sizeVar = alloc<UIntVar>()
+            sizeVar.value = 1024u
+            var buf = ByteArray(1024)
+            var rc = buf.usePinned { pinned ->
+                fn(pinned.addressOf(0), sizeVar.ptr)
+            }
+            if (rc != 0) {
+                val needed = sizeVar.value.toInt()
+                if (needed <= 0) return@memScoped null
+                buf = ByteArray(needed + 1)
+                rc = buf.usePinned { pinned ->
+                    fn(pinned.addressOf(0), sizeVar.ptr)
+                }
+                if (rc != 0) return@memScoped null
+            }
+            buf.usePinned { pinned ->
+                pinned.addressOf(0).toKString()
+            }.takeIf { it.isNotEmpty() }
         }
     }
 

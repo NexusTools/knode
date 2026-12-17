@@ -2,8 +2,6 @@
 
 package com.nexustools.knode.nodejs
 
-import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 import com.nexustools.knode.api.KNodeFsFileHandle
 import com.nexustools.knode.api.KNodeFsModule
 import com.nexustools.knode.api.KNodeFsWatcher
@@ -23,71 +21,89 @@ import com.nexustools.knode.model.KNodeFsWatchEvent
 import com.nexustools.knode.model.KNodeFsWatchOptions
 import com.nexustools.knode.model.KNodeFsWriteStreamOptions
 import com.nexustools.knode.promise.KNodePromise
+import kotlin.js.ExperimentalWasmJsInterop
+
+internal var cachedNodeFs: NodeFsExternal? = null
+
+internal var cachedNodeFsPromises: NodeFsPromisesExternal? = null
+
+internal inline fun nodeFsRaw(): NodeFsExternal =
+    cachedNodeFs ?: loadNodeBuiltin<NodeFsExternal>("node:fs").also { cachedNodeFs = it }
+
+internal inline fun nodeFsPromisesRaw(): NodeFsPromisesExternal =
+    cachedNodeFsPromises ?: (nodeFsRaw().promises ?: loadNodeBuiltin<NodeFsPromisesExternal>("node:fs/promises"))
+        .also { cachedNodeFsPromises = it }
+
+internal fun buildFsWriteOptions(mode: Int): NodeFsWriteOptionsExternal =
+    newJsObjectAs<NodeFsWriteOptionsExternal>().apply { this.mode = mode }
+
+internal fun buildFsMkdirOptions(options: KNodeFsMkdirOptions): NodeFsMkdirOptionsExternal =
+    newJsObjectAs<NodeFsMkdirOptionsExternal>().apply {
+        recursive = options.recursive
+        mode = options.mode
+    }
+
+internal fun buildFsReaddirOptions(options: KNodeFsReaddirOptions, withFileTypes: Boolean): NodeFsReaddirOptionsExternal =
+    newJsObjectAs<NodeFsReaddirOptionsExternal>().apply {
+        recursive = options.recursive
+        if (withFileTypes) {
+            this.withFileTypes = true
+        } else {
+            encoding = options.encoding.canonicalName
+        }
+    }
+
+internal fun buildFsRmOptions(options: KNodeFsRmOptions): NodeFsRmOptionsExternal =
+    newJsObjectAs<NodeFsRmOptionsExternal>().apply {
+        recursive = options.recursive
+        force = options.force
+        maxRetries = options.maxRetries
+        retryDelay = options.retryDelayMs.toDouble()
+    }
 
 /**
  * 1:1 lazy wrapper over Node.js `node:fs` and `node:fs.promises`.
  */
 class NodeJsFsModule : KNodeFsModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:fs")
-    }
-
-    private val rawPromises: JsAny by lazy {
-        NodeJsModuleBridge.getProp(rawModule, "promises")
-            ?: NodeJsModuleBridge.requireBuiltin("node:fs/promises")
-    }
-
     override val constants: KNodeFsConstants
         get() = KNodeFsConstants
 
-    override fun readFile(path: String): KNodePromise<KNodeBuffer> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "readFile", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.toKNodeBufferAny(it) }
-    }
+    override fun readFile(path: String): KNodePromise<KNodeBuffer> =
+        jsPromiseToKNode(nodeFsPromisesRaw().readFile(path)) { jsViewToKBuffer(it!!) }
 
-    override fun readTextFile(path: String, encoding: KNodeBufferEncoding): KNodePromise<String> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "readFile", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.toKNodeBufferAny(it).toString(encoding) }
-    }
+    override fun readTextFile(path: String, encoding: KNodeBufferEncoding): KNodePromise<String> =
+        if (encoding == KNodeBufferEncoding.UTF8) {
+            jsPromiseToKNode(nodeFsPromisesRaw().readFile(path, "utf8")) { jsAsString(it) ?: "" }
+        } else {
+            jsPromiseToKNode(nodeFsPromisesRaw().readFile(path)) { jsViewToKBuffer(it!!).toString(encoding) }
+        }
 
-    override fun readFileSync(path: String): KNodeBuffer {
-        val raw = NodeJsModuleBridge.call1(rawModule, "readFileSync", NodeJsModuleBridge.fromString(path))
-        return NodeJsHelpers.toKNodeBufferAny(raw)
-    }
+    override fun readFileSync(path: String): KNodeBuffer =
+        mapNodeError { jsViewToKBuffer(nodeFsRaw().readFileSync(path)) }
 
     override fun readTextFileSync(path: String, encoding: KNodeBufferEncoding): String =
-        readFileSync(path).toString(encoding)
+        if (encoding == KNodeBufferEncoding.UTF8) {
+            mapNodeError { nodeFsRaw().readFileSync(path, "utf8") }
+        } else {
+            readFileSync(path).toString(encoding)
+        }
 
-    override fun writeFile(path: String, data: KNodeBuffer, mode: Int): KNodePromise<Unit> {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "mode", NodeJsModuleBridge.fromInt(mode))
-        val p = NodeJsModuleBridge.call3(
-            rawPromises,
-            "writeFile",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.toUint8Array(data),
-            opts
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun writeFile(path: String, data: KNodeBuffer, mode: Int): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().writeFile(path, kBufferToJsView(data), buildFsWriteOptions(mode))) { Unit }
 
     override fun writeTextFile(
         path: String,
         data: String,
         encoding: KNodeBufferEncoding,
         mode: Int
-    ): KNodePromise<Unit> = writeFile(path, KNodeBuffer.from(data, encoding), mode)
+    ): KNodePromise<Unit> = if (encoding == KNodeBufferEncoding.UTF8) {
+        jsPromiseToKNode(nodeFsPromisesRaw().writeFile(path, data, buildFsWriteOptions(mode))) { Unit }
+    } else {
+        writeFile(path, KNodeBuffer.from(data, encoding), mode)
+    }
 
     override fun writeFileSync(path: String, data: KNodeBuffer, mode: Int) {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "mode", NodeJsModuleBridge.fromInt(mode))
-        NodeJsModuleBridge.call3(
-            rawModule,
-            "writeFileSync",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.toUint8Array(data),
-            opts
-        )
+        mapNodeError { nodeFsRaw().writeFileSync(path, kBufferToJsView(data), buildFsWriteOptions(mode)) }
     }
 
     override fun writeTextFileSync(
@@ -96,341 +112,176 @@ class NodeJsFsModule : KNodeFsModule {
         encoding: KNodeBufferEncoding,
         mode: Int
     ) {
-        writeFileSync(path, KNodeBuffer.from(data, encoding), mode)
+        if (encoding == KNodeBufferEncoding.UTF8) {
+            mapNodeError { nodeFsRaw().writeFileSync(path, data, buildFsWriteOptions(mode)) }
+        } else {
+            writeFileSync(path, KNodeBuffer.from(data, encoding), mode)
+        }
     }
 
-    override fun appendFile(path: String, data: KNodeBuffer): KNodePromise<Unit> {
-        val p = NodeJsModuleBridge.call2(
-            rawPromises,
-            "appendFile",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.toUint8Array(data)
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun appendFile(path: String, data: KNodeBuffer): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().appendFile(path, kBufferToJsView(data))) { Unit }
 
     override fun appendFileSync(path: String, data: KNodeBuffer) {
-        NodeJsModuleBridge.call2(
-            rawModule,
-            "appendFileSync",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.toUint8Array(data)
-        )
+        mapNodeError { nodeFsRaw().appendFileSync(path, kBufferToJsView(data)) }
     }
 
     override fun existsSync(path: String): Boolean =
-        NodeJsModuleBridge.asBoolean(
-            NodeJsModuleBridge.call1(rawModule, "existsSync", NodeJsModuleBridge.fromString(path))
-        ) ?: false
+        nodeFsRaw().existsSync(path)
 
-    override fun access(path: String, mode: Int): KNodePromise<Unit> {
-        val p = NodeJsModuleBridge.call2(
-            rawPromises,
-            "access",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.fromInt(mode)
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun access(path: String, mode: Int): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().access(path, mode)) { Unit }
 
     override fun accessSync(path: String, mode: Int) {
-        NodeJsModuleBridge.call2(
-            rawModule,
-            "accessSync",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.fromInt(mode)
-        )
+        mapNodeError { nodeFsRaw().accessSync(path, mode) }
     }
 
-    override fun stat(path: String): KNodePromise<KNodeFsStats> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "stat", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.mapStats(it!!) }
-    }
+    override fun stat(path: String): KNodePromise<KNodeFsStats> =
+        jsPromiseToKNode(nodeFsPromisesRaw().stat(path)) { mapStatsFast(it!!) }
 
-    override fun statSync(path: String): KNodeFsStats {
-        val raw = NodeJsModuleBridge.call1(rawModule, "statSync", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsHelpers.mapStats(raw)
-    }
+    override fun statSync(path: String): KNodeFsStats =
+        fsStatSyncFast(nodeFsRaw(), path)
 
-    override fun lstat(path: String): KNodePromise<KNodeFsStats> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "lstat", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.mapStats(it!!) }
-    }
+    override fun lstat(path: String): KNodePromise<KNodeFsStats> =
+        jsPromiseToKNode(nodeFsPromisesRaw().lstat(path)) { mapStatsFast(it!!) }
 
-    override fun lstatSync(path: String): KNodeFsStats {
-        val raw = NodeJsModuleBridge.call1(rawModule, "lstatSync", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsHelpers.mapStats(raw)
-    }
+    override fun lstatSync(path: String): KNodeFsStats =
+        fsLstatSyncFast(nodeFsRaw(), path)
 
-    override fun mkdir(path: String, options: KNodeFsMkdirOptions): KNodePromise<String?> {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "recursive", NodeJsModuleBridge.fromBoolean(options.recursive))
-        NodeJsModuleBridge.setProp(opts, "mode", NodeJsModuleBridge.fromInt(options.mode))
-        val p = NodeJsModuleBridge.call2(rawPromises, "mkdir", NodeJsModuleBridge.fromString(path), opts)!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsModuleBridge.asString(it) }
-    }
+    override fun mkdir(path: String, options: KNodeFsMkdirOptions): KNodePromise<String?> =
+        jsPromiseToKNode(nodeFsPromisesRaw().mkdir(path, buildFsMkdirOptions(options))) { jsAsString(it) }
 
-    override fun mkdirSync(path: String, options: KNodeFsMkdirOptions): String? {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "recursive", NodeJsModuleBridge.fromBoolean(options.recursive))
-        NodeJsModuleBridge.setProp(opts, "mode", NodeJsModuleBridge.fromInt(options.mode))
-        val res = NodeJsModuleBridge.call2(rawModule, "mkdirSync", NodeJsModuleBridge.fromString(path), opts)
-        return NodeJsModuleBridge.asString(res)
-    }
+    override fun mkdirSync(path: String, options: KNodeFsMkdirOptions): String? =
+        mapNodeError { nodeFsRaw().mkdirSync(path, buildFsMkdirOptions(options)) }
 
-    override fun readdir(path: String, options: KNodeFsReaddirOptions): KNodePromise<List<String>> {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "recursive", NodeJsModuleBridge.fromBoolean(options.recursive))
-        NodeJsModuleBridge.setProp(opts, "encoding", NodeJsModuleBridge.fromString(options.encoding.canonicalName))
-        val p = NodeJsModuleBridge.call2(rawPromises, "readdir", NodeJsModuleBridge.fromString(path), opts)!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.toKotlinStringList(it) }
-    }
+    override fun readdir(path: String, options: KNodeFsReaddirOptions): KNodePromise<List<String>> =
+        jsPromiseToKNode(nodeFsPromisesRaw().readdir(path, buildFsReaddirOptions(options, withFileTypes = false))) {
+            NodeJsHelpers.toKotlinStringList(it)
+        }
 
-    override fun readdirSync(path: String, options: KNodeFsReaddirOptions): List<String> {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "recursive", NodeJsModuleBridge.fromBoolean(options.recursive))
-        NodeJsModuleBridge.setProp(opts, "encoding", NodeJsModuleBridge.fromString(options.encoding.canonicalName))
-        val res = NodeJsModuleBridge.call2(rawModule, "readdirSync", NodeJsModuleBridge.fromString(path), opts)
-        return NodeJsHelpers.toKotlinStringList(res)
-    }
+    override fun readdirSync(path: String, options: KNodeFsReaddirOptions): List<String> =
+        mapNodeError {
+            NodeJsHelpers.toKotlinStringList(
+                nodeFsRaw().readdirSync(path, buildFsReaddirOptions(options, withFileTypes = false))
+            )
+        }
 
-    override fun readdirWithFileTypes(path: String, options: KNodeFsReaddirOptions): KNodePromise<List<KNodeFsDirent>> {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "recursive", NodeJsModuleBridge.fromBoolean(options.recursive))
-        NodeJsModuleBridge.setProp(opts, "withFileTypes", NodeJsModuleBridge.fromBoolean(true))
-        val p = NodeJsModuleBridge.call2(rawPromises, "readdir", NodeJsModuleBridge.fromString(path), opts)!!
-        return NodeJsModuleBridge.promiseToKNode(p) { raw -> mapDirentArray(raw, path) }
-    }
+    override fun readdirWithFileTypes(path: String, options: KNodeFsReaddirOptions): KNodePromise<List<KNodeFsDirent>> =
+        jsPromiseToKNode(nodeFsPromisesRaw().readdir(path, buildFsReaddirOptions(options, withFileTypes = true))) {
+            mapDirentArray(it, path)
+        }
 
-    override fun readdirWithFileTypesSync(path: String, options: KNodeFsReaddirOptions): List<KNodeFsDirent> {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "recursive", NodeJsModuleBridge.fromBoolean(options.recursive))
-        NodeJsModuleBridge.setProp(opts, "withFileTypes", NodeJsModuleBridge.fromBoolean(true))
-        val raw = NodeJsModuleBridge.call2(rawModule, "readdirSync", NodeJsModuleBridge.fromString(path), opts)
-        return mapDirentArray(raw, path)
-    }
+    override fun readdirWithFileTypesSync(path: String, options: KNodeFsReaddirOptions): List<KNodeFsDirent> =
+        mapNodeError {
+            mapDirentArray(
+                nodeFsRaw().readdirSync(path, buildFsReaddirOptions(options, withFileTypes = true)),
+                path
+            )
+        }
 
-    override fun unlink(path: String): KNodePromise<Unit> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "unlink", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun unlink(path: String): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().unlink(path)) { Unit }
 
     override fun unlinkSync(path: String) {
-        NodeJsModuleBridge.call1(rawModule, "unlinkSync", NodeJsModuleBridge.fromString(path))
+        mapNodeError { nodeFsRaw().unlinkSync(path) }
     }
 
-    override fun rmdir(path: String): KNodePromise<Unit> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "rmdir", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun rmdir(path: String): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().rmdir(path)) { Unit }
 
     override fun rmdirSync(path: String) {
-        NodeJsModuleBridge.call1(rawModule, "rmdirSync", NodeJsModuleBridge.fromString(path))
+        mapNodeError { nodeFsRaw().rmdirSync(path) }
     }
 
-    override fun rm(path: String, options: KNodeFsRmOptions): KNodePromise<Unit> {
-        val opts = buildRmOptions(options)
-        val p = NodeJsModuleBridge.call2(rawPromises, "rm", NodeJsModuleBridge.fromString(path), opts)!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun rm(path: String, options: KNodeFsRmOptions): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().rm(path, buildFsRmOptions(options))) { Unit }
 
     override fun rmSync(path: String, options: KNodeFsRmOptions) {
-        val opts = buildRmOptions(options)
-        NodeJsModuleBridge.call2(rawModule, "rmSync", NodeJsModuleBridge.fromString(path), opts)
+        mapNodeError { nodeFsRaw().rmSync(path, buildFsRmOptions(options)) }
     }
 
-    override fun rename(oldPath: String, newPath: String): KNodePromise<Unit> {
-        val p = NodeJsModuleBridge.call2(
-            rawPromises,
-            "rename",
-            NodeJsModuleBridge.fromString(oldPath),
-            NodeJsModuleBridge.fromString(newPath)
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun rename(oldPath: String, newPath: String): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().rename(oldPath, newPath)) { Unit }
 
     override fun renameSync(oldPath: String, newPath: String) {
-        NodeJsModuleBridge.call2(
-            rawModule,
-            "renameSync",
-            NodeJsModuleBridge.fromString(oldPath),
-            NodeJsModuleBridge.fromString(newPath)
-        )
+        mapNodeError { nodeFsRaw().renameSync(oldPath, newPath) }
     }
 
-    override fun copyFile(src: String, dest: String, mode: Int): KNodePromise<Unit> {
-        val p = NodeJsModuleBridge.call3(
-            rawPromises,
-            "copyFile",
-            NodeJsModuleBridge.fromString(src),
-            NodeJsModuleBridge.fromString(dest),
-            NodeJsModuleBridge.fromInt(mode)
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun copyFile(src: String, dest: String, mode: Int): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().copyFile(src, dest, mode)) { Unit }
 
     override fun copyFileSync(src: String, dest: String, mode: Int) {
-        NodeJsModuleBridge.call3(
-            rawModule,
-            "copyFileSync",
-            NodeJsModuleBridge.fromString(src),
-            NodeJsModuleBridge.fromString(dest),
-            NodeJsModuleBridge.fromInt(mode)
-        )
+        mapNodeError { nodeFsRaw().copyFileSync(src, dest, mode) }
     }
 
     override fun symlink(target: String, path: String, type: String?): KNodePromise<Unit> {
         val p = if (type != null) {
-            NodeJsModuleBridge.call3(
-                rawPromises,
-                "symlink",
-                NodeJsModuleBridge.fromString(target),
-                NodeJsModuleBridge.fromString(path),
-                NodeJsModuleBridge.fromString(type)
-            )!!
+            nodeFsPromisesRaw().symlink(target, path, type)
         } else {
-            NodeJsModuleBridge.call2(
-                rawPromises,
-                "symlink",
-                NodeJsModuleBridge.fromString(target),
-                NodeJsModuleBridge.fromString(path)
-            )!!
+            nodeFsPromisesRaw().symlink(target, path)
         }
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
+        return jsPromiseToKNode(p) { Unit }
     }
 
     override fun symlinkSync(target: String, path: String, type: String?) {
-        if (type != null) {
-            NodeJsModuleBridge.call3(
-                rawModule,
-                "symlinkSync",
-                NodeJsModuleBridge.fromString(target),
-                NodeJsModuleBridge.fromString(path),
-                NodeJsModuleBridge.fromString(type)
-            )
-        } else {
-            NodeJsModuleBridge.call2(
-                rawModule,
-                "symlinkSync",
-                NodeJsModuleBridge.fromString(target),
-                NodeJsModuleBridge.fromString(path)
-            )
+        mapNodeError {
+            if (type != null) {
+                nodeFsRaw().symlinkSync(target, path, type)
+            } else {
+                nodeFsRaw().symlinkSync(target, path)
+            }
         }
     }
 
-    override fun readlink(path: String): KNodePromise<String> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "readlink", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsModuleBridge.asString(it) ?: "" }
-    }
+    override fun readlink(path: String): KNodePromise<String> =
+        jsPromiseToKNode(nodeFsPromisesRaw().readlink(path)) { jsAsString(it) ?: "" }
 
     override fun readlinkSync(path: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "readlinkSync", NodeJsModuleBridge.fromString(path))
-        ) ?: ""
+        mapNodeError { nodeFsRaw().readlinkSync(path) }
 
-    override fun realpath(path: String): KNodePromise<String> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "realpath", NodeJsModuleBridge.fromString(path))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsModuleBridge.asString(it) ?: "" }
-    }
+    override fun realpath(path: String): KNodePromise<String> =
+        jsPromiseToKNode(nodeFsPromisesRaw().realpath(path)) { jsAsString(it) ?: "" }
 
     override fun realpathSync(path: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "realpathSync", NodeJsModuleBridge.fromString(path))
-        ) ?: ""
+        mapNodeError { nodeFsRaw().realpathSync(path) }
 
-    override fun chmod(path: String, mode: Int): KNodePromise<Unit> {
-        val p = NodeJsModuleBridge.call2(
-            rawPromises,
-            "chmod",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.fromInt(mode)
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun chmod(path: String, mode: Int): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().chmod(path, mode)) { Unit }
 
     override fun chmodSync(path: String, mode: Int) {
-        NodeJsModuleBridge.call2(
-            rawModule,
-            "chmodSync",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.fromInt(mode)
-        )
+        mapNodeError { nodeFsRaw().chmodSync(path, mode) }
     }
 
-    override fun chown(path: String, uid: Int, gid: Int): KNodePromise<Unit> {
-        val p = NodeJsModuleBridge.call3(
-            rawPromises,
-            "chown",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.fromInt(uid),
-            NodeJsModuleBridge.fromInt(gid)
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun chown(path: String, uid: Int, gid: Int): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().chown(path, uid, gid)) { Unit }
 
     override fun chownSync(path: String, uid: Int, gid: Int) {
-        NodeJsModuleBridge.call3(
-            rawModule,
-            "chownSync",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.fromInt(uid),
-            NodeJsModuleBridge.fromInt(gid)
-        )
+        mapNodeError { nodeFsRaw().chownSync(path, uid, gid) }
     }
 
-    override fun truncate(path: String, length: Long): KNodePromise<Unit> {
-        val p = NodeJsModuleBridge.call2(
-            rawPromises,
-            "truncate",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.fromDouble(length.toDouble())
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-    }
+    override fun truncate(path: String, length: Long): KNodePromise<Unit> =
+        jsPromiseToKNode(nodeFsPromisesRaw().truncate(path, length.toDouble())) { Unit }
 
     override fun truncateSync(path: String, length: Long) {
-        NodeJsModuleBridge.call2(
-            rawModule,
-            "truncateSync",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.fromDouble(length.toDouble())
-        )
+        mapNodeError { nodeFsRaw().truncateSync(path, length.toDouble()) }
     }
 
-    override fun mkdtemp(prefix: String): KNodePromise<String> {
-        val p = NodeJsModuleBridge.call1(rawPromises, "mkdtemp", NodeJsModuleBridge.fromString(prefix))!!
-        return NodeJsModuleBridge.promiseToKNode(p) { NodeJsModuleBridge.asString(it) ?: "" }
-    }
+    override fun mkdtemp(prefix: String): KNodePromise<String> =
+        jsPromiseToKNode(nodeFsPromisesRaw().mkdtemp(prefix)) { jsAsString(it) ?: "" }
 
     override fun mkdtempSync(prefix: String): String =
-        NodeJsModuleBridge.asString(
-            NodeJsModuleBridge.call1(rawModule, "mkdtempSync", NodeJsModuleBridge.fromString(prefix))
-        ) ?: ""
+        mapNodeError { nodeFsRaw().mkdtempSync(prefix) }
 
-    override fun open(path: String, flags: String, mode: Int): KNodePromise<KNodeFsFileHandle> {
-        val p = NodeJsModuleBridge.call3(
-            rawPromises,
-            "open",
-            NodeJsModuleBridge.fromString(path),
-            NodeJsModuleBridge.fromString(flags),
-            NodeJsModuleBridge.fromInt(mode)
-        )!!
-        return NodeJsModuleBridge.promiseToKNode(p) { handle -> NativeFileHandle(handle!!) }
-    }
+    override fun open(path: String, flags: String, mode: Int): KNodePromise<KNodeFsFileHandle> =
+        jsPromiseToKNode(nodeFsPromisesRaw().open(path, flags, mode)) { handle ->
+            NativeFileHandle(castJsAny(handle!!))
+        }
 
     override fun openSync(path: String, flags: String, mode: Int): Int =
-        NodeJsModuleBridge.asInt(
-            NodeJsModuleBridge.call3(
-                rawModule,
-                "openSync",
-                NodeJsModuleBridge.fromString(path),
-                NodeJsModuleBridge.fromString(flags),
-                NodeJsModuleBridge.fromInt(mode)
-            )
-        ) ?: -1
+        mapNodeError { nodeFsRaw().openSync(path, flags, mode) }
 
     override fun closeSync(fd: Int) {
-        NodeJsModuleBridge.call1(rawModule, "closeSync", NodeJsModuleBridge.fromInt(fd))
+        mapNodeError { nodeFsRaw().closeSync(fd) }
     }
 
     override fun readSync(
@@ -440,21 +291,15 @@ class NodeJsFsModule : KNodeFsModule {
         length: Int,
         position: Long?
     ): Int {
-        val u8 = NodeJsModuleBridge.bytesToUint8Array(ByteArray(length), 0, length)
-        val n = NodeJsModuleBridge.asInt(
-            NodeJsModuleBridge.call5(
-                rawModule,
-                "readSync",
-                NodeJsModuleBridge.fromInt(fd),
-                u8,
-                NodeJsModuleBridge.fromInt(0),
-                NodeJsModuleBridge.fromInt(length),
-                position?.let { NodeJsModuleBridge.fromDouble(it.toDouble()) }
-            )
-        ) ?: 0
-        if (n > 0) {
-            NodeJsModuleBridge.copyUint8ArrayInto(u8, buffer, offset)
+        val view = allocReadTargetView(buffer, offset, length)
+        val n = mapNodeError {
+            if (position != null) {
+                nodeFsRaw().readSync(fd, view, 0, length, position.toDouble())
+            } else {
+                nodeFsRaw().readSync(fd, view, 0, length)
+            }
         }
+        commitReadTargetView(view, n, buffer, offset)
         return n
     }
 
@@ -466,41 +311,35 @@ class NodeJsFsModule : KNodeFsModule {
         position: Long?
     ): Int {
         val slice = buffer.subarray(offset, offset + length)
-        val u8 = NodeJsModuleBridge.toUint8Array(slice)
-        return NodeJsModuleBridge.asInt(
-            NodeJsModuleBridge.call5(
-                rawModule,
-                "writeSync",
-                NodeJsModuleBridge.fromInt(fd),
-                u8,
-                NodeJsModuleBridge.fromInt(0),
-                NodeJsModuleBridge.fromInt(slice.length),
-                position?.let { NodeJsModuleBridge.fromDouble(it.toDouble()) }
-            )
-        ) ?: 0
+        val view = kBufferToJsView(slice)
+        return mapNodeError {
+            if (position != null) {
+                nodeFsRaw().writeSync(fd, view, 0, slice.length, position.toDouble())
+            } else {
+                nodeFsRaw().writeSync(fd, view, 0, slice.length)
+            }
+        }
     }
 
     override fun createReadStream(path: String, options: KNodeFsReadStreamOptions): KNodeReadable {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "flags", NodeJsModuleBridge.fromString(options.flags))
-        NodeJsModuleBridge.setProp(opts, "mode", NodeJsModuleBridge.fromInt(options.mode))
-        NodeJsModuleBridge.setProp(opts, "autoClose", NodeJsModuleBridge.fromBoolean(options.autoClose))
-        NodeJsModuleBridge.setProp(opts, "start", NodeJsModuleBridge.fromDouble(options.start.toDouble()))
-        options.end?.let { NodeJsModuleBridge.setProp(opts, "end", NodeJsModuleBridge.fromDouble(it.toDouble())) }
-        NodeJsModuleBridge.setProp(opts, "highWaterMark", NodeJsModuleBridge.fromInt(options.highWaterMark))
-        val stream = NodeJsModuleBridge.call2(rawModule, "createReadStream", NodeJsModuleBridge.fromString(path), opts)!!
-        return NodeJsReadableAdapter(stream)
+        val opts = newJsObjectAs<NodeFsReadStreamOptionsExternal>()
+        opts.flags = options.flags
+        opts.mode = options.mode
+        opts.autoClose = options.autoClose
+        opts.start = options.start.toDouble()
+        options.end?.let { opts.end = it.toDouble() }
+        opts.highWaterMark = options.highWaterMark
+        return NodeJsReadableAdapter(mapNodeError { nodeFsRaw().createReadStream(path, opts) })
     }
 
     override fun createWriteStream(path: String, options: KNodeFsWriteStreamOptions): KNodeWritable {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "flags", NodeJsModuleBridge.fromString(options.flags))
-        NodeJsModuleBridge.setProp(opts, "mode", NodeJsModuleBridge.fromInt(options.mode))
-        NodeJsModuleBridge.setProp(opts, "autoClose", NodeJsModuleBridge.fromBoolean(options.autoClose))
-        options.start?.let { NodeJsModuleBridge.setProp(opts, "start", NodeJsModuleBridge.fromDouble(it.toDouble())) }
-        NodeJsModuleBridge.setProp(opts, "highWaterMark", NodeJsModuleBridge.fromInt(options.highWaterMark))
-        val stream = NodeJsModuleBridge.call2(rawModule, "createWriteStream", NodeJsModuleBridge.fromString(path), opts)!!
-        return NodeJsWritableAdapter(stream)
+        val opts = newJsObjectAs<NodeFsWriteStreamOptionsExternal>()
+        opts.flags = options.flags
+        opts.mode = options.mode
+        opts.autoClose = options.autoClose
+        options.start?.let { opts.start = it.toDouble() }
+        opts.highWaterMark = options.highWaterMark
+        return NodeJsWritableAdapter(mapNodeError { nodeFsRaw().createWriteStream(path, opts) })
     }
 
     override fun watch(
@@ -508,97 +347,76 @@ class NodeJsFsModule : KNodeFsModule {
         options: KNodeFsWatchOptions,
         listener: ((KNodeFsWatchEvent) -> Unit)?
     ): KNodeFsWatcher {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "persistent", NodeJsModuleBridge.fromBoolean(options.persistent))
-        NodeJsModuleBridge.setProp(opts, "recursive", NodeJsModuleBridge.fromBoolean(options.recursive))
-        NodeJsModuleBridge.setProp(opts, "encoding", NodeJsModuleBridge.fromString(options.encoding.canonicalName))
+        val opts = newJsObjectAs<NodeFsWatchOptionsExternal>()
+        opts.persistent = options.persistent
+        opts.recursive = options.recursive
+        opts.encoding = options.encoding.canonicalName
         val (jsSig, sigDisp) = NodeJsHelpers.attachAbortSignal(options.signal) {}
-        if (jsSig != null) {
-            NodeJsModuleBridge.setProp(opts, "signal", jsSig)
-        }
-        val rawWatcher = if (listener != null) {
-            val jsListener = NodeJsModuleBridge.fn2 { eventType, fname ->
-                listener(
-                    KNodeFsWatchEvent(
-                        eventType = NodeJsModuleBridge.asString(eventType) ?: "change",
-                        filename = NodeJsModuleBridge.asString(fname)
+        if (jsSig != null) opts.signal = jsSig
+        val rawWatcher = mapNodeError {
+            if (listener != null) {
+                val jsListener = jsFn2 { eventType, fname ->
+                    listener(
+                        KNodeFsWatchEvent(
+                            eventType = jsAsString(eventType) ?: "change",
+                            filename = jsAsString(fname)
+                        )
                     )
-                )
+                }
+                nodeFsRaw().watch(filename, opts, jsListener)
+            } else {
+                nodeFsRaw().watch(filename, opts)
             }
-            NodeJsModuleBridge.call3(rawModule, "watch", NodeJsModuleBridge.fromString(filename), opts, jsListener)!!
-        } else {
-            NodeJsModuleBridge.call2(rawModule, "watch", NodeJsModuleBridge.fromString(filename), opts)!!
         }
         return NativeFsWatcher(rawWatcher, sigDisp)
     }
 
-    private fun buildRmOptions(options: KNodeFsRmOptions): JsAny {
-        val opts = NodeJsModuleBridge.newObject()
-        NodeJsModuleBridge.setProp(opts, "recursive", NodeJsModuleBridge.fromBoolean(options.recursive))
-        NodeJsModuleBridge.setProp(opts, "force", NodeJsModuleBridge.fromBoolean(options.force))
-        NodeJsModuleBridge.setProp(opts, "maxRetries", NodeJsModuleBridge.fromInt(options.maxRetries))
-        NodeJsModuleBridge.setProp(opts, "retryDelay", NodeJsModuleBridge.fromDouble(options.retryDelayMs.toDouble()))
-        return opts
-    }
-
-    private fun mapDirentArray(raw: JsAny?, fallbackParent: String): List<KNodeFsDirent> {
-        if (raw == null || NodeJsModuleBridge.isNullOrUndefined(raw)) return emptyList()
-        val len = NodeJsModuleBridge.arrayLength(raw)
+    private fun mapDirentArray(raw: kotlin.js.JsAny?, fallbackParent: String): List<KNodeFsDirent> {
+        if (raw == null || jsIsNullOrUndefined(raw)) return emptyList()
+        val len = jsArrayLength(raw)
         return List(len) { i ->
-            val item = NodeJsModuleBridge.arrayGet(raw, i)!!
-            NodeJsHelpers.mapDirent(item, fallbackParent)
+            NodeJsHelpers.mapDirent(castJsAny(jsArrayGet(raw, i)!!), fallbackParent)
         }
     }
 
     private class NativeFileHandle(
-        private val handle: JsAny
+        private val handle: NodeFsFileHandleExternal
     ) : KNodeFsFileHandle {
         private var disposedFlag = false
 
         override val fd: Int
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(handle, "fd")) ?: -1
+            get() = handle.fd
 
         override val isDisposed: Boolean
             get() = disposedFlag
 
         override fun read(buffer: KNodeBuffer, offset: Int, length: Int, position: Long?): KNodePromise<Int> {
-            val temp = ByteArray(length)
-            val u8 = NodeJsModuleBridge.bytesToUint8Array(temp, 0, length)
-            val p = NodeJsModuleBridge.call4(
-                handle,
-                "read",
-                u8,
-                NodeJsModuleBridge.fromInt(0),
-                NodeJsModuleBridge.fromInt(length),
-                position?.let { NodeJsModuleBridge.fromDouble(it.toDouble()) }
-            )!!
-            return NodeJsModuleBridge.promiseToKNode(p) { res ->
-                val bytesRead = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(res!!, "bytesRead")) ?: 0
-                if (bytesRead > 0) {
-                    NodeJsModuleBridge.copyUint8ArrayInto(u8, buffer, offset)
-                }
+            val view = allocReadTargetView(buffer, offset, length)
+            val p = if (position != null) {
+                handle.read(view, 0, length, position.toDouble())
+            } else {
+                handle.read(view, 0, length)
+            }
+            return jsPromiseToKNode(p) { res ->
+                val bytesRead = castJsAny<NodeFsReadResultExternal>(res!!).bytesRead
+                commitReadTargetView(view, bytesRead, buffer, offset)
                 bytesRead
             }
         }
 
-        override fun readFile(): KNodePromise<KNodeBuffer> {
-            val p = NodeJsModuleBridge.call0(handle, "readFile")!!
-            return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.toKNodeBufferAny(it) }
-        }
+        override fun readFile(): KNodePromise<KNodeBuffer> =
+            jsPromiseToKNode(handle.readFile()) { jsViewToKBuffer(it!!) }
 
         override fun write(buffer: KNodeBuffer, offset: Int, length: Int, position: Long?): KNodePromise<Int> {
             val slice = buffer.subarray(offset, offset + length)
-            val u8 = NodeJsModuleBridge.toUint8Array(slice)
-            val p = NodeJsModuleBridge.call4(
-                handle,
-                "write",
-                u8,
-                NodeJsModuleBridge.fromInt(0),
-                NodeJsModuleBridge.fromInt(slice.length),
-                position?.let { NodeJsModuleBridge.fromDouble(it.toDouble()) }
-            )!!
-            return NodeJsModuleBridge.promiseToKNode(p) { res ->
-                NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(res!!, "bytesWritten")) ?: 0
+            val view = kBufferToJsView(slice)
+            val p = if (position != null) {
+                handle.write(view, 0, slice.length, position.toDouble())
+            } else {
+                handle.write(view, 0, slice.length)
+            }
+            return jsPromiseToKNode(p) { res ->
+                castJsAny<NodeFsWriteResultExternal>(res!!).bytesWritten
             }
         }
 
@@ -611,42 +429,33 @@ class NodeJsFsModule : KNodeFsModule {
             return write(buf, 0, buf.length, position)
         }
 
-        override fun stat(): KNodePromise<KNodeFsStats> {
-            val p = NodeJsModuleBridge.call0(handle, "stat")!!
-            return NodeJsModuleBridge.promiseToKNode(p) { NodeJsHelpers.mapStats(it!!) }
-        }
+        override fun stat(): KNodePromise<KNodeFsStats> =
+            jsPromiseToKNode(handle.stat()) { mapStatsFast(it!!) }
 
-        override fun truncate(length: Long): KNodePromise<Unit> {
-            val p = NodeJsModuleBridge.call1(handle, "truncate", NodeJsModuleBridge.fromDouble(length.toDouble()))!!
-            return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-        }
+        override fun truncate(length: Long): KNodePromise<Unit> =
+            jsPromiseToKNode(handle.truncate(length.toDouble())) { Unit }
 
-        override fun sync(): KNodePromise<Unit> {
-            val p = NodeJsModuleBridge.call0(handle, "sync")!!
-            return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-        }
+        override fun sync(): KNodePromise<Unit> =
+            jsPromiseToKNode(handle.sync()) { Unit }
 
-        override fun datasync(): KNodePromise<Unit> {
-            val p = NodeJsModuleBridge.call0(handle, "datasync")!!
-            return NodeJsModuleBridge.promiseToKNode(p) { Unit }
-        }
+        override fun datasync(): KNodePromise<Unit> =
+            jsPromiseToKNode(handle.datasync()) { Unit }
 
         override fun close(): KNodePromise<Unit> {
             disposedFlag = true
-            val p = NodeJsModuleBridge.call0(handle, "close")!!
-            return NodeJsModuleBridge.promiseToKNode(p) { Unit }
+            return jsPromiseToKNode(handle.close()) { Unit }
         }
 
         override fun dispose() {
             if (!disposedFlag) {
                 disposedFlag = true
-                NodeJsModuleBridge.call0(handle, "close")
+                handle.close()
             }
         }
     }
 
     private class NativeFsWatcher(
-        private val rawWatcher: JsAny,
+        private val rawWatcher: NodeFsWatcherExternal,
         private val signalDisposable: KNodeDisposable?
     ) : KNodeFsWatcher {
         private var disposedFlag = false
@@ -654,35 +463,37 @@ class NodeJsFsModule : KNodeFsModule {
         override val isDisposed: Boolean
             get() = disposedFlag
 
-        override fun onChange(listener: (KNodeFsWatchEvent) -> Unit): KNodeDisposable {
-            val jsFn = NodeJsModuleBridge.fn2 { eventType, fname ->
-                listener(
-                    KNodeFsWatchEvent(
-                        eventType = NodeJsModuleBridge.asString(eventType) ?: "change",
-                        filename = NodeJsModuleBridge.asString(fname)
+        override fun onChange(listener: (KNodeFsWatchEvent) -> Unit): KNodeDisposable =
+            NodeJsHelpers.emitterListenerDisposable(
+                rawWatcher,
+                "change",
+                jsFn2 { eventType, fname ->
+                    listener(
+                        KNodeFsWatchEvent(
+                            eventType = jsAsString(eventType) ?: "change",
+                            filename = jsAsString(fname)
+                        )
                     )
-                )
-            }
-            return NodeJsHelpers.emitterListenerDisposable(rawWatcher, "change", jsFn)
-        }
+                }
+            )
 
         override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
             NodeJsHelpers.emitterListenerDisposable(
                 rawWatcher,
                 "error",
-                NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
+                jsFn1 { err -> listener(mapJsFailure(err)) }
             )
 
         override fun onClose(listener: () -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(rawWatcher, "close", NodeJsModuleBridge.fn0(listener))
+            NodeJsHelpers.emitterListenerDisposable(rawWatcher, "close", jsFn0(listener))
 
         override fun ref(): KNodeFsWatcher {
-            NodeJsModuleBridge.call0(rawWatcher, "ref")
+            rawWatcher.ref()
             return this
         }
 
         override fun unref(): KNodeFsWatcher {
-            NodeJsModuleBridge.call0(rawWatcher, "unref")
+            rawWatcher.unref()
             return this
         }
 
@@ -690,7 +501,7 @@ class NodeJsFsModule : KNodeFsModule {
             if (!disposedFlag) {
                 disposedFlag = true
                 signalDisposable?.dispose()
-                NodeJsModuleBridge.call0(rawWatcher, "close")
+                rawWatcher.close()
             }
         }
 

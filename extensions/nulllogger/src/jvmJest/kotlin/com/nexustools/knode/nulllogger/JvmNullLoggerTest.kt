@@ -1,7 +1,10 @@
 package com.nexustools.knode.nulllogger
 
 import com.nexustools.knode.jest.dsl.JestSuite
+import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 import java.util.ResourceBundle
 
 @JestSuite("JvmNullLogger")
@@ -52,5 +55,32 @@ val jvmNullLoggerSuite = jestSuite("JvmNullLogger") {
         expect(captured[0].third).toBe("g")
         expect(captured.last().first).toBe("NullLogger")
         expect(NullLoggerBackendSelector.registeredIds()).toContain(JvmSystemLoggerBackend.ID)
+    }
+
+    it("exercises PlatformNullLoggerBackends defaultBackend and stdout/stderr fallbacks") {
+        val defaultColored = PlatformNullLoggerBackends.defaultBackend(
+            noColor = false,
+            format = NullLoggerFormat(NullLoggerFormat.TagMode.NO_TIMESTAMP)
+        )
+        val defaultPlain = PlatformNullLoggerBackends.defaultBackend(
+            noColor = true,
+            format = NullLoggerFormat(NullLoggerFormat.TagMode.NO_TIMESTAMP)
+        )
+        expect(defaultColored.id.isNotBlank()).toBe(true)
+        expect(defaultPlain.id.isNotBlank()).toBe(true)
+
+        val origOut = System.out
+        val origErr = System.err
+        val outBuf = ByteArrayOutputStream()
+        val errBuf = ByteArrayOutputStream()
+        try {
+            System.setOut(PrintStream(outBuf, true))
+            System.setErr(PrintStream(errBuf, true))
+            PlatformNullLoggerBackends.writeStdout("")
+            PlatformNullLoggerBackends.writeStderr("")
+        } finally {
+            System.setOut(origOut)
+            System.setErr(origErr)
+        }
     }
 }

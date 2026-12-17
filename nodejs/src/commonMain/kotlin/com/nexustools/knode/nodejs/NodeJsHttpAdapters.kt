@@ -13,152 +13,139 @@ import com.nexustools.knode.model.KNodeNetListenOptions
 import com.nexustools.knode.model.KNodeSocketAddress
 import com.nexustools.knode.promise.KNodePromise
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 internal class NodeJsHttpIncomingMessageAdapter(
-    raw: JsAny
-) : NodeJsReadableAdapter(raw), KNodeHttpIncomingMessage {
+    override val rawStream: NodeHttpIncomingMessageExternal
+) : NodeJsReadableAdapter(rawStream), KNodeHttpIncomingMessage {
     override val httpVersion: String
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(rawStream, "httpVersion")) ?: "1.1"
+        get() = rawStream.httpVersion ?: "1.1"
 
     override val headers: Map<String, String>
-        get() = NodeJsHelpers.toKotlinStringMap(NodeJsModuleBridge.getProp(rawStream, "headers"))
+        get() = NodeJsHelpers.toKotlinStringMap(rawStream.headers)
 
     override val rawHeaders: List<String>
-        get() = NodeJsHelpers.toKotlinStringList(NodeJsModuleBridge.getProp(rawStream, "rawHeaders"))
+        get() = NodeJsHelpers.toKotlinStringList(rawStream.rawHeaders)
 
     override val method: String?
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(rawStream, "method"))
+        get() = rawStream.method
 
     override val url: String?
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(rawStream, "url"))
+        get() = rawStream.url
 
     override val statusCode: Int?
-        get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(rawStream, "statusCode"))
+        get() = jsAsInt(rawStream.statusCode)
 
     override val statusMessage: String?
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(rawStream, "statusMessage"))
+        get() = rawStream.statusMessage
 
     override val complete: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "complete")) ?: false
+        get() = rawStream.complete
 }
 
 internal class NodeJsHttpServerResponseAdapter(
-    raw: JsAny
-) : NodeJsWritableAdapter(raw), KNodeHttpServerResponse {
+    override val rawStream: NodeHttpServerResponseExternal
+) : NodeJsWritableAdapter(rawStream), KNodeHttpServerResponse {
     override var statusCode: Int
-        get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(rawStream, "statusCode")) ?: 200
-        set(value) { NodeJsModuleBridge.setProp(rawStream, "statusCode", NodeJsModuleBridge.fromInt(value)) }
+        get() = rawStream.statusCode
+        set(value) { rawStream.statusCode = value }
 
     override var statusMessage: String
-        get() = NodeJsModuleBridge.asString(NodeJsModuleBridge.getProp(rawStream, "statusMessage")) ?: ""
-        set(value) { NodeJsModuleBridge.setProp(rawStream, "statusMessage", NodeJsModuleBridge.fromString(value)) }
+        get() = rawStream.statusMessage
+        set(value) { rawStream.statusMessage = value }
 
     override val headersSent: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawStream, "headersSent")) ?: false
+        get() = rawStream.headersSent
 
     override fun setHeader(name: String, value: String) {
-        NodeJsModuleBridge.call2(rawStream, "setHeader", NodeJsModuleBridge.fromString(name), NodeJsModuleBridge.fromString(value))
+        mapNodeError { rawStream.setHeader(name, value) }
     }
 
     override fun getHeader(name: String): String? =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call1(rawStream, "getHeader", NodeJsModuleBridge.fromString(name)))
+        jsAsString(rawStream.getHeader(name))
 
     override fun removeHeader(name: String) {
-        NodeJsModuleBridge.call1(rawStream, "removeHeader", NodeJsModuleBridge.fromString(name))
+        rawStream.removeHeader(name)
     }
 
     override fun writeHead(statusCode: Int, statusMessage: String?, headers: Map<String, String>) {
         val jsHeaders = NodeJsHelpers.toJsStringMap(headers)
-        if (statusMessage != null) {
-            NodeJsModuleBridge.call3(
-                rawStream,
-                "writeHead",
-                NodeJsModuleBridge.fromInt(statusCode),
-                NodeJsModuleBridge.fromString(statusMessage),
-                jsHeaders
-            )
-        } else {
-            NodeJsModuleBridge.call2(
-                rawStream,
-                "writeHead",
-                NodeJsModuleBridge.fromInt(statusCode),
-                jsHeaders
-            )
+        mapNodeError {
+            if (statusMessage != null) {
+                rawStream.writeHead(statusCode, statusMessage, jsHeaders)
+            } else {
+                rawStream.writeHead(statusCode, jsHeaders)
+            }
         }
     }
 }
 
 internal class NodeJsHttpClientRequestAdapter(
-    raw: JsAny
-) : NodeJsWritableAdapter(raw), KNodeHttpClientRequest {
+    override val rawStream: NodeHttpClientRequestExternal
+) : NodeJsWritableAdapter(rawStream), KNodeHttpClientRequest {
     override fun setHeader(name: String, value: String) {
-        NodeJsModuleBridge.call2(rawStream, "setHeader", NodeJsModuleBridge.fromString(name), NodeJsModuleBridge.fromString(value))
+        mapNodeError { rawStream.setHeader(name, value) }
     }
 
     override fun getHeader(name: String): String? =
-        NodeJsModuleBridge.asString(NodeJsModuleBridge.call1(rawStream, "getHeader", NodeJsModuleBridge.fromString(name)))
+        jsAsString(rawStream.getHeader(name))
 
     override fun removeHeader(name: String) {
-        NodeJsModuleBridge.call1(rawStream, "removeHeader", NodeJsModuleBridge.fromString(name))
+        rawStream.removeHeader(name)
     }
 
     override fun setTimeout(timeoutMs: Long, callback: (() -> Unit)?) {
         if (callback != null) {
-            NodeJsModuleBridge.call2(
-                rawStream,
-                "setTimeout",
-                NodeJsModuleBridge.fromDouble(timeoutMs.toDouble()),
-                NodeJsModuleBridge.fn0(callback)
-            )
+            rawStream.setTimeout(timeoutMs.toDouble(), jsFn0(callback))
         } else {
-            NodeJsModuleBridge.call1(rawStream, "setTimeout", NodeJsModuleBridge.fromDouble(timeoutMs.toDouble()))
+            rawStream.setTimeout(timeoutMs.toDouble())
         }
     }
 
     override fun abort() {
-        NodeJsModuleBridge.call0(rawStream, "destroy")
+        rawStream.destroy()
     }
 
     override fun onResponse(listener: (KNodeHttpIncomingMessage) -> Unit): KNodeDisposable =
         NodeJsHelpers.emitterListenerDisposable(
             rawStream,
             "response",
-            NodeJsModuleBridge.fn1 { msg -> listener(NodeJsHttpIncomingMessageAdapter(msg!!)) }
+            jsFn1 { msg -> listener(NodeJsHttpIncomingMessageAdapter(castJsAny(msg!!))) }
         )
 
     override fun onTimeout(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(rawStream, "timeout", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(rawStream, "timeout", jsFn0(listener))
 }
 
 internal class NodeJsHttpServerAdapter(
-    private val rawServer: JsAny
+    private val rawServer: NodeHttpServerExternal
 ) : KNodeHttpServer {
     private var disposedFlag = false
 
     override val listening: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawServer, "listening")) ?: false
+        get() = rawServer.listening
 
     override val isDisposed: Boolean
         get() = disposedFlag
 
     override fun listen(options: KNodeNetListenOptions, listeningListener: (() -> Unit)?): KNodeHttpServer {
-        val opts = NodeJsModuleBridge.newObject()
+        val opts = newJsObjectAs<NodeNetListenOptionsExternal>()
         if (options.path != null) {
-            NodeJsModuleBridge.setProp(opts, "path", NodeJsModuleBridge.fromString(options.path!!))
+            opts.path = options.path!!
         } else {
-            NodeJsModuleBridge.setProp(opts, "port", NodeJsModuleBridge.fromInt(options.port))
-            options.host?.let { NodeJsModuleBridge.setProp(opts, "host", NodeJsModuleBridge.fromString(it)) }
+            opts.port = options.port
+            options.host?.let { opts.host = it }
         }
-        NodeJsModuleBridge.setProp(opts, "backlog", NodeJsModuleBridge.fromInt(options.backlog))
-        NodeJsModuleBridge.setProp(opts, "exclusive", NodeJsModuleBridge.fromBoolean(options.exclusive))
-        NodeJsModuleBridge.setProp(opts, "ipv6Only", NodeJsModuleBridge.fromBoolean(options.ipv6Only))
+        opts.backlog = options.backlog
+        opts.exclusive = options.exclusive
+        opts.ipv6Only = options.ipv6Only
         val (jsSig, _) = NodeJsHelpers.attachAbortSignal(options.signal) {}
-        if (jsSig != null) NodeJsModuleBridge.setProp(opts, "signal", jsSig)
-        if (listeningListener != null) {
-            NodeJsModuleBridge.call2(rawServer, "listen", opts, NodeJsModuleBridge.fn0(listeningListener))
-        } else {
-            NodeJsModuleBridge.call1(rawServer, "listen", opts)
+        if (jsSig != null) opts.signal = jsSig
+        mapNodeError {
+            if (listeningListener != null) {
+                rawServer.listen(opts, jsFn0(listeningListener))
+            } else {
+                rawServer.listen(opts)
+            }
         }
         return this
     }
@@ -168,67 +155,71 @@ internal class NodeJsHttpServerAdapter(
 
     override fun close(): KNodePromise<Unit> {
         disposedFlag = true
-        return NodeJsModuleBridge.callbackPromise(
-            invoke = { cb -> NodeJsModuleBridge.call1(rawServer, "close", cb) },
+        if (!rawServer.listening) return KNodePromise.resolve(Unit)
+        return jsCallbackPromise(
+            invoke = { cb -> rawServer.close(cb) },
             mapper = { Unit }
         )
     }
 
     override fun address(): KNodeSocketAddress? =
-        NodeJsHelpers.mapSocketAddress(NodeJsModuleBridge.call0(rawServer, "address"))
+        NodeJsHelpers.mapSocketAddress(rawServer.address())
 
     override fun onRequest(listener: (KNodeHttpIncomingMessage, KNodeHttpServerResponse) -> Unit): KNodeDisposable =
         NodeJsHelpers.emitterListenerDisposable(
             rawServer,
             "request",
-            NodeJsModuleBridge.fn2 { req, res ->
-                listener(NodeJsHttpIncomingMessageAdapter(req!!), NodeJsHttpServerResponseAdapter(res!!))
+            jsFn2 { req, res ->
+                listener(
+                    NodeJsHttpIncomingMessageAdapter(castJsAny(req!!)),
+                    NodeJsHttpServerResponseAdapter(castJsAny(res!!))
+                )
             }
         )
 
     override fun onListening(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(rawServer, "listening", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(rawServer, "listening", jsFn0(listener))
 
     override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
         NodeJsHelpers.emitterListenerDisposable(
             rawServer,
             "error",
-            NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
+            jsFn1 { err -> listener(mapJsFailure(err)) }
         )
 
     override fun onClose(listener: () -> Unit): KNodeDisposable =
-        NodeJsHelpers.emitterListenerDisposable(rawServer, "close", NodeJsModuleBridge.fn0(listener))
+        NodeJsHelpers.emitterListenerDisposable(rawServer, "close", jsFn0(listener))
 
     override fun dispose() {
         if (!disposedFlag) {
             disposedFlag = true
-            NodeJsModuleBridge.call0(rawServer, "close")
+            rawServer.close()
         }
     }
 
     companion object {
-        fun buildHttpServerOptions(options: KNodeHttpServerOptions): JsAny {
-            val opts = NodeJsModuleBridge.newObject()
-            NodeJsModuleBridge.setProp(opts, "keepAliveTimeout", NodeJsModuleBridge.fromDouble(options.keepAliveTimeoutMs.toDouble()))
-            NodeJsModuleBridge.setProp(opts, "headersTimeout", NodeJsModuleBridge.fromDouble(options.headersTimeoutMs.toDouble()))
-            NodeJsModuleBridge.setProp(opts, "requestTimeout", NodeJsModuleBridge.fromDouble(options.requestTimeoutMs.toDouble()))
-            NodeJsModuleBridge.setProp(opts, "maxHeaderSize", NodeJsModuleBridge.fromInt(options.maxHeaderSize))
+        fun buildHttpServerOptions(options: KNodeHttpServerOptions): NodeHttpServerOptionsExternal {
+            val opts = newJsObjectAs<NodeHttpServerOptionsExternal>()
+            opts.keepAliveTimeout = options.keepAliveTimeoutMs.toDouble()
+            opts.headersTimeout = options.headersTimeoutMs.toDouble()
+            opts.requestTimeout = options.requestTimeoutMs.toDouble()
+            opts.maxHeaderSize = options.maxHeaderSize
             return opts
         }
 
-        fun buildHttpRequestOptions(options: KNodeHttpRequestOptions): JsAny {
-            val opts = NodeJsModuleBridge.newObject()
-            NodeJsModuleBridge.setProp(opts, "method", NodeJsModuleBridge.fromString(options.method))
-            options.host?.let { NodeJsModuleBridge.setProp(opts, "host", NodeJsModuleBridge.fromString(it)) }
-            options.hostname?.let { NodeJsModuleBridge.setProp(opts, "hostname", NodeJsModuleBridge.fromString(it)) }
-            options.port?.let { NodeJsModuleBridge.setProp(opts, "port", NodeJsModuleBridge.fromInt(it)) }
-            options.path?.let { NodeJsModuleBridge.setProp(opts, "path", NodeJsModuleBridge.fromString(it)) }
+        fun buildHttpRequestOptions(options: KNodeHttpRequestOptions): NodeHttpRequestOptionsExternal {
+            val opts = newJsObjectAs<NodeHttpRequestOptionsExternal>()
+            opts.method = options.method
+            options.host?.let { opts.host = it }
+            options.hostname?.let { opts.hostname = it }
+            options.port?.let { opts.port = it }
+            options.path?.let { opts.path = it }
             if (options.headers.isNotEmpty()) {
-                NodeJsModuleBridge.setProp(opts, "headers", NodeJsHelpers.toJsStringMap(options.headers))
+                opts.headers = NodeJsHelpers.toJsStringMap(options.headers)
             }
-            options.timeoutMs?.let { NodeJsModuleBridge.setProp(opts, "timeout", NodeJsModuleBridge.fromDouble(it.toDouble())) }
+            options.timeoutMs?.let { opts.timeout = it.toDouble() }
             val (jsSig, _) = NodeJsHelpers.attachAbortSignal(options.signal) {}
-            if (jsSig != null) NodeJsModuleBridge.setProp(opts, "signal", jsSig)
+            if (jsSig != null) opts.signal = jsSig
             return opts
         }
     }

@@ -36,14 +36,24 @@ kotlin {
         }
     }
 
-    iosArm64()
-    iosSimulatorArm64()
-
-    macosArm64()
+    listOf(
+        iosArm64(),
+        iosSimulatorArm64(),
+        macosArm64(),
+        linuxX64(),
+        linuxArm64()
+    ).forEach { posixTarget ->
+        posixTarget.compilations.getByName("main") {
+            cinterops {
+                create("posixtty") {
+                    defFile(project.file("src/nativeInterop/cinterop/posixtty.def"))
+                    packageName("com.nexustools.knode.modules.tty.posixtty")
+                }
+            }
+        }
+    }
 
     mingwX64()
-    linuxX64()
-    linuxArm64()
 
     js {
         browser()
@@ -59,15 +69,17 @@ kotlin {
     @OptIn(ExperimentalKotlinGradlePluginApi::class)
     applyDefaultHierarchyTemplate {
         common {
-            group("jvmAndAndroid") {
-                withJvm()
-                withCompilations { it.target.name == "android" }
-            }
-            group("native") {
-                group("nativeDesktop") {
-                    withMingw()
-                    withLinux()
-                    withMacos()
+            group("systemBacked") {
+                group("jvmAndAndroid") {
+                    withJvm()
+                    withCompilations { it.target.name == "android" }
+                }
+                group("native") {
+                    group("nativeDesktop") {
+                        withMingw()
+                        withLinux()
+                        withMacos()
+                    }
                 }
             }
             group("jsAndWasm") {

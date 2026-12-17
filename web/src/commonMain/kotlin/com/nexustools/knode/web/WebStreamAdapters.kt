@@ -511,16 +511,18 @@ internal open class WebMemoryWritable(
     override var highWaterMark: Int = 16384,
     private val onCommit: ((KNodeBuffer) -> KNodePromise<Unit>)? = null
 ) : KNodeWritable {
+    private val collected = mutableListOf<KNodeBuffer>()
+    private var endingFlag = false
     private var finishedFlag = false
     private var disposedFlag = false
     private var totalWritten = 0L
-    private val pendingWrites = mutableListOf<KNodePromise<Unit>>()
+    private var commitPromise: KNodePromise<Unit>? = null
     private val drainListeners = mutableListOf<() -> Unit>()
     private val finishListeners = mutableListOf<() -> Unit>()
     private val errorListeners = mutableListOf<(Throwable) -> Unit>()
     private val closeListeners = mutableListOf<() -> Unit>()
 
-    override val isWritable: Boolean get() = !finishedFlag && !disposedFlag
+    override val isWritable: Boolean get() = !endingFlag && !finishedFlag && !disposedFlag
     override val isFinished: Boolean get() = finishedFlag
     override val bytesWritten: Long get() = totalWritten
     override var byteOrder: KNodeByteOrder = KNodeByteOrder.LITTLE_ENDIAN
@@ -529,38 +531,45 @@ internal open class WebMemoryWritable(
     override fun write(buffer: KNodeBuffer): Boolean {
         if (!isWritable) throw KNodeException("Cannot write after end/close", code = "ERR_STREAM_WRITE_AFTER_END")
         totalWritten += buffer.length
-        onCommit?.let { commit ->
-            pendingWrites.add(
-                commit(buffer).catchError { err ->
-                    for (l in errorListeners.toList()) l(err)
-                    throw err
-                }
-            )
+        if (buffer.length > 0) {
+            collected.add(buffer)
         }
         return buffer.length < highWaterMark
     }
 
-    override fun flush(): KNodePromise<Unit> =
-        if (pendingWrites.isEmpty()) {
-            KNodePromise.resolve(Unit)
-        } else {
-            val snapshot = pendingWrites.toList()
-            pendingWrites.clear()
-            KNodePromise.all(snapshot).then {
-                for (l in drainListeners.toList()) l()
-            }
-        }
+    override fun flush(): KNodePromise<Unit> {
+        for (l in drainListeners.toList()) l()
+        return commitPromise ?: KNodePromise.resolve(Unit)
+    }
 
     override fun end(finalBuffer: KNodeBuffer?): KNodePromise<Unit> {
+        if (finishedFlag) {
+            return KNodePromise.resolve(Unit)
+        }
+        commitPromise?.let { return it }
         if (finalBuffer != null && finalBuffer.length > 0) {
             write(finalBuffer)
         }
-        return flush().then {
+        endingFlag = true
+        val combined = if (collected.isEmpty()) KNodeBuffer.EMPTY else KNodeBuffer.concat(collected)
+        collected.clear()
+        val rawCommit = try {
+            onCommit?.invoke(combined) ?: KNodePromise.resolve(Unit)
+        } catch (err: Throwable) {
+            for (l in errorListeners.toList()) l(err)
+            return KNodePromise.reject(err)
+        }
+        val finalized = rawCommit.then {
             if (!finishedFlag) {
                 finishedFlag = true
                 for (l in finishListeners.toList()) l()
             }
+        }.catchError { err ->
+            for (l in errorListeners.toList()) l(err)
+            throw err
         }
+        commitPromise = finalized
+        return finalized
     }
 
     override fun onDrain(listener: () -> Unit): KNodeDisposable {

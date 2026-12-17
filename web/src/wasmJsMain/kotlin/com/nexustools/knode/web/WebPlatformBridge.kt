@@ -105,14 +105,17 @@ private external fun wAsBooleanRaw(v: JsAny): Boolean
 @JsFun("(len) => new Uint8Array(len)")
 private external fun wNewUint8Array(len: Int): JsAny
 
-@JsFun("(u8, i, b) => { u8[i] = b; }")
-private external fun wSetByte(u8: JsAny, i: Int, b: Int)
+@JsFun("(str) => { const len = str.length; const u8 = new Uint8Array(len); for (let i = 0; i < len; i++) { u8[i] = str.charCodeAt(i); } return u8; }")
+private external fun wPackedStringToUint8Array(str: String): JsAny
+
+@JsFun("(u8, off, str) => { const len = str.length; for (let i = 0; i < len; i++) { u8[off + i] = str.charCodeAt(i); } }")
+private external fun wWritePackedStringToUint8Array(u8: JsAny, off: Int, str: String)
 
 @JsFun("(u8) => u8.length | 0")
 private external fun wUint8Length(u8: JsAny): Int
 
-@JsFun("(u8, i) => u8[i] | 0")
-private external fun wGetByte(u8: JsAny, i: Int): Int
+@JsFun("(u8, off, len) => { if (len <= 0) return ''; const end = off + len; if (len <= 8192) return String.fromCharCode.apply(null, u8.subarray(off, end)); const parts = []; for (let i = off; i < end; i += 8192) { const chunkEnd = i + 8192 < end ? i + 8192 : end; parts.push(String.fromCharCode.apply(null, u8.subarray(i, chunkEnd))); } return parts.join(''); }")
+private external fun wUint8RangeToPackedString(u8: JsAny, off: Int, len: Int): String
 
 @JsFun("(ab) => new Uint8Array(ab)")
 private external fun wWrapArrayBuffer(ab: JsAny): JsAny
@@ -355,13 +358,26 @@ internal actual object WebPlatformBridge {
         return wAsBooleanRaw(value)
     }
 
+    private const val PACK_CHUNK_SIZE = 65536
+
     actual fun toUint8Array(buffer: KNodeBuffer): JsAny =
         bytesToUint8Array(buffer.backing, buffer.byteOffset, buffer.length)
 
     actual fun bytesToUint8Array(bytes: ByteArray, offset: Int, length: Int): JsAny {
+        if (length <= 0) return wNewUint8Array(0)
+        if (length <= PACK_CHUNK_SIZE) {
+            return wPackedStringToUint8Array(packBytesToSingleByteString(bytes, offset, length))
+        }
         val u8 = wNewUint8Array(length)
-        for (i in 0 until length) {
-            wSetByte(u8, i, bytes[offset + i].toInt() and 0xFF)
+        val scratch = CharArray(PACK_CHUNK_SIZE)
+        var pos = 0
+        while (pos < length) {
+            val chunk = minOf(PACK_CHUNK_SIZE, length - pos)
+            for (i in 0 until chunk) {
+                scratch[i] = Char(bytes[offset + pos + i].toInt() and 0xFF)
+            }
+            wWritePackedStringToUint8Array(u8, pos, scratch.concatToString(0, chunk))
+            pos += chunk
         }
         return u8
     }
@@ -370,9 +386,7 @@ internal actual object WebPlatformBridge {
         val len = wUint8Length(raw)
         if (len == 0) return KNodeBuffer.EMPTY
         val out = ByteArray(len)
-        for (i in 0 until len) {
-            out[i] = wGetByte(raw, i).toByte()
-        }
+        unpackUint8ArrayInto(raw, 0, out, 0, len)
         return KNodeBuffer.wrap(out)
     }
 
@@ -382,10 +396,35 @@ internal actual object WebPlatformBridge {
     actual fun copyUint8ArrayInto(raw: JsAny, target: KNodeBuffer, targetOffset: Int): Int {
         val len = wUint8Length(raw)
         val count = minOf(len, target.length - targetOffset)
-        for (i in 0 until count) {
-            target.backing[target.byteOffset + targetOffset + i] = wGetByte(raw, i).toByte()
-        }
+        if (count <= 0) return 0
+        unpackUint8ArrayInto(raw, 0, target.backing, target.byteOffset + targetOffset, count)
         return count
+    }
+
+    private fun packBytesToSingleByteString(bytes: ByteArray, offset: Int, length: Int): String {
+        val chars = CharArray(length)
+        for (i in 0 until length) {
+            chars[i] = Char(bytes[offset + i].toInt() and 0xFF)
+        }
+        return chars.concatToString()
+    }
+
+    private fun unpackUint8ArrayInto(
+        raw: JsAny,
+        rawOffset: Int,
+        dest: ByteArray,
+        destOffset: Int,
+        length: Int
+    ) {
+        var pos = 0
+        while (pos < length) {
+            val chunk = minOf(PACK_CHUNK_SIZE, length - pos)
+            val packed = wUint8RangeToPackedString(raw, rawOffset + pos, chunk)
+            for (i in 0 until chunk) {
+                dest[destOffset + pos + i] = packed[i].code.toByte()
+            }
+            pos += chunk
+        }
     }
 
     actual fun call0(target: JsAny, method: String): JsAny? = wrapWasmInvoke { wCall0(target, method) }
@@ -487,6 +526,8 @@ internal actual object WebPlatformBridge {
     actual fun userAgent(): String = wUserAgent()
     actual fun navigatorPlatform(): String = wNavPlatform()
 
+    actual fun currentArch(): String = "wasm32"
+
     actual fun performanceMemoryInfo(): Pair<Long, Long>? {
         val arr = wPerfMemory() ?: return null
         val total = asDouble(wArrayGet(arr, 0))?.toLong() ?: return null
@@ -529,9 +570,7 @@ internal actual object WebPlatformBridge {
             val chunk = minOf(65536, size - offset)
             val view = wNewUint8Array(chunk)
             call1(c, "getRandomValues", view)
-            for (i in 0 until chunk) {
-                out[offset + i] = wGetByte(view, i).toByte()
-            }
+            unpackUint8ArrayInto(view, 0, out, offset, chunk)
             offset += chunk
         }
         return out
@@ -766,7 +805,8 @@ internal actual object WebPlatformBridge {
         val read = asInt(wGetProp(res, "read")) ?: 0
         val written = asInt(wGetProp(res, "written")) ?: 0
         if (written > 0) {
-            copyUint8ArrayInto(u8, destination, 0)
+            val copyCount = minOf(written, destination.length)
+            unpackUint8ArrayInto(u8, 0, destination.backing, destination.byteOffset, copyCount)
         }
         return read to written
     }

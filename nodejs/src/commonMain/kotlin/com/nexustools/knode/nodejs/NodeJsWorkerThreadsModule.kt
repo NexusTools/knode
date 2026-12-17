@@ -12,113 +12,102 @@ import com.nexustools.knode.io.KNodeWritable
 import com.nexustools.knode.model.KNodeWorkerOptions
 import com.nexustools.knode.promise.KNodePromise
 import kotlin.js.ExperimentalWasmJsInterop
-import kotlin.js.JsAny
 
 /**
  * 1:1 lazy wrapper over Node.js `node:worker_threads`.
  */
 class NodeJsWorkerThreadsModule : KNodeWorkerThreadsModule {
-    private val rawModule: JsAny by lazy {
-        NodeJsModuleBridge.requireBuiltin("node:worker_threads")
-    }
+    private var cached: NodeWorkerThreadsExternal? = null
+
+    private inline fun raw(): NodeWorkerThreadsExternal =
+        cached ?: loadNodeBuiltin<NodeWorkerThreadsExternal>("node:worker_threads").also { cached = it }
 
     override val isMainThread: Boolean
-        get() = NodeJsModuleBridge.asBoolean(NodeJsModuleBridge.getProp(rawModule, "isMainThread")) ?: true
+        get() = jsAsBoolean(raw().isMainThread) ?: true
 
     override val threadId: Int
-        get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(rawModule, "threadId")) ?: 0
+        get() = jsAsInt(raw().threadId) ?: 0
 
     override val workerData: Any?
-        get() = unwrapValue(NodeJsModuleBridge.getProp(rawModule, "workerData"))
+        get() = NodeJsHelpers.fromJsValue(raw().workerData)
 
     override val parentPort: KNodeMessagePort?
-        get() = NodeJsModuleBridge.getProp(rawModule, "parentPort")?.let { NativeMessagePort(it) }
+        get() = raw().parentPort?.let { NativeMessagePort(it) }
 
     override fun createWorker(scriptOrEntry: String, options: KNodeWorkerOptions): KNodeWorker {
-        val opts = NodeJsModuleBridge.newObject()
-        options.workerData?.let { NodeJsModuleBridge.setProp(opts, "workerData", wrapValue(it)) }
-        options.env?.let { NodeJsModuleBridge.setProp(opts, "env", NodeJsHelpers.toJsStringMap(it)) }
-        if (options.argv.isNotEmpty()) {
-            NodeJsModuleBridge.setProp(opts, "argv", NodeJsHelpers.toJsStringArray(options.argv))
+        val opts = newJsObjectAs<NodeWorkerOptionsExternal>().apply {
+            options.workerData?.let { workerData = NodeJsHelpers.toJsValue(it) }
+            options.env?.let { env = NodeJsHelpers.toJsStringMap(it) }
+            if (options.argv.isNotEmpty()) argv = NodeJsHelpers.toJsStringArray(options.argv)
+            options.name?.let { name = it }
         }
-        options.name?.let { NodeJsModuleBridge.setProp(opts, "name", NodeJsModuleBridge.fromString(it)) }
-        val rawWorker = NodeJsModuleBridge.construct2(rawModule, "Worker", NodeJsModuleBridge.fromString(scriptOrEntry), opts)
+        val rawWorker = mapNodeError {
+            castJsAny<NodeWorkerExternal>(jsConstruct2(raw().Worker, jsFromString(scriptOrEntry), opts))
+        }
         return NativeWorker(rawWorker)
     }
 
-    override fun createMessageChannel(): KNodeMessageChannel {
-        val raw = NodeJsModuleBridge.construct0(rawModule, "MessageChannel")
-        return NativeMessageChannel(raw)
-    }
+    override fun createMessageChannel(): KNodeMessageChannel =
+        NativeMessageChannel(castJsAny(jsConstruct0(raw().MessageChannel)))
 
-    private fun wrapValue(v: Any?): JsAny? = NodeJsHelpers.toJsValue(v)
-
-    private fun unwrapValue(raw: JsAny?): Any? = NodeJsHelpers.fromJsValue(raw)
-
-    private inner class NativeWorker(private val raw: JsAny) : KNodeWorker {
+    private class NativeWorker(private val raw: NodeWorkerExternal) : KNodeWorker {
         private var disposedFlag = false
+        private var cachedStdin: KNodeWritable? = null
+        private var stdinResolved = false
+        private var cachedStdout: KNodeReadable? = null
+        private var cachedStderr: KNodeReadable? = null
 
         override val threadId: Int
-            get() = NodeJsModuleBridge.asInt(NodeJsModuleBridge.getProp(raw, "threadId")) ?: 0
+            get() = jsAsInt(raw.threadId) ?: 0
 
-        override val stdin: KNodeWritable? by lazy {
-            NodeJsModuleBridge.getProp(raw, "stdin")?.let { NodeJsWritableAdapter(it) }
-        }
+        override val stdin: KNodeWritable?
+            get() {
+                if (!stdinResolved) {
+                    stdinResolved = true
+                    cachedStdin = raw.stdin?.let { NodeJsWritableAdapter(it) }
+                }
+                return cachedStdin
+            }
 
-        override val stdout: KNodeReadable by lazy {
-            NodeJsReadableAdapter(NodeJsModuleBridge.getProp(raw, "stdout")!!)
-        }
+        override val stdout: KNodeReadable
+            get() = cachedStdout ?: NodeJsReadableAdapter(raw.stdout).also { cachedStdout = it }
 
-        override val stderr: KNodeReadable by lazy {
-            NodeJsReadableAdapter(NodeJsModuleBridge.getProp(raw, "stderr")!!)
-        }
+        override val stderr: KNodeReadable
+            get() = cachedStderr ?: NodeJsReadableAdapter(raw.stderr).also { cachedStderr = it }
 
         override val isDisposed: Boolean
             get() = disposedFlag
 
         override fun postMessage(value: Any?) {
-            NodeJsModuleBridge.call1(raw, "postMessage", wrapValue(value))
+            mapNodeError { raw.postMessage(NodeJsHelpers.toJsValue(value)) }
         }
 
         override fun terminate(): KNodePromise<Int> {
             disposedFlag = true
-            val p = NodeJsModuleBridge.call0(raw, "terminate")!!
-            return NodeJsModuleBridge.promiseToKNode(p) { NodeJsModuleBridge.asInt(it) ?: 0 }
+            return jsPromiseToKNode(raw.terminate()) { jsAsInt(it) ?: 0 }
         }
 
         override fun ref(): KNodeWorker {
-            NodeJsModuleBridge.call0(raw, "ref")
+            raw.ref()
             return this
         }
 
         override fun unref(): KNodeWorker {
-            NodeJsModuleBridge.call0(raw, "unref")
+            raw.unref()
             return this
         }
 
         override fun onMessage(listener: (Any?) -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(
-                raw,
-                "message",
-                NodeJsModuleBridge.fn1 { msg -> listener(unwrapValue(msg)) }
-            )
+            NodeJsHelpers.emitterListenerDisposable(raw, "message", jsFn1 { msg -> listener(NodeJsHelpers.fromJsValue(msg)) })
 
         override fun onError(listener: (Throwable) -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(
-                raw,
-                "error",
-                NodeJsModuleBridge.fn1 { err -> listener(NodeJsModuleBridge.mapJsFailure(err)) }
-            )
+            NodeJsHelpers.emitterListenerDisposable(raw, "error", jsFn1 { err -> listener(mapJsFailure(err)) })
 
         override fun onExit(listener: (exitCode: Int) -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(
-                raw,
-                "exit",
-                NodeJsModuleBridge.fn1 { code -> listener(NodeJsModuleBridge.asInt(code) ?: 0) }
-            )
+            NodeJsHelpers.emitterListenerDisposable(raw, "exit", jsFn1 { code -> listener(jsAsInt(code) ?: 0) })
 
         override fun onOnline(listener: () -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(raw, "online", NodeJsModuleBridge.fn0(listener))
+            NodeJsHelpers.emitterListenerDisposable(raw, "online", jsFn0(listener))
 
         override fun dispose() {
             if (!disposedFlag) {
@@ -127,16 +116,16 @@ class NodeJsWorkerThreadsModule : KNodeWorkerThreadsModule {
         }
     }
 
-    private inner class NativeMessageChannel(private val raw: JsAny) : KNodeMessageChannel {
+    private class NativeMessageChannel(private val raw: NodeMessageChannelExternal) : KNodeMessageChannel {
         private var disposedFlag = false
+        private var cachedPort1: KNodeMessagePort? = null
+        private var cachedPort2: KNodeMessagePort? = null
 
-        override val port1: KNodeMessagePort by lazy {
-            NativeMessagePort(NodeJsModuleBridge.getProp(raw, "port1")!!)
-        }
+        override val port1: KNodeMessagePort
+            get() = cachedPort1 ?: NativeMessagePort(raw.port1).also { cachedPort1 = it }
 
-        override val port2: KNodeMessagePort by lazy {
-            NativeMessagePort(NodeJsModuleBridge.getProp(raw, "port2")!!)
-        }
+        override val port2: KNodeMessagePort
+            get() = cachedPort2 ?: NativeMessagePort(raw.port2).also { cachedPort2 = it }
 
         override val isDisposed: Boolean
             get() = disposedFlag
@@ -150,46 +139,42 @@ class NodeJsWorkerThreadsModule : KNodeWorkerThreadsModule {
         }
     }
 
-    private inner class NativeMessagePort(private val raw: JsAny) : KNodeMessagePort {
+    private class NativeMessagePort(private val raw: NodeMessagePortExternal) : KNodeMessagePort {
         private var disposedFlag = false
 
         override val isDisposed: Boolean
             get() = disposedFlag
 
         override fun postMessage(value: Any?) {
-            NodeJsModuleBridge.call1(raw, "postMessage", wrapValue(value))
+            mapNodeError { raw.postMessage(NodeJsHelpers.toJsValue(value)) }
         }
 
         override fun start() {
-            NodeJsModuleBridge.call0(raw, "start")
+            raw.start()
         }
 
         override fun close() {
             if (!disposedFlag) {
                 disposedFlag = true
-                NodeJsModuleBridge.call0(raw, "close")
+                raw.close()
             }
         }
 
         override fun ref(): KNodeMessagePort {
-            NodeJsModuleBridge.call0(raw, "ref")
+            raw.ref()
             return this
         }
 
         override fun unref(): KNodeMessagePort {
-            NodeJsModuleBridge.call0(raw, "unref")
+            raw.unref()
             return this
         }
 
         override fun onMessage(listener: (Any?) -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(
-                raw,
-                "message",
-                NodeJsModuleBridge.fn1 { msg -> listener(unwrapValue(msg)) }
-            )
+            NodeJsHelpers.emitterListenerDisposable(raw, "message", jsFn1 { msg -> listener(NodeJsHelpers.fromJsValue(msg)) })
 
         override fun onClose(listener: () -> Unit): KNodeDisposable =
-            NodeJsHelpers.emitterListenerDisposable(raw, "close", NodeJsModuleBridge.fn0(listener))
+            NodeJsHelpers.emitterListenerDisposable(raw, "close", jsFn0(listener))
 
         override fun dispose() {
             close()

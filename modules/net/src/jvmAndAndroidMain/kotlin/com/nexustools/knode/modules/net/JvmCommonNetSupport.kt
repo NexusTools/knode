@@ -1,10 +1,13 @@
 package com.nexustools.knode.modules.net
 
+import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.exception.KNodeSystemException
 import com.nexustools.knode.jvm.KNodeJvmIoSupport
 import com.nexustools.knode.model.KNodeNetConnectOptions
 import com.nexustools.knode.model.KNodeNetListenOptions
 import com.nexustools.knode.model.KNodeSocketAddress
+import java.io.EOFException
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.net.BindException
 import java.net.ConnectException
@@ -13,6 +16,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 import java.net.StandardSocketOptions
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
 import java.nio.channels.AsynchronousCloseException
 import java.nio.channels.ClosedByInterruptException
@@ -28,7 +32,8 @@ internal object JvmCommonNetSupport {
             throw mapIoException("connect", err)
         }
         val channel = try {
-            SocketChannel.open().also { ch ->
+            val ch = SocketChannel.open()
+            try {
                 ch.configureBlocking(true)
                 val localHost = options.localAddress
                 if (localHost != null || options.localPort != null) {
@@ -44,6 +49,14 @@ internal object JvmCommonNetSupport {
                 } else {
                     ch.connect(target)
                 }
+                ch
+            } catch (err: Throwable) {
+                try {
+                    ch.close()
+                } catch (closeErr: IOException) {
+                    err.addSuppressed(closeErr)
+                }
+                throw err
             }
         } catch (err: IOException) {
             throw mapIoException("connect", err)
@@ -59,10 +72,19 @@ internal object JvmCommonNetSupport {
             throw mapIoException("listen", err)
         }
         val server = try {
-            ServerSocketChannel.open().also { srv ->
+            val srv = ServerSocketChannel.open()
+            try {
                 srv.configureBlocking(true)
                 srv.setOption(StandardSocketOptions.SO_REUSEADDR, !options.exclusive)
                 srv.bind(bindAddr, options.backlog.coerceAtLeast(1))
+                srv
+            } catch (err: Throwable) {
+                try {
+                    srv.close()
+                } catch (closeErr: IOException) {
+                    err.addSuppressed(closeErr)
+                }
+                throw err
             }
         } catch (err: IOException) {
             throw mapIoException("listen", err)
@@ -71,8 +93,22 @@ internal object JvmCommonNetSupport {
     }
 
     fun connectUnix(path: String): NetTransportConnection {
-        val channel = KNodeJvmIoSupport.openUnixSocketChannel(path)
-        channel.configureBlocking(true)
+        val channel = try {
+            val ch = KNodeJvmIoSupport.openUnixSocketChannel(path)
+            try {
+                ch.configureBlocking(true)
+                ch
+            } catch (err: Throwable) {
+                try {
+                    ch.close()
+                } catch (closeErr: IOException) {
+                    err.addSuppressed(closeErr)
+                }
+                throw err
+            }
+        } catch (err: IOException) {
+            throw mapIoException("connect", err, path)
+        }
         return JvmChannelConnection(channel)
     }
 
@@ -89,22 +125,31 @@ internal object JvmCommonNetSupport {
     }
 
     fun formatIpFromBytes(raw: ByteArray): String =
-        InetAddress.getByAddress(raw).hostAddress ?: throw IllegalArgumentException("Invalid IP bytes")
+        InetAddress.getByAddress(raw).hostAddress
+            ?: throw KNodeException("Invalid IP bytes", code = "ERR_INVALID_IP")
 
     fun mapIoException(syscall: String, err: IOException, path: String? = null): KNodeSystemException {
         val code = when (err) {
             is BindException -> "EADDRINUSE"
             is ConnectException -> "ECONNREFUSED"
             is SocketTimeoutException -> "ETIMEDOUT"
-            else -> {
-                val msg = err.message.orEmpty().lowercase()
-                when {
-                    "reset" in msg -> "ECONNRESET"
-                    "broken pipe" in msg -> "EPIPE"
-                    "address already in use" in msg -> "EADDRINUSE"
-                    "connection refused" in msg -> "ECONNREFUSED"
-                    "no such file" in msg -> "ENOENT"
-                    else -> "EIO"
+            is UnknownHostException -> "ENOTFOUND"
+            is FileNotFoundException -> "ENOENT"
+            is EOFException -> "EOF"
+            else -> when (err.javaClass.name) {
+                "java.nio.file.NoSuchFileException" -> "ENOENT"
+                "java.nio.file.AccessDeniedException" -> "EACCES"
+                else -> {
+                    val msg = err.message.orEmpty().lowercase()
+                    when {
+                        "reset" in msg -> "ECONNRESET"
+                        "broken pipe" in msg -> "EPIPE"
+                        "address already in use" in msg -> "EADDRINUSE"
+                        "connection refused" in msg -> "ECONNREFUSED"
+                        "no such file" in msg -> "ENOENT"
+                        "permission denied" in msg || "access denied" in msg -> "EACCES"
+                        else -> "EIO"
+                    }
                 }
             }
         }
@@ -198,7 +243,7 @@ internal object JvmCommonNetSupport {
                     channel.shutdownOutput()
                 }
             } catch (_: ClosedChannelException) {
-                // Already closed; half-close is no-op
+                return
             } catch (err: IOException) {
                 throw mapIoException("shutdown", err)
             }

@@ -1,0 +1,206 @@
+package = com.nexustools.knode.modules.os.appleos
+---
+#include <ifaddrs.h>
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <mach/processor_info.h>
+#include <net/if.h>
+#include <net/if_dl.h>
+#include <netinet/in.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+
+static inline void *knode_apple_getifaddrs(int *out_rc) {
+    struct ifaddrs *head = NULL;
+    int rc = getifaddrs(&head);
+    if (out_rc != NULL) {
+        *out_rc = rc;
+    }
+    return rc == 0 ? (void *)head : NULL;
+}
+
+static inline void knode_apple_freeifaddrs(void *head) {
+    if (head != NULL) {
+        freeifaddrs((struct ifaddrs *)head);
+    }
+}
+
+static inline void *knode_apple_ifaddrs_next(void *cur) {
+    return cur != NULL ? (void *)((const struct ifaddrs *)cur)->ifa_next : NULL;
+}
+
+static inline const char *knode_apple_ifaddrs_name(void *cur) {
+    return cur != NULL ? ((const struct ifaddrs *)cur)->ifa_name : NULL;
+}
+
+static inline int knode_apple_ifaddrs_is_loopback(void *cur) {
+    if (cur == NULL) {
+        return 0;
+    }
+    return (((const struct ifaddrs *)cur)->ifa_flags & IFF_LOOPBACK) != 0 ? 1 : 0;
+}
+
+static inline int knode_apple_ifaddrs_addr_kind(void *cur) {
+    if (cur == NULL) {
+        return 0;
+    }
+    const struct sockaddr *sa = ((const struct ifaddrs *)cur)->ifa_addr;
+    if (sa == NULL) {
+        return 0;
+    }
+    switch (sa->sa_family) {
+        case AF_LINK: return 1;
+        case AF_INET: return 2;
+        case AF_INET6: return 3;
+        default: return 0;
+    }
+}
+
+static inline int knode_apple_ifaddrs_copy_mac(void *cur, uint8_t *out_mac, int max_len) {
+    if (cur == NULL || out_mac == NULL || max_len <= 0) {
+        return 0;
+    }
+    const struct sockaddr *sa = ((const struct ifaddrs *)cur)->ifa_addr;
+    if (sa == NULL || sa->sa_family != AF_LINK) {
+        return 0;
+    }
+    const struct sockaddr_dl *dl = (const struct sockaddr_dl *)(const void *)sa;
+    int alen = (int)dl->sdl_alen;
+    if (alen <= 0) {
+        return 0;
+    }
+    int copy_len = alen < max_len ? alen : max_len;
+    const uint8_t *ll = (const uint8_t *)LLADDR(dl);
+    memcpy(out_mac, ll, (size_t)copy_len);
+    return copy_len;
+}
+
+static inline int knode_apple_ifaddrs_copy_ipv4(
+    void *cur,
+    uint8_t *out_addr4,
+    uint8_t *out_mask4,
+    int *out_has_mask
+) {
+    if (cur == NULL || out_addr4 == NULL || out_mask4 == NULL || out_has_mask == NULL) {
+        return 0;
+    }
+    const struct ifaddrs *ifa = (const struct ifaddrs *)cur;
+    if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET) {
+        return 0;
+    }
+    const struct sockaddr_in *in_addr = (const struct sockaddr_in *)(const void *)ifa->ifa_addr;
+    memcpy(out_addr4, &in_addr->sin_addr, 4);
+
+    memset(out_mask4, 0, 4);
+    *out_has_mask = 0;
+    if (ifa->ifa_netmask != NULL) {
+        size_t off = offsetof(struct sockaddr_in, sin_addr);
+        size_t slen = (size_t)ifa->ifa_netmask->sa_len;
+        if (slen == 0 && ifa->ifa_netmask->sa_family == AF_INET) {
+            const struct sockaddr_in *in_mask = (const struct sockaddr_in *)(const void *)ifa->ifa_netmask;
+            memcpy(out_mask4, &in_mask->sin_addr, 4);
+            *out_has_mask = 1;
+        } else if (slen > off) {
+            size_t copy_len = slen - off;
+            if (copy_len > 4) {
+                copy_len = 4;
+            }
+            memcpy(out_mask4, ((const uint8_t *)ifa->ifa_netmask) + off, copy_len);
+            *out_has_mask = 1;
+        }
+    }
+    return 1;
+}
+
+static inline int knode_apple_ifaddrs_copy_ipv6(
+    void *cur,
+    uint8_t *out_addr6,
+    uint8_t *out_mask6,
+    int *out_has_mask,
+    uint32_t *out_scope_id
+) {
+    if (cur == NULL || out_addr6 == NULL || out_mask6 == NULL || out_has_mask == NULL || out_scope_id == NULL) {
+        return 0;
+    }
+    const struct ifaddrs *ifa = (const struct ifaddrs *)cur;
+    if (ifa->ifa_addr == NULL || ifa->ifa_addr->sa_family != AF_INET6) {
+        return 0;
+    }
+    const struct sockaddr_in6 *in6_addr = (const struct sockaddr_in6 *)(const void *)ifa->ifa_addr;
+    memcpy(out_addr6, &in6_addr->sin6_addr, 16);
+    *out_scope_id = (uint32_t)in6_addr->sin6_scope_id;
+
+    memset(out_mask6, 0, 16);
+    *out_has_mask = 0;
+    if (ifa->ifa_netmask != NULL) {
+        size_t off = offsetof(struct sockaddr_in6, sin6_addr);
+        size_t slen = (size_t)ifa->ifa_netmask->sa_len;
+        if (slen == 0 && ifa->ifa_netmask->sa_family == AF_INET6) {
+            const struct sockaddr_in6 *in6_mask = (const struct sockaddr_in6 *)(const void *)ifa->ifa_netmask;
+            memcpy(out_mask6, &in6_mask->sin6_addr, 16);
+            *out_has_mask = 1;
+        } else if (slen > off) {
+            size_t copy_len = slen - off;
+            if (copy_len > 16) {
+                copy_len = 16;
+            }
+            memcpy(out_mask6, ((const uint8_t *)ifa->ifa_netmask) + off, copy_len);
+            *out_has_mask = 1;
+        }
+    }
+    return 1;
+}
+
+static inline int knode_apple_read_cpu_ticks(
+    uint64_t *out_ticks,
+    int max_cpus,
+    int *out_cpu_count
+) {
+    if (out_cpu_count != NULL) {
+        *out_cpu_count = 0;
+    }
+    if (out_ticks == NULL || max_cpus <= 0 || out_cpu_count == NULL) {
+        return -1;
+    }
+    natural_t num_cpus = 0;
+    processor_info_array_t cpu_info = NULL;
+    mach_msg_type_number_t num_cpu_info = 0;
+    kern_return_t kr = host_processor_info(
+        mach_host_self(),
+        PROCESSOR_CPU_LOAD_INFO,
+        &num_cpus,
+        &cpu_info,
+        &num_cpu_info
+    );
+    if (kr != KERN_SUCCESS || cpu_info == NULL) {
+        return (int)kr;
+    }
+    natural_t count = num_cpus;
+    if ((int)count > max_cpus) {
+        count = (natural_t)max_cpus;
+    }
+    natural_t written = 0;
+    for (natural_t i = 0; i < count; i++) {
+        natural_t base = i * CPU_STATE_MAX;
+        if (base + CPU_STATE_USER >= num_cpu_info ||
+            base + CPU_STATE_NICE >= num_cpu_info ||
+            base + CPU_STATE_SYSTEM >= num_cpu_info ||
+            base + CPU_STATE_IDLE >= num_cpu_info) {
+            break;
+        }
+        out_ticks[i * 4 + 0] = (uint64_t)(uint32_t)cpu_info[base + CPU_STATE_USER];
+        out_ticks[i * 4 + 1] = (uint64_t)(uint32_t)cpu_info[base + CPU_STATE_NICE];
+        out_ticks[i * 4 + 2] = (uint64_t)(uint32_t)cpu_info[base + CPU_STATE_SYSTEM];
+        out_ticks[i * 4 + 3] = (uint64_t)(uint32_t)cpu_info[base + CPU_STATE_IDLE];
+        written++;
+    }
+    vm_deallocate(
+        mach_task_self(),
+        (vm_address_t)(uintptr_t)cpu_info,
+        (vm_size_t)(num_cpu_info * sizeof(integer_t))
+    );
+    *out_cpu_count = (int)written;
+    return 0;
+}

@@ -40,11 +40,15 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
     @get:Optional
     abstract val generatedPackage: Property<String>
 
+    @get:Input
+    abstract val extraSuiteFactoryPatterns: ListProperty<String>
+
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
 
     init {
         generatedPackage.convention("com.nexustools.knode.jest.generated")
+        extraSuiteFactoryPatterns.convention(emptyList())
     }
 
     private enum class SymbolKind {
@@ -71,7 +75,7 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
         pkgDir.mkdirs()
 
         val symbols = if (autoDiscoverSuites.getOrElse(true)) {
-            discoverSymbols(sourceFiles.files)
+            discoverSymbols(sourceFiles.files, buildSuiteCallRegex())
         } else {
             emptyList()
         }
@@ -80,7 +84,16 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
         generatedFile.writeText(renderMainFile(symbols, pkgName), Charsets.UTF_8)
     }
 
-    private fun discoverSymbols(files: Set<File>): List<DiscoveredSymbol> {
+    private fun buildSuiteCallRegex(): Regex {
+        val extras = extraSuiteFactoryPatterns.getOrElse(emptyList())
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (extras.isEmpty()) return DEFAULT_JEST_SUITE_CALL_REGEX
+        val combined = (listOf("jestSuite") + extras).joinToString("|")
+        return Regex("""=\s*(?:$combined)\s*[({]""")
+    }
+
+    private fun discoverSymbols(files: Set<File>, suiteCallRegex: Regex): List<DiscoveredSymbol> {
         val discovered = linkedMapOf<String, DiscoveredSymbol>()
         val sortedFiles = files
             .asSequence()
@@ -90,10 +103,10 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
 
         for (file in sortedFiles) {
             val raw = file.readText(Charsets.UTF_8)
-            val cleaned = stripCommentsAndStrings(raw)
+            val cleaned = KJestSourceLexer.stripCommentsAndStrings(raw)
             val pkg = extractPackageName(cleaned) ?: ""
 
-            for (sym in scanTopLevelDeclarations(cleaned, pkg)) {
+            for (sym in scanTopLevelDeclarations(cleaned, pkg, suiteCallRegex)) {
                 discovered.putIfAbsent(sym.qualifiedName, sym)
             }
         }
@@ -101,7 +114,11 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
         return discovered.values.sortedBy { it.qualifiedName }
     }
 
-    private fun scanTopLevelDeclarations(cleanedSource: String, pkg: String): List<DiscoveredSymbol> {
+    private fun scanTopLevelDeclarations(
+        cleanedSource: String,
+        pkg: String,
+        suiteCallRegex: Regex
+    ): List<DiscoveredSymbol> {
         val results = mutableListOf<DiscoveredSymbol>()
         val lines = cleanedSource.lines()
         var braceDepth = 0
@@ -123,7 +140,7 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
                     val propName = valMatch.groupValues[2]
                     if (visibility != "private") {
                         val lookahead = collectStatementLookahead(lines, i, 4)
-                        val isJestSuiteProp = JEST_SUITE_CALL_REGEX.containsMatchIn(lookahead)
+                        val isJestSuiteProp = suiteCallRegex.containsMatchIn(lookahead)
                         if (isJestSuiteProp || pendingJestSuiteAnnotation) {
                             results.add(DiscoveredSymbol(qualify(pkg, propName), SymbolKind.PROPERTY))
                             pendingJestSuiteAnnotation = false
@@ -196,105 +213,6 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
         return match.groupValues[1].trim()
     }
 
-    private fun stripCommentsAndStrings(source: String): String {
-        val out = StringBuilder(source.length)
-        var i = 0
-        var blockDepth = 0
-        var inLineComment = false
-        var inString = false
-        var inTripleString = false
-        var inChar = false
-
-        while (i < source.length) {
-            val c = source[i]
-            val next = if (i + 1 < source.length) source[i + 1] else '\u0000'
-            val next2 = if (i + 2 < source.length) source[i + 2] else '\u0000'
-
-            when {
-                inLineComment -> {
-                    if (c == '\n') {
-                        inLineComment = false
-                        out.append('\n')
-                    }
-                    i++
-                }
-                blockDepth > 0 -> {
-                    if (c == '/' && next == '*') {
-                        blockDepth++
-                        i += 2
-                    } else if (c == '*' && next == '/') {
-                        blockDepth--
-                        i += 2
-                    } else {
-                        if (c == '\n') out.append('\n')
-                        i++
-                    }
-                }
-                inTripleString -> {
-                    if (c == '"' && next == '"' && next2 == '"') {
-                        inTripleString = false
-                        out.append("\"\"")
-                        i += 3
-                    } else {
-                        if (c == '\n') out.append('\n')
-                        i++
-                    }
-                }
-                inString -> {
-                    if (c == '\\') {
-                        i += 2
-                    } else if (c == '"') {
-                        inString = false
-                        out.append('"')
-                        i++
-                    } else {
-                        if (c == '\n') out.append('\n')
-                        i++
-                    }
-                }
-                inChar -> {
-                    if (c == '\\') {
-                        i += 2
-                    } else if (c == '\'') {
-                        inChar = false
-                        out.append('\'')
-                        i++
-                    } else {
-                        i++
-                    }
-                }
-                c == '/' && next == '/' -> {
-                    inLineComment = true
-                    i += 2
-                }
-                c == '/' && next == '*' -> {
-                    blockDepth = 1
-                    i += 2
-                }
-                c == '"' && next == '"' && next2 == '"' -> {
-                    inTripleString = true
-                    out.append("\"\"")
-                    i += 3
-                }
-                c == '"' -> {
-                    inString = true
-                    out.append('"')
-                    i++
-                }
-                c == '\'' -> {
-                    inChar = true
-                    out.append('\'')
-                    i++
-                }
-                else -> {
-                    out.append(c)
-                    i++
-                }
-            }
-        }
-        return out.toString()
-    }
-
     private fun renderMainFile(symbols: List<DiscoveredSymbol>, pkgName: String): String = buildString {
         appendLine("package $pkgName")
         appendLine()
@@ -358,7 +276,7 @@ abstract class KJestTestDiscoveryTask : DefaultTask() {
             Regex("""^(?:(public|internal|private)\s+)?object\s+([A-Za-z_][A-Za-z0-9_]*)\b""")
         private val TOP_LEVEL_CLASS_REGEX =
             Regex("""^(?:(public|internal|private)\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\b""")
-        private val JEST_SUITE_CALL_REGEX =
-            Regex("""=\s*(?:jestSuite|JestElectricRunner\s*\.\s*suite)\s*[({]""")
+        private val DEFAULT_JEST_SUITE_CALL_REGEX =
+            Regex("""=\s*jestSuite\s*[({]""")
     }
 }

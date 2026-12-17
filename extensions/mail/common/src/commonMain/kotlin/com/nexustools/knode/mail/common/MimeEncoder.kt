@@ -2,15 +2,22 @@ package com.nexustools.knode.mail.common
 
 import com.nexustools.knode.buffer.KNodeBuffer
 import com.nexustools.knode.buffer.KNodeBufferEncoding
+import com.nexustools.knode.loop.KNodeEventLoop
+import kotlin.concurrent.atomics.AtomicLong
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
+import kotlin.concurrent.atomics.incrementAndFetch
 
 /**
  * RFC 5322 / RFC 2045–2047 MIME encoder supporting Base64 (76-char line wrapping),
  * Quoted-Printable, RFC 2047 encoded words (`=?UTF-8?B?...?=` & `=?UTF-8?Q?...?=`),
  * CRLF normalization, multipart boundaries, inline resources, and attachments.
  */
+@OptIn(ExperimentalAtomicApi::class)
 object MimeEncoder {
     private const val HEX_UPPER = "0123456789ABCDEF"
-    private var boundaryCounter = 0L
+    private val DAY_NAMES = arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+    private val MONTH_NAMES = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    private val boundaryCounter = AtomicLong(0L)
 
     fun encodeBase64Mime(bytes: ByteArray, lineLength: Int = 76): String {
         if (bytes.isEmpty()) return ""
@@ -203,10 +210,59 @@ object MimeEncoder {
     }
 
     fun generateBoundary(prefix: String = "----=_KNodePart"): String {
-        boundaryCounter++
-        val suffix = boundaryCounter.toString(16).padStart(8, '0')
+        val next = boundaryCounter.incrementAndFetch()
+        val suffix = next.toString(16).padStart(8, '0')
         return "${prefix}_$suffix"
     }
+
+    internal fun formatRfc5322UtcDate(epochMillis: Long): String {
+        val totalSeconds = floorDiv(epochMillis, 1000L)
+        val second = floorMod(totalSeconds, 60L).toInt()
+        val totalMinutes = floorDiv(totalSeconds, 60L)
+        val minute = floorMod(totalMinutes, 60L).toInt()
+        val totalHours = floorDiv(totalMinutes, 60L)
+        val hour = floorMod(totalHours, 24L).toInt()
+        val daysSinceEpoch = floorDiv(totalHours, 24L)
+        val dowIdx = floorMod(daysSinceEpoch + 4L, 7L).toInt()
+        val (year, month, day) = civilFromDays(daysSinceEpoch)
+        return buildString(31) {
+            append(DAY_NAMES[dowIdx])
+            append(", ")
+            append(day.toString().padStart(2, '0'))
+            append(' ')
+            append(MONTH_NAMES[month - 1])
+            append(' ')
+            append(year.toString().padStart(4, '0'))
+            append(' ')
+            append(hour.toString().padStart(2, '0'))
+            append(':')
+            append(minute.toString().padStart(2, '0'))
+            append(':')
+            append(second.toString().padStart(2, '0'))
+            append(" +0000")
+        }
+    }
+
+    private fun civilFromDays(zInput: Long): Triple<Int, Int, Int> {
+        val z = zInput + 719_468L
+        val era = floorDiv(z, 146_097L)
+        val doe = (z - era * 146_097L).toInt()
+        val yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+        val y = yoe + era.toInt() * 400
+        val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        val mp = (5 * doy + 2) / 153
+        val d = doy - (153 * mp + 2) / 5 + 1
+        val m = mp + if (mp < 10) 3 else -9
+        val finalY = y + if (m <= 2) 1 else 0
+        return Triple(finalY, m, d)
+    }
+
+    private fun floorDiv(a: Long, b: Long): Long {
+        val q = a / b
+        return if ((a xor b) < 0 && q * b != a) q - 1 else q
+    }
+
+    private fun floorMod(a: Long, b: Long): Long = a - floorDiv(a, b) * b
 
     fun encode(message: MailMessage): ByteArray {
         val headers = message.headers.copy()
@@ -223,9 +279,9 @@ object MimeEncoder {
         if (message.subject.isNotEmpty() || !headers.contains("Subject")) {
             headers.set("Subject", encodeRfc2047Word(message.subject))
         }
-        val msgId = message.messageId ?: headers.messageId ?: "<knode-${++boundaryCounter}@${message.from?.domain?.ifEmpty { "localhost" } ?: "localhost"}>"
+        val msgId = message.messageId ?: headers.messageId ?: "<knode-${boundaryCounter.incrementAndFetch()}@${message.from?.domain?.ifEmpty { "localhost" } ?: "localhost"}>"
         headers.set("Message-ID", msgId)
-        val dateVal = message.date ?: headers.date ?: "Thu, 01 Jan 2026 00:00:00 +0000"
+        val dateVal = message.date ?: headers.date ?: formatRfc5322UtcDate(KNodeEventLoop.default.hook.currentTimeMillis())
         headers.set("Date", dateVal)
         message.inReplyTo?.let { headers.set("In-Reply-To", it) }
         if (message.references.isNotEmpty()) {

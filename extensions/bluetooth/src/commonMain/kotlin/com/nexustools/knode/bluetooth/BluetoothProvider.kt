@@ -78,3 +78,5 @@ interface BluetoothProvider {
 
     fun dispose()
 }
+
+internal expect fun createPlatformBluetoothProvider(): BluetoothProvider

@@ -702,9 +702,9 @@ internal class WebSocketSocketTransport(
                 return@setInterval
             }
             ping(ByteArray(0))
-            if (options.pingTimeoutMs > 0L) {
-                cancelPingTimeoutTimer()
+            if (options.pingTimeoutMs > 0L && pingTimeoutTimer == null) {
                 pingTimeoutTimer = loop.setTimeout(options.pingTimeoutMs) {
+                    pingTimeoutTimer = null
                     if (state == WsReadyState.OPEN) {
                         val err = WsException(
                             message = "WebSocket ping timeout after ${options.pingTimeoutMs}ms",

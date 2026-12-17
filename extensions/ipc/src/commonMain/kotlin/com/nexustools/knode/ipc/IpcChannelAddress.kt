@@ -71,12 +71,12 @@ data class IpcChannelAddress(
             val hint = osHint.trim().lowercase()
             if (hint.isNotEmpty()) {
                 return when {
-                    hint.contains("win") || hint.contains("mingw") -> TRANSPORT_WINDOWS_NAMED_PIPE
                     hint.contains("mac") ||
                         hint.contains("darwin") ||
                         hint.contains("linux") ||
                         hint.contains("unix") ||
                         hint.contains("posix") -> TRANSPORT_UNIX_SOCKET
+                    hint.contains("win") || hint.contains("mingw") -> TRANSPORT_WINDOWS_NAMED_PIPE
                     else -> IpcEndpointPlatformSupport.defaultTransportKind()
                 }
             }

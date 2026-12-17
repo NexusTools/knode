@@ -38,6 +38,12 @@ class KJestGradlePlugin : Plugin<Project> {
     override fun apply(project: Project) {
         val extension = project.extensions.findByType(KJestExtension::class.java)
             ?: project.extensions.create("kjest", KJestExtension::class.java)
+        extension.enforceMainSourceHygiene.convention(
+            project.provider {
+                project.rootProject.name == "knode" ||
+                    project.group.toString().startsWith("com.nexustools.knode")
+            }
+        )
 
         disableLegacyTestTasks(project)
 
@@ -50,8 +56,7 @@ class KJestGradlePlugin : Plugin<Project> {
                 target.compilations.all {
                     val mainComp = this
                     if (mainComp.name != "main") return@all
-                    val hasGenericUi = project.plugins.hasPlugin("com.nexustools.genericui")
-                    if (!hasGenericUi && extension.enabled.getOrElse(true)) {
+                    if (extension.autoCreateCompilationTree.getOrElse(true) && extension.enabled.getOrElse(true)) {
                         val treeName = extension.sourceSetTreeName.orNull?.trim()?.takeIf { it.isNotEmpty() }
                             ?: DEFAULT_SOURCE_SET_TREE_NAME
                         val comp = target.compilations.maybeCreate(treeName)
@@ -91,7 +96,7 @@ class KJestGradlePlugin : Plugin<Project> {
         val allowLegacyBridge = project.providers.gradleProperty("kjest.allowLegacyTestSourceSets")
             .orNull
             ?.toBooleanStrictOrNull()
-            ?: extension.allowLegacyTestSourceSets.getOrElse(true)
+            ?: extension.allowLegacyTestSourceSets.getOrElse(false)
         val treeName = extension.sourceSetTreeName.orNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: DEFAULT_SOURCE_SET_TREE_NAME
 
@@ -191,10 +196,17 @@ class KJestGradlePlugin : Plugin<Project> {
                         .orNull
                         ?.equals("true", ignoreCase = true) == true
             )
+            enforceMainSourceHygiene.set(extension.enforceMainSourceHygiene)
+            skipMainSourceHygieneForProject.set(
+                project.providers.gradleProperty("kjest.skipMainSourceHygiene")
+                    .orNull
+                    ?.equals("true", ignoreCase = true) == true
+            )
             allowSkipModifierSelfTests.set(
                 project.path == ":jest:core" ||
-                    (project.rootProject.name == "GenericUI" && project.path == ":tests")
+                    extension.allowSkipModifierSelfTests.getOrElse(false)
             )
+            allowedSourceSetTreeSuffixes.set(extension.allowedSourceSetTreeSuffixes)
         }
         return project.tasks.named(TASK_VERIFY_JEST_ONLY_TESTS)
     }
@@ -433,7 +445,11 @@ class KJestGradlePlugin : Plugin<Project> {
             it.name == "hostTest" || it.name == "androidHostTest"
         }
         val inJestTree = hostTestComp != null &&
-            KJestSourceSetHierarchyConfigurator.tryReclassifyAndroidHostTestTree(hostTestComp, treeName)
+            KJestSourceSetHierarchyConfigurator.tryReclassifyAndroidHostTestTree(
+                hostTestComp,
+                treeName,
+                extension.allowedSourceSetTreeSuffixes.getOrElse(emptyList())
+            )
 
         if (hostTestComp != null && inJestTree) {
             val treeCap = treeName.replaceFirstChar { it.uppercaseChar() }
@@ -928,6 +944,7 @@ class KJestGradlePlugin : Plugin<Project> {
             this.targetName.set(targetName)
             this.autoDiscoverSuites.set(extension.autoDiscoverSuites)
             this.generatedPackage.convention(DEFAULT_GENERATED_PACKAGE)
+            this.extraSuiteFactoryPatterns.set(extension.extraSuiteFactoryPatterns)
             this.outputDir.set(targetOutDir)
             this.sourceFiles.from(
                 project.provider {

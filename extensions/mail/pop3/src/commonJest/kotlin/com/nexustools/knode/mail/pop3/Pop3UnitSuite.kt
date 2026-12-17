@@ -1,5 +1,6 @@
 package com.nexustools.knode.mail.pop3
 
+import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.mail.common.MailException

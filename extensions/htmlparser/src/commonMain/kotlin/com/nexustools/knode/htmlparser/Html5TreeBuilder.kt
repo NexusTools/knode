@@ -1264,6 +1264,7 @@ internal class Html5TreeBuilder(
                 }
             }
             "template" -> closeTemplateElement()
+            "script" -> if (openElements.last().lowerTag == "script") popOpenElement(updateEndIndex = true)
         }
     }
 

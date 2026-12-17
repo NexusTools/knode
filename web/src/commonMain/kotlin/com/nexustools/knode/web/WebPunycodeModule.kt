@@ -59,7 +59,7 @@ class WebPunycodeModule : KNodePunycodeModule {
             }
         }
         var handled = basicCount
-        if (basicCount > 0 && basicCount < cps.size) sb.append(DELIMITER)
+        if (basicCount > 0) sb.append(DELIMITER)
         var n = INITIAL_N
         var delta = 0
         var bias = INITIAL_BIAS
@@ -95,12 +95,20 @@ class WebPunycodeModule : KNodePunycodeModule {
         return sb.toString()
     }
 
-    override fun toASCII(domain: String): String = domain.split('.').joinToString(".") { label ->
+    override fun toASCII(domain: String): String = mapDomain(domain) { label ->
         if (label.any { it.code >= 0x80 }) "xn--${encode(label)}" else label
     }
 
-    override fun toUnicode(domain: String): String = domain.split('.').joinToString(".") { label ->
-        if (label.startsWith("xn--", ignoreCase = true)) decode(label.substring(4)) else label
+    override fun toUnicode(domain: String): String = mapDomain(domain) { label ->
+        if (label.startsWith("xn--", ignoreCase = true)) decode(label.substring(4).lowercase()) else label
+    }
+
+    private fun mapDomain(domain: String, fn: (String) -> String): String {
+        val parts = domain.split('@')
+        val prefix = if (parts.size > 1) "${parts[0]}@" else ""
+        val hostPart = if (parts.size > 1) parts.subList(1, parts.size).joinToString("@") else domain
+        val normalized = hostPart.replace(SEPARATORS_REGEX, ".")
+        return prefix + normalized.split('.').joinToString(".") { label -> fn(label) }
     }
 
     private fun adapt(deltaInit: Int, numPoints: Int, firstTime: Boolean): Int {
@@ -162,5 +170,6 @@ class WebPunycodeModule : KNodePunycodeModule {
         const val INITIAL_BIAS = 72
         const val INITIAL_N = 128
         const val DELIMITER = '-'
+        val SEPARATORS_REGEX = Regex("[\\u002E\\u3002\\uFF0E\\uFF61]")
     }
 }
