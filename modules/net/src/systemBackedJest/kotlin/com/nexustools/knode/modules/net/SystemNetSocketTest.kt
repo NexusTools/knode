@@ -219,4 +219,65 @@ val systemNetSocketSuite = jestSuite("SystemNetSocket") {
             KNodeEventLoop.setCurrent(prev)
         }
     }
+
+    it("handles rapid numeric IPv4 connect exchange mid-read destroy and explicit localAddress bind") {
+        val loop = KNodeEventLoop()
+        val prev = KNodeEventLoop.setCurrent(loop)
+        try {
+            val server = Server()
+            var port = 0
+            var completed = 0
+            var unexpectedErrors = 0
+            val totalIterations = 64
+
+            loop.withCurrent {
+                server.onConnection { srvSock ->
+                    srvSock.onError { unexpectedErrors++ }
+                    srvSock.onData { chunk ->
+                        srvSock.write(chunk)
+                    }
+                }
+                server.listen(KNodeNetListenOptions(port = 0, host = "127.0.0.1")) {
+                    port = server.address()!!.port
+                    fun runIteration(idx: Int) {
+                        val c = Socket()
+                        var sawReply = false
+                        c.onError { unexpectedErrors++ }
+                        c.onClose {
+                            completed++
+                            if (completed == totalIterations) {
+                                server.close()
+                            } else {
+                                runIteration(idx + 1)
+                            }
+                        }
+                        c.onData { chunk ->
+                            if (!sawReply && chunk.toString().contains("iter:$idx")) {
+                                sawReply = true
+                                c.destroy()
+                            }
+                        }
+                        c.connect(
+                            KNodeNetConnectOptions(
+                                port = port,
+                                host = "127.0.0.1",
+                                localAddress = "127.0.0.1",
+                                localPort = 0
+                            )
+                        ) {
+                            c.write(KNodeBuffer.from("iter:$idx"))
+                        }
+                    }
+                    runIteration(0)
+                }
+            }
+            loop.run()
+
+            expect(port > 0).toBe(true)
+            expect(completed).toBe(totalIterations)
+            expect(unexpectedErrors).toBe(0)
+        } finally {
+            KNodeEventLoop.setCurrent(prev)
+        }
+    }
 }

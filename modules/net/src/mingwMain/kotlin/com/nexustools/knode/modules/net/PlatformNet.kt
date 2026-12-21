@@ -36,6 +36,8 @@ import platform.posix.sockaddr_storage
 import platform.windows.ADDRINFOA
 import platform.windows.AF_INET
 import platform.windows.AF_UNSPEC
+import platform.windows.AI_NUMERICHOST
+import platform.windows.AI_NUMERICSERV
 import platform.windows.AI_PASSIVE
 import platform.windows.CancelIoEx
 import platform.windows.CloseHandle
@@ -110,6 +112,7 @@ internal actual object PlatformNet {
         }
         hints.ai_socktype = SOCK_STREAM
         hints.ai_protocol = IPPROTO_TCP
+        hints.ai_flags = AI_NUMERICSERV or (if (IpAddressValidator.isIP(host) != 0) AI_NUMERICHOST else 0)
         val resVar = alloc<CPointerVar<ADDRINFOA>>()
         val rc = getaddrinfo(host, port.toString(), hints.ptr, resVar.ptr)
         if (rc != 0) throw Win32ErrorTranslator.toSystemException("getaddrinfo", rc.toUInt())
@@ -193,7 +196,7 @@ internal actual object PlatformNet {
         }
         hints.ai_socktype = SOCK_STREAM
         hints.ai_protocol = IPPROTO_TCP
-        hints.ai_flags = AI_PASSIVE
+        hints.ai_flags = AI_PASSIVE or AI_NUMERICSERV or (if (IpAddressValidator.isIP(hostStr) != 0) AI_NUMERICHOST else 0)
         val resVar = alloc<CPointerVar<ADDRINFOA>>()
         val rc = getaddrinfo(hostStr, options.port.toString(), hints.ptr, resVar.ptr)
         if (rc != 0) throw Win32ErrorTranslator.toSystemException("getaddrinfo", rc.toUInt())
@@ -314,6 +317,7 @@ internal actual object PlatformNet {
         hints.ai_family = family
         hints.ai_socktype = SOCK_STREAM
         hints.ai_protocol = IPPROTO_TCP
+        hints.ai_flags = AI_NUMERICSERV or (if (IpAddressValidator.isIP(host) != 0) AI_NUMERICHOST else 0)
         val resVar = alloc<CPointerVar<ADDRINFOA>>()
         val rc = getaddrinfo(host, port.toString(), hints.ptr, resVar.ptr)
         if (rc != 0) throw Win32ErrorTranslator.toSystemException("bind", rc.toUInt())
