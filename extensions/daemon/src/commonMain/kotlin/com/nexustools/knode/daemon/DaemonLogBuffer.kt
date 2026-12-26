@@ -3,7 +3,7 @@ package com.nexustools.knode.daemon
 import com.nexustools.knode.runtime.KNodePlatformLock
 
 /**
- * Thread-safe bounded ring buffer storing [DaemonLogEntry] items with severity and text filtering.
+ * Thread-safe bounded ring buffer storing [DaemonLogEntry] items with severity, scope, and text filtering.
  */
 class DaemonLogBuffer(
     capacity: Int = 2_000
@@ -94,16 +94,34 @@ class DaemonLogBuffer(
 
     fun filter(
         minimumLevel: DaemonLogLevel = DaemonLogLevel.TRACE,
-        searchQuery: String = ""
+        searchQuery: String = "",
+        scopeQuery: String = ""
     ): List<DaemonLogEntry> = lock.withLock {
-        val needle = searchQuery.trim()
+        val searchNeedle = searchQuery.trim()
+        val scopeNeedle = scopeQuery.trim()
         entries.filter { entry ->
-            entry.level.matchesMinimum(minimumLevel) &&
-                (needle.isEmpty() ||
-                    entry.message.contains(needle, ignoreCase = true) ||
-                    entry.source.contains(needle, ignoreCase = true) ||
-                    entry.level.label.contains(needle, ignoreCase = true))
+            matchesFilter(entry, minimumLevel, scopeNeedle, searchNeedle)
         }
+    }
+
+    fun since(
+        afterSequence: Long,
+        minimumLevel: DaemonLogLevel = DaemonLogLevel.TRACE,
+        scopeQuery: String = "",
+        searchQuery: String = "",
+        limit: Int = capacity
+    ): List<DaemonLogEntry> = lock.withLock {
+        if (limit <= 0 || entries.isEmpty()) return@withLock emptyList()
+        val scopeNeedle = scopeQuery.trim()
+        val searchNeedle = searchQuery.trim()
+        val out = ArrayList<DaemonLogEntry>()
+        for (entry in entries) {
+            if (entry.sequence > afterSequence && matchesFilter(entry, minimumLevel, scopeNeedle, searchNeedle)) {
+                out.add(entry)
+                if (out.size >= limit) break
+            }
+        }
+        out
     }
 
     fun clear() {
@@ -114,6 +132,35 @@ class DaemonLogBuffer(
 
     fun exportText(
         minimumLevel: DaemonLogLevel = DaemonLogLevel.TRACE,
-        searchQuery: String = ""
-    ): String = filter(minimumLevel, searchQuery).joinToString("\n") { it.formatLine() }
+        searchQuery: String = "",
+        scopeQuery: String = ""
+    ): String = filter(
+        minimumLevel = minimumLevel,
+        searchQuery = searchQuery,
+        scopeQuery = scopeQuery
+    ).joinToString("\n") { it.formatLine() }
+
+    private fun matchesFilter(
+        entry: DaemonLogEntry,
+        minimumLevel: DaemonLogLevel,
+        scopeNeedle: String,
+        searchNeedle: String
+    ): Boolean {
+        if (!entry.level.matchesMinimum(minimumLevel)) return false
+        if (scopeNeedle.isNotEmpty()) {
+            val scopeMatch = entry.source.contains(scopeNeedle, ignoreCase = true) ||
+                entry.scopes.any { it.contains(scopeNeedle, ignoreCase = true) } ||
+                entry.rawScopes.any { it.contains(scopeNeedle, ignoreCase = true) }
+            if (!scopeMatch) return false
+        }
+        if (searchNeedle.isNotEmpty()) {
+            val textMatch = entry.message.contains(searchNeedle, ignoreCase = true) ||
+                entry.source.contains(searchNeedle, ignoreCase = true) ||
+                entry.scopes.any { it.contains(searchNeedle, ignoreCase = true) } ||
+                entry.level.label.contains(searchNeedle, ignoreCase = true) ||
+                entry.loggerLevel.contains(searchNeedle, ignoreCase = true)
+            if (!textMatch) return false
+        }
+        return true
+    }
 }

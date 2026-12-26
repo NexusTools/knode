@@ -3,7 +3,6 @@ package com.nexustools.knode.nulllogger
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.model.KNodeUtilInspectOptions
 import com.nexustools.knode.modules.util.UtilInspector
-import com.nexustools.knode.runtime.KNodeProcess
 
 /**
  * Formatting utilities for timestamps, tags, scope chains, and inspected message values.
@@ -22,12 +21,17 @@ class NullLoggerFormat(
 
         companion object {
             fun fromEnv(): TagMode = when {
-                !KNodeProcess.env["LOGGER_NO_TIMESTAMP"].isNullOrEmpty() -> NO_TIMESTAMP
-                !KNodeProcess.env["LOGGER_NO_LINEDOWN"].isNullOrEmpty() -> NO_LINEDOWN
+                !PlatformNullLoggerState.getEnv("LOGGER_NO_TIMESTAMP").isNullOrEmpty() -> NO_TIMESTAMP
+                !PlatformNullLoggerState.getEnv("LOGGER_NO_LINEDOWN").isNullOrEmpty() -> NO_LINEDOWN
                 else -> DEFAULT
             }
         }
     }
+
+    /**
+     * Returns the current epoch millisecond timestamp from this format's [clock].
+     */
+    internal fun nowMs(): Long = clock()
 
     /**
      * Formats the level tag header for [level] using [tagMode] and [clock].
@@ -87,6 +91,7 @@ class NullLoggerFormat(
             when (item) {
                 is String -> sb.append(item)
                 is ColoredText -> sb.append(colorize?.invoke(item) ?: item.text)
+                is Throwable -> sb.append("${item.message ?: item::class.simpleName ?: "Throwable"}\n${item.stackTraceToString()}")
                 else -> sb.append(UtilInspector.inspect(item, opts))
             }
         }

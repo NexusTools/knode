@@ -6,5 +6,6 @@ package com.nexustools.knode.system.zlib
 enum class KNodeZlibFormat {
     DEFLATE_RAW,
     ZLIB,
-    GZIP
+    GZIP,
+    ZSTD
 }

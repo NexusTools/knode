@@ -25,6 +25,9 @@ class BluetoothManager(
     val isSupported: Boolean
         get() = currentProvider().isSupported
 
+    val supportsGattServer: Boolean
+        get() = currentProvider().supportsGattServer
+
     fun currentProvider(): BluetoothProvider = lock.withLock {
         providerOverride ?: defaultProvider ?: createPlatformBluetoothProvider().also {
             wireProviderListeners(it)

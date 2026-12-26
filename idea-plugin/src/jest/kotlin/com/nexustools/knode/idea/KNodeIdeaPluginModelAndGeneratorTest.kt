@@ -42,7 +42,8 @@ val kNodeIdeaModelAndGeneratorSuite = jestSuite("KNodeIdeaModelAndGenerator") {
             expect(KNodeExtensionModule.GAMEPAD.supportsAny(webOnly)).toBe(true)
             expect(KNodeExtensionModule.NULLLOGGER.supportsAny(webOnly)).toBe(true)
             expect(KNodeExtensionModule.FETCHCACHE.supportsAny(webOnly)).toBe(true)
-            expect(KNodeExtensionModule.AITOOLING.supportsAny(webOnly)).toBe(true)
+            expect(KNodeExtensionModule.AITOOLING_COMMON.supportsAny(webOnly)).toBe(true)
+            expect(KNodeExtensionModule.AITOOLING_COPILOT.supportsAny(webOnly)).toBe(true)
             expect(KNodeExtensionModule.DAEMON.supportsAny(webOnly)).toBe(true)
             expect(KNodeExtensionModule.LOCATION.supportsAny(webOnly)).toBe(true)
             expect(KNodeExtensionModule.USB.supportsAny(webOnly)).toBe(true)
@@ -57,7 +58,8 @@ val kNodeIdeaModelAndGeneratorSuite = jestSuite("KNodeIdeaModelAndGenerator") {
             expect(KNodeExtensionModule.findByIdOrNull(":extensions:gamepad")).toBe(KNodeExtensionModule.GAMEPAD)
             expect(KNodeExtensionModule.findByIdOrNull(":extensions:nulllogger")).toBe(KNodeExtensionModule.NULLLOGGER)
             expect(KNodeExtensionModule.findByIdOrNull(":extensions:fetchcache")).toBe(KNodeExtensionModule.FETCHCACHE)
-            expect(KNodeExtensionModule.findByIdOrNull(":extensions:aitooling")).toBe(KNodeExtensionModule.AITOOLING)
+            expect(KNodeExtensionModule.findByIdOrNull(":extensions:aitooling:common")).toBe(KNodeExtensionModule.AITOOLING_COMMON)
+            expect(KNodeExtensionModule.findByIdOrNull(":extensions:aitooling:copilot")).toBe(KNodeExtensionModule.AITOOLING_COPILOT)
             expect(KNodeExtensionModule.findByIdOrNull(":extensions:ai")).toBeNull()
             expect(KNodeExtensionModule.findByIdOrNull(":extensions:daemon")).toBe(KNodeExtensionModule.DAEMON)
             expect(KNodeExtensionModule.findByIdOrNull(":extensions:location")).toBe(KNodeExtensionModule.LOCATION)
@@ -69,7 +71,8 @@ val kNodeIdeaModelAndGeneratorSuite = jestSuite("KNodeIdeaModelAndGenerator") {
             expect(KNodeExtensionModule.GAMEPAD.category).toBe(KNodeExtensionModule.Category.INPUT)
             expect(KNodeExtensionModule.NULLLOGGER.category).toBe(KNodeExtensionModule.Category.SYSTEM)
             expect(KNodeExtensionModule.FETCHCACHE.category).toBe(KNodeExtensionModule.Category.NETWORK)
-            expect(KNodeExtensionModule.AITOOLING.category).toBe(KNodeExtensionModule.Category.AI)
+            expect(KNodeExtensionModule.AITOOLING_COMMON.category).toBe(KNodeExtensionModule.Category.AI)
+            expect(KNodeExtensionModule.AITOOLING_ANTIGRAVITY.category).toBe(KNodeExtensionModule.Category.AI)
             expect(KNodeExtensionModule.DAEMON.category).toBe(KNodeExtensionModule.Category.SYSTEM)
             expect(KNodeExtensionModule.LOCATION.category).toBe(KNodeExtensionModule.Category.DEVICE)
             expect(KNodeExtensionModule.USB.category).toBe(KNodeExtensionModule.Category.DEVICE)
@@ -80,13 +83,14 @@ val kNodeIdeaModelAndGeneratorSuite = jestSuite("KNodeIdeaModelAndGenerator") {
             val expandedFetchCache = KNodeExtensionModule.expandDependencies(setOf(KNodeExtensionModule.FETCHCACHE))
             expect(expandedFetchCache).toEqual(setOf(KNodeExtensionModule.NULLLOGGER, KNodeExtensionModule.FETCHCACHE))
 
-            val expandedAiTooling = KNodeExtensionModule.expandDependencies(setOf(KNodeExtensionModule.AITOOLING))
+            val expandedAiTooling = KNodeExtensionModule.expandDependencies(setOf(KNodeExtensionModule.AITOOLING_COPILOT))
             expect(expandedAiTooling).toEqual(
                 setOf(
                     KNodeExtensionModule.NULLLOGGER,
                     KNodeExtensionModule.BINARY_CODECS,
                     KNodeExtensionModule.SCHEMA,
-                    KNodeExtensionModule.AITOOLING
+                    KNodeExtensionModule.AITOOLING_COMMON,
+                    KNodeExtensionModule.AITOOLING_COPILOT
                 )
             )
         }

@@ -5,6 +5,9 @@ import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
+import com.nexustools.knode.nulllogger.LoggerLevel
+import com.nexustools.knode.nulllogger.NullLogger
+import com.nexustools.knode.nulllogger.SilentLoggerBackend
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -330,5 +333,76 @@ val daemonHostAndLaunchContractSuite: JestSuiteNode = jestSuite("DaemonHostAndLa
             cancellationPropagated = true
         }
         expect(cancellationPropagated).toBe(true)
+    }
+
+    it("DaemonHost captures NullLogger logs (including early capture and Throwable stack traces), streams EVENT_LOG, serves fallback GET_LOGS, and detaches on stop", timeoutMs = 5_000L) {
+        NullLogger.reset()
+        NullLogger.active = SilentLoggerBackend()
+        NullLogger.setMinLevel(LoggerLevel.INFORMATION)
+
+        val earlyCapture = DaemonHost.installEarlyLogCapture(capacity = 50, minLevel = LoggerLevel.DEBUGGING)
+        NullLogger("cyan:Boot").debug("early boot probe")
+
+        val bridge = DaemonIpcBridge.createInMemory()
+        // Service intentionally uses default DaemonIpcService.logs() returning emptyList() to verify host logBuffer fallback
+        val fallbackService = object : DaemonIpcService {
+            override suspend fun health(): DaemonHealthSnapshot = DaemonHealthSnapshot(
+                state = DaemonLifecycleState.RUNNING,
+                healthy = true
+            )
+            override suspend fun metrics(): DaemonMetricsSnapshot = DaemonMetricsSnapshot(
+                daemonId = "fallback-logs-daemon",
+                state = DaemonLifecycleState.RUNNING
+            )
+            override suspend fun getConfig(): Map<String, Any?> = emptyMap()
+            override suspend fun updateConfig(values: Map<String, Any?>): Boolean = true
+            override suspend fun triggerAction(actionId: String, payload: BinaryValue): Boolean = false
+            override suspend fun shutdown(gracefulTimeoutMs: Long): Boolean = true
+        }
+
+        val host = DaemonHost(
+            bridge = bridge,
+            service = fallbackService,
+            earlyCapture = earlyCapture
+        )
+
+        try {
+            val streamedLogs = mutableListOf<DaemonLogEntry>()
+            bridge.onEvent { ev ->
+                if (ev.eventName == DaemonIpcOp.EVENT_LOG) {
+                    DaemonIpcBridge.decodeLogEntry(ev.payload)?.let { streamedLogs += it }
+                }
+            }
+
+            host.start(DaemonLaunchContract(endpointName = "nulllogger-relay-ep", runtimeDir = ""))
+            expect(bridge.connectClient("nulllogger-relay-ep")).toBe(true)
+
+            NullLogger("green:Sync", "Worker").info("sync online")
+            NullLogger("Sync").error("failure:", IllegalStateException("socket reset"))
+
+            expect(streamedLogs.any { it.message == "sync online" && it.scopes == listOf("Sync", "Worker") }).toBe(true)
+            val errEntry = streamedLogs.firstOrNull { it.level == DaemonLogLevel.ERROR }
+            expect(errEntry).toBeNotNull()
+            expect(errEntry!!.message).toContain("socket reset")
+            expect(errEntry.message).toContain("IllegalStateException")
+
+            val allLogs = bridge.getLogs()
+            expect(allLogs.any { it.message == "early boot probe" && it.scopes == listOf("Boot") }).toBe(true)
+
+            val afterFirst = bridge.getLogs(afterSequence = 1L, scopeQuery = "worker")
+            expect(afterFirst.size).toEqual(1)
+            expect(afterFirst[0].message).toBe("sync online")
+            expect(afterFirst[0].rawScopes).toEqual(listOf("green:Sync", "Worker"))
+            expect(afterFirst[0].loggerLevel).toBe(LoggerLevel.INFORMATION.name)
+
+            val sizeBeforeStop = host.logBuffer.size
+            host.stop()
+            NullLogger("Sync").error("after stop should not be captured")
+            expect(host.logBuffer.size).toEqual(sizeBeforeStop)
+        } finally {
+            host.stop()
+            bridge.close()
+            NullLogger.reset()
+        }
     }
 }

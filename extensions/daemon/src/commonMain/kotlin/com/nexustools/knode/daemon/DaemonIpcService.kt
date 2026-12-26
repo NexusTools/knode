@@ -14,7 +14,7 @@ interface DaemonIpcService {
         minimumLevel: DaemonLogLevel = DaemonLogLevel.TRACE,
         searchQuery: String = "",
         limit: Int = 500
-    ): List<DaemonLogEntry>
+    ): List<DaemonLogEntry> = emptyList()
 
     suspend fun getConfig(): Map<String, Any?>
 

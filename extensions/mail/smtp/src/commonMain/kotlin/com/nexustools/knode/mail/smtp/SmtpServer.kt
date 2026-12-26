@@ -28,7 +28,8 @@ open class SmtpServer(
     val deliveryHandler: SmtpDeliveryHandler = SmtpDeliveryHandler { _, _, _, _ ->
         SmtpResponse.single(250, "2.0.0 Ok: queued")
     },
-    val eventLoop: KNodeEventLoop = KNodeEventLoop.current()
+    val eventLoop: KNodeEventLoop = KNodeEventLoop.current(),
+    val recipientValidator: SmtpRecipientValidator? = null
 ) : KNodeEventEmitter() {
     private val lock = KNodePlatformLock()
     private var server: KNodeNetServer? = null
@@ -105,7 +106,8 @@ open class SmtpServer(
             options = options,
             authenticator = authenticator,
             deliveryHandler = deliveryHandler,
-            eventLoop = eventLoop
+            eventLoop = eventLoop,
+            recipientValidator = recipientValidator
         )
         lock.withLock { sessions.add(session) }
         emit("connection", session)

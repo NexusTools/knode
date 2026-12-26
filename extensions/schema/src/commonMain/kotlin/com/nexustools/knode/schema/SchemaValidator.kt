@@ -97,7 +97,16 @@ sealed interface SchemaValidator {
         val message: String = "Invalid value",
         val predicate: (Any?, SchemaEvalContext) -> Boolean
     ) : SchemaValidator {
+        private var customValidate: ((Any?, SchemaEvalContext, String) -> String?)? = null
+
+        internal constructor(
+            delegate: (Any?, SchemaEvalContext, String) -> String?
+        ) : this(message = "Invalid value", predicate = { _, _ -> true }) {
+            this.customValidate = delegate
+        }
+
         override fun validate(value: Any?, context: SchemaEvalContext, fieldLabel: String): String? =
-            if (predicate(value, context)) null else message
+            customValidate?.invoke(value, context, fieldLabel)
+                ?: if (predicate(value, context)) null else message
     }
 }

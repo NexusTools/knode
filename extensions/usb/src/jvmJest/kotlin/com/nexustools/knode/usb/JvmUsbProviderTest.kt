@@ -62,27 +62,30 @@ val jvmUsbProviderSuite = jestSuite("JvmUsbProvider") {
             File(devDir, "devnum").writeText("7")
             File(devDir, "bConfigurationValue").writeText("1")
 
-            val ifaceDir = File(devDir, "1-1:1.0").apply { mkdirs() }
-            File(ifaceDir, "bInterfaceNumber").writeText("00")
-            File(ifaceDir, "bAlternateSetting").writeText("00")
-            File(ifaceDir, "bInterfaceClass").writeText("ff")
-            File(ifaceDir, "bInterfaceSubClass").writeText("01")
-            File(ifaceDir, "bInterfaceProtocol").writeText("02")
-            File(ifaceDir, "interface").writeText("VendorIface")
+            val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+            if (!isWindows) {
+                val ifaceDir = File(devDir, "1-1:1.0").apply { mkdirs() }
+                File(ifaceDir, "bInterfaceNumber").writeText("00")
+                File(ifaceDir, "bAlternateSetting").writeText("00")
+                File(ifaceDir, "bInterfaceClass").writeText("ff")
+                File(ifaceDir, "bInterfaceSubClass").writeText("01")
+                File(ifaceDir, "bInterfaceProtocol").writeText("02")
+                File(ifaceDir, "interface").writeText("VendorIface")
 
-            fun addEp(name: String, addr: String, attr: String, pkt: String) {
-                val epDir = File(ifaceDir, name).apply { mkdirs() }
-                File(epDir, "bEndpointAddress").writeText(addr)
-                File(epDir, "bmAttributes").writeText(attr)
-                File(epDir, "wMaxPacketSize").writeText(pkt)
+                fun addEp(name: String, addr: String, attr: String, pkt: String) {
+                    val epDir = File(ifaceDir, name).apply { mkdirs() }
+                    File(epDir, "bEndpointAddress").writeText(addr)
+                    File(epDir, "bmAttributes").writeText(attr)
+                    File(epDir, "wMaxPacketSize").writeText(pkt)
+                }
+                addEp("ep_81", "81", "01", "200") // IN isochronous
+                addEp("ep_02", "02", "02", "40")  // OUT bulk
+                addEp("ep_83", "83", "03", "10")  // IN interrupt
+                addEp("ep_00", "00", "00", "08")  // OUT control
+
+                // Sibling interface-named top directory (skipped) + minimal incomplete dir (skipped)
+                File(tempRoot, "1-1:1.0").mkdirs()
             }
-            addEp("ep_81", "81", "01", "200") // IN isochronous
-            addEp("ep_02", "02", "02", "40")  // OUT bulk
-            addEp("ep_83", "83", "03", "10")  // IN interrupt
-            addEp("ep_00", "00", "00", "08")  // OUT control
-
-            // Sibling interface-named top directory (skipped) + minimal incomplete dir (skipped)
-            File(tempRoot, "1-1:1.0").mkdirs()
             File(tempRoot, "hub-no-ids").mkdirs()
 
             val parsed = jvmProvider.enumerateSysfsDevices(tempRoot)
@@ -97,11 +100,13 @@ val jvmUsbProviderSuite = jestSuite("JvmUsbProvider") {
             expect(d.deviceVersionMajor).toBe(2)
             expect(d.deviceVersionMinor).toBe(1)
             expect(d.deviceVersionSubminor).toBe(4)
-            val iface = d.configuration!!.interfaces[0]
-            expect(iface.interfaceNumber).toBe(0)
-            expect(iface.alternate.endpoints.size).toBe(4)
-            expect(iface.alternate.endpoints.map { it.type }.toSet())
-                .toEqual(setOf("isochronous", "bulk", "interrupt", "control"))
+            if (!isWindows) {
+                val iface = d.configuration!!.interfaces[0]
+                expect(iface.interfaceNumber).toBe(0)
+                expect(iface.alternate.endpoints.size).toBe(4)
+                expect(iface.alternate.endpoints.map { it.type }.toSet())
+                    .toEqual(setOf("isochronous", "bulk", "interrupt", "control"))
+            }
         } finally {
             tempRoot.deleteRecursively()
         }

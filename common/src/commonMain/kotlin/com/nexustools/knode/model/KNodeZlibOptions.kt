@@ -13,5 +13,7 @@ data class KNodeZlibOptions(
     val level: Int = KNodeZlibConstants.Z_DEFAULT_COMPRESSION,
     val memLevel: Int = 8,
     val strategy: Int = KNodeZlibConstants.Z_DEFAULT_STRATEGY,
-    val dictionary: KNodeBuffer? = null
+    val dictionary: KNodeBuffer? = null,
+    val params: Map<Int, Int> = emptyMap(),
+    val maxOutputLength: Int? = null
 )

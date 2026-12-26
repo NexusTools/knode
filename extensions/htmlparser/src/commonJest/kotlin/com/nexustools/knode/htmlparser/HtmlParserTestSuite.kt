@@ -432,15 +432,22 @@ val htmlParserSuite = jestSuite("HtmlParser") {
             val stream2 = HtmlParserStream(domHandler2)
             var pipedBytes = -1L
             var pipeErr: Throwable? = null
-            loop2.withCurrent {
+            val pipePromise = loop2.withCurrent {
                 val src = KNodeStream.readableFromBuffer(
                     KNodeBuffer.from("<article><h1>Piped &mdash; HTML</h1></article>")
                 )
                 src.pipe(stream2)
-                    .then { pipedBytes = it }
-                    .catchError { pipeErr = it }
+                    .then {
+                        pipedBytes = it
+                        it
+                    }
+                    .catchError {
+                        pipeErr = it
+                        -1L
+                    }
             }
             loop2.run()
+            pipePromise.await()
 
             expect(pipeErr).toBeNull()
             expect(pipedBytes).toEqual(46L)

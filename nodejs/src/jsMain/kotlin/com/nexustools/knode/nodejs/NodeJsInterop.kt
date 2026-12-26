@@ -123,11 +123,14 @@ internal actual fun mapJsFailure(rawError: JsAny?, fallbackMessage: String): Thr
     if (name == "AbortError" || code == "ABORT_ERR") {
         return KNodeAbortError(reason = e.cause ?: message, message = message)
     }
-    if (code != null && !hasStatusOrSignal && e.errno is Number && e.syscall is String) {
+    val isZlibSysError = code != null && (
+        code.startsWith("ZSTD_") || code.startsWith("Z_") || code.startsWith("ERR_ZLIB_")
+    )
+    if (code != null && !hasStatusOrSignal && e.errno is Number && (e.syscall is String || isZlibSysError)) {
         return KNodeSystemException(
             code = code,
             errno = (e.errno as Number).toInt(),
-            syscall = e.syscall as String,
+            syscall = (e.syscall as? String) ?: "zlib",
             path = e.path as? String,
             dest = e.dest as? String,
             message = message

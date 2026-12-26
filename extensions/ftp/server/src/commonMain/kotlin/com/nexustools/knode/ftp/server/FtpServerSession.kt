@@ -73,6 +73,8 @@ class FtpServerSession internal constructor(
     private var protectionLevel: FtpProtectionLevel = FtpProtectionLevel.CLEAR
     private var pendingUsername: String? = null
     private var authResult: FtpAuthResult? = null
+    private val activeFilesystem: FtpFilesystem
+        get() = authResult?.filesystem ?: filesystem
     private var currentDir: String = "/"
     private var transferMode: FtpTransferMode = FtpTransferMode.BINARY
     private var restartOffset: Long = 0L
@@ -457,8 +459,8 @@ class FtpServerSession internal constructor(
     }
 
     private suspend fun handleCwd(target: String) {
-        val next = filesystem.resolvePath(currentDir, target)
-        val st = filesystem.stat(next)
+        val next = activeFilesystem.resolvePath(currentDir, target)
+        val st = activeFilesystem.stat(next)
         if (st == null || !st.isDirectory) {
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Directory not found: $next"))
         } else {
@@ -472,8 +474,8 @@ class FtpServerSession internal constructor(
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Read-only account"))
             return
         }
-        val target = filesystem.resolvePath(currentDir, arg ?: "")
-        if (filesystem.mkdir(target)) {
+        val target = activeFilesystem.resolvePath(currentDir, arg ?: "")
+        if (activeFilesystem.mkdir(target)) {
             sendReply(FtpReply.single(FtpReplyCode.PATHNAME_CREATED.code, "\"${escapeQuotes(target)}\" created."))
         } else {
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Unable to create directory $target"))
@@ -485,8 +487,8 @@ class FtpServerSession internal constructor(
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Read-only account"))
             return
         }
-        val target = filesystem.resolvePath(currentDir, arg ?: "")
-        if (filesystem.rmdir(target)) {
+        val target = activeFilesystem.resolvePath(currentDir, arg ?: "")
+        if (activeFilesystem.rmdir(target)) {
             sendReply(FtpReply.of(FtpReplyCode.REQUESTED_FILE_ACTION_OK, "Directory removed"))
         } else {
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Unable to remove directory $target"))
@@ -498,8 +500,8 @@ class FtpServerSession internal constructor(
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Read-only account"))
             return
         }
-        val target = filesystem.resolvePath(currentDir, arg ?: "")
-        if (filesystem.delete(target)) {
+        val target = activeFilesystem.resolvePath(currentDir, arg ?: "")
+        if (activeFilesystem.delete(target)) {
             sendReply(FtpReply.of(FtpReplyCode.REQUESTED_FILE_ACTION_OK, "File deleted"))
         } else {
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "File not found: $target"))
@@ -511,8 +513,8 @@ class FtpServerSession internal constructor(
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Read-only account"))
             return
         }
-        val target = filesystem.resolvePath(currentDir, arg ?: "")
-        if (filesystem.stat(target) == null) {
+        val target = activeFilesystem.resolvePath(currentDir, arg ?: "")
+        if (activeFilesystem.stat(target) == null) {
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Source not found: $target"))
         } else {
             renameFromPath = target
@@ -531,8 +533,8 @@ class FtpServerSession internal constructor(
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Read-only account"))
             return
         }
-        val to = filesystem.resolvePath(currentDir, arg ?: "")
-        if (filesystem.rename(from, to)) {
+        val to = activeFilesystem.resolvePath(currentDir, arg ?: "")
+        if (activeFilesystem.rename(from, to)) {
             sendReply(FtpReply.of(FtpReplyCode.REQUESTED_FILE_ACTION_OK, "Rename successful"))
         } else {
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Rename failed"))
@@ -540,8 +542,8 @@ class FtpServerSession internal constructor(
     }
 
     private suspend fun handleSize(arg: String?) {
-        val target = filesystem.resolvePath(currentDir, arg ?: "")
-        val st = filesystem.stat(target)
+        val target = activeFilesystem.resolvePath(currentDir, arg ?: "")
+        val st = activeFilesystem.stat(target)
         if (st == null || st.isDirectory) {
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Not a regular file: $target"))
         } else {
@@ -550,8 +552,8 @@ class FtpServerSession internal constructor(
     }
 
     private suspend fun handleMdtm(arg: String?) {
-        val target = filesystem.resolvePath(currentDir, arg ?: "")
-        val st = filesystem.stat(target)
+        val target = activeFilesystem.resolvePath(currentDir, arg ?: "")
+        val st = activeFilesystem.stat(target)
         if (st == null || st.isDirectory) {
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "File not found: $target"))
         } else {
@@ -609,8 +611,8 @@ class FtpServerSession internal constructor(
     }
 
     private suspend fun handleMlst(arg: String?) {
-        val target = if (arg.isNullOrBlank()) currentDir else filesystem.resolvePath(currentDir, arg)
-        val entry = filesystem.stat(target)
+        val target = if (arg.isNullOrBlank()) currentDir else activeFilesystem.resolvePath(currentDir, arg)
+        val entry = activeFilesystem.stat(target)
         if (entry == null) {
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Path not found: $target"))
         } else {
@@ -622,8 +624,8 @@ class FtpServerSession internal constructor(
     private suspend fun handleList(arg: String?, namesOnly: Boolean, machine: Boolean) {
         val rawArg = arg?.trim().orEmpty()
         val effectiveTarget = if (rawArg.startsWith("-")) "" else rawArg
-        val target = if (effectiveTarget.isEmpty()) currentDir else filesystem.resolvePath(currentDir, effectiveTarget)
-        val entries = filesystem.list(target)
+        val target = if (effectiveTarget.isEmpty()) currentDir else activeFilesystem.resolvePath(currentDir, effectiveTarget)
+        val entries = activeFilesystem.list(target)
         val text = buildListingPayload(entries, namesOnly, machine)
         val dataSock = acquireDataSocket(FtpCommand.LIST)
         sendReply(FtpReply.of(FtpReplyCode.FILE_STATUS_OK_OPENING_DATA, "Here comes the directory listing"))
@@ -643,8 +645,8 @@ class FtpServerSession internal constructor(
     private suspend fun handleRetr(arg: String?) {
         val offset = restartOffset
         restartOffset = 0L
-        val target = filesystem.resolvePath(currentDir, arg ?: "")
-        val readable = filesystem.openRead(target, offset)
+        val target = activeFilesystem.resolvePath(currentDir, arg ?: "")
+        val readable = activeFilesystem.openRead(target, offset)
         val dataSock = acquireDataSocket(FtpCommand.RETR)
         transferAborted = false
         server.emit("transferStart", this, FtpCommand.RETR, target, offset)
@@ -672,8 +674,8 @@ class FtpServerSession internal constructor(
             sendReply(FtpReply.of(FtpReplyCode.ACTION_NOT_TAKEN_FILE_UNAVAILABLE, "Read-only account"))
             return
         }
-        val target = filesystem.resolvePath(currentDir, arg ?: "")
-        val writable = filesystem.openWrite(target, offset, append)
+        val target = activeFilesystem.resolvePath(currentDir, arg ?: "")
+        val writable = activeFilesystem.openWrite(target, offset, append)
         val dataSock = acquireDataSocket(if (append) FtpCommand.APPE else FtpCommand.STOR)
         transferAborted = false
         server.emit("transferStart", this, if (append) FtpCommand.APPE else FtpCommand.STOR, target, offset)

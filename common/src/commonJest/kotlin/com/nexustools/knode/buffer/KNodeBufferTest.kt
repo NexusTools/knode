@@ -345,7 +345,7 @@ val knodeBufferSuite = jestSuite("KNodeBuffer") {
             expect(KNodeBuffer.from("ab").lastIndexOf("", byteOffset = -5)).toBe(-1)
 
             // Zero-alloc UTF-8 byteLength across 1, 2, 3, 4-byte & lone surrogate codepoints
-            val utfSample = "a\u00E9\u20AC\uD83D\uDE80${0xD800.toChar()}"
+            val utfSample = "a\u00E9\u20AC\uD83D\uDE80" + charArrayOf(0xD800.toChar()).concatToString()
             expect(KNodeBuffer.byteLength(utfSample, KNodeBufferEncoding.UTF8))
                 .toBe(1 + 2 + 3 + 4 + 3)
             expect(KNodeBuffer.from("", KNodeBufferEncoding.HEX).length).toBe(0)

@@ -195,17 +195,46 @@ internal object KNodeBuiltinExtensionCatalog {
             aliases = listOf("fetchcache")
         ),
         Descriptor(
-            modulePath = KNodeExtensionsConfig.MODULE_AITOOLING,
-            uniqueName = "com.nexustools.knode.extensions:aitooling",
-            sharedLibStem = "knode-ext-aitooling",
-            requirementLabel = "extension:aitooling",
+            modulePath = KNodeExtensionsConfig.MODULE_AITOOLING_COMMON,
+            uniqueName = "com.nexustools.knode.extensions.aitooling:common",
+            sharedLibStem = "knode-ext-aitooling-common",
+            requirementLabel = "extension:aitooling:common",
             requiredBuiltinModules = listOf("http", "https", "fetch", "url", "fs", "path", "os", "crypto"),
             additionalExtensionDependencies = listOf(
                 KNodeExtensionsConfig.MODULE_NULLLOGGER,
                 KNodeExtensionsConfig.MODULE_BINARY_CODECS,
                 KNodeExtensionsConfig.MODULE_SCHEMA
             ),
-            aliases = listOf("aitooling")
+            aliases = listOf("aitooling", "aitooling:common", "aitooling-common")
+        ),
+        aitoolingProviderDescriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_AITOOLING_OPENAI,
+            provider = "openai"
+        ),
+        aitoolingProviderDescriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_AITOOLING_CLAUDE,
+            provider = "claude"
+        ),
+        aitoolingProviderDescriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_AITOOLING_GEMINI,
+            provider = "gemini"
+        ),
+        aitoolingProviderDescriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_AITOOLING_GROK,
+            provider = "grok"
+        ),
+        aitoolingProviderDescriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_AITOOLING_LMSTUDIO,
+            provider = "lmstudio"
+        ),
+        aitoolingProviderDescriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_AITOOLING_ANTIGRAVITY,
+            provider = "antigravity",
+            extraBuiltinModules = listOf("child-process")
+        ),
+        aitoolingProviderDescriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_AITOOLING_COPILOT,
+            provider = "copilot"
         ),
         Descriptor(
             modulePath = KNodeExtensionsConfig.MODULE_DAEMON,
@@ -214,6 +243,7 @@ internal object KNodeBuiltinExtensionCatalog {
             requirementLabel = "extension:daemon",
             requiredBuiltinModules = listOf("fs", "path", "os"),
             additionalExtensionDependencies = listOf(
+                KNodeExtensionsConfig.MODULE_NULLLOGGER,
                 KNodeExtensionsConfig.MODULE_BINARY_CODECS,
                 KNodeExtensionsConfig.MODULE_IPC
             ),
@@ -238,6 +268,18 @@ internal object KNodeBuiltinExtensionCatalog {
             aliases = listOf("bluetooth", "ble")
         ),
         Descriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_WIFI,
+            uniqueName = "com.nexustools.knode.extensions:wifi",
+            sharedLibStem = "knode-ext-wifi",
+            aliases = listOf("wifi", "wlan")
+        ),
+        Descriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_SERIAL,
+            uniqueName = "com.nexustools.knode.extensions:serial",
+            sharedLibStem = "knode-ext-serial",
+            aliases = listOf("serial", "webserial")
+        ),
+        Descriptor(
             modulePath = KNodeExtensionsConfig.MODULE_WEBAUTHN,
             uniqueName = "com.nexustools.knode.extensions:webauthn",
             sharedLibStem = "knode-ext-webauthn",
@@ -251,7 +293,118 @@ internal object KNodeBuiltinExtensionCatalog {
             sharedLibStem = "knode-ext-schema",
             additionalExtensionDependencies = listOf(KNodeExtensionsConfig.MODULE_BINARY_CODECS),
             aliases = listOf("schema")
+        ),
+        Descriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_OPC,
+            uniqueName = "com.nexustools.knode.extensions:opc",
+            sharedLibStem = "knode-ext-opc",
+            excludedOnWeb = false,
+            requiredBuiltinModules = listOf("zlib", "fs", "path", "stream"),
+            additionalExtensionDependencies = listOf(
+                KNodeExtensionsConfig.MODULE_HTMLPARSER,
+                KNodeExtensionsConfig.MODULE_BINARY_CODECS,
+                KNodeExtensionsConfig.MODULE_NULLLOGGER
+            ),
+            aliases = listOf("opc")
+        ),
+        Descriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_AST_COMMON,
+            uniqueName = "com.nexustools.knode.extensions.ast:common",
+            sharedLibStem = "knode-ext-ast-common",
+            excludedOnWeb = false,
+            contributorTrigger = false,
+            aliases = listOf("ast", "ast:common", "ast-common")
+        ),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_KOTLIN, "kotlin"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_JAVA, "java"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_JAVASCRIPT, "javascript"),
+        astLanguageDescriptor(
+            KNodeExtensionsConfig.MODULE_AST_TYPESCRIPT,
+            "typescript",
+            extraDeps = listOf(KNodeExtensionsConfig.MODULE_AST_JAVASCRIPT)
+        ),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_PHP, "php"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_SWIFT, "swift"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_PYTHON, "python"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_C, "c"),
+        astLanguageDescriptor(
+            KNodeExtensionsConfig.MODULE_AST_CPP,
+            "cpp",
+            extraDeps = listOf(KNodeExtensionsConfig.MODULE_AST_C)
+        ),
+        astLanguageDescriptor(
+            KNodeExtensionsConfig.MODULE_AST_OBJC,
+            "objc",
+            extraDeps = listOf(KNodeExtensionsConfig.MODULE_AST_C, KNodeExtensionsConfig.MODULE_AST_CPP)
+        ),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_CSHARP, "csharp"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_RUST, "rust"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_GO, "go"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_DART, "dart"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_RUBY, "ruby"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_SQL, "sql"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_HTML, "html"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_CSS, "css"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_JSON, "json"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_YAML, "yaml"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_TOML, "toml"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_MARKDOWN, "markdown"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_SHELL, "shell"),
+        astLanguageDescriptor(KNodeExtensionsConfig.MODULE_AST_GLSL, "glsl"),
+        Descriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_CODEANALYSIS,
+            uniqueName = "com.nexustools.knode.extensions:codeanalysis",
+            sharedLibStem = "knode-ext-codeanalysis",
+            excludedOnWeb = false,
+            requiredBuiltinModules = listOf("fs", "path", "crypto"),
+            additionalExtensionDependencies = listOf(
+                KNodeExtensionsConfig.MODULE_AST_COMMON,
+                KNodeExtensionsConfig.MODULE_NULLLOGGER,
+                KNodeExtensionsConfig.MODULE_BINARY_CODECS
+            ),
+            aliases = listOf("codeanalysis", "code-analysis")
+        ),
+        Descriptor(
+            modulePath = KNodeExtensionsConfig.MODULE_EXPRESS,
+            uniqueName = "com.nexustools.knode.extensions:express",
+            sharedLibStem = "knode-ext-express",
+            excludedOnWeb = true,
+            requirementLabel = "extension:express",
+            requiredBuiltinModules = listOf("http", "https", "net", "tls", "fs", "path", "url", "querystring", "crypto", "zlib", "stream"),
+            additionalExtensionDependencies = listOf(KNodeExtensionsConfig.MODULE_NULLLOGGER),
+            aliases = listOf("express")
         )
+    )
+
+    private fun aitoolingProviderDescriptor(
+        modulePath: String,
+        provider: String,
+        extraBuiltinModules: List<String> = emptyList()
+    ): Descriptor = Descriptor(
+        modulePath = modulePath,
+        uniqueName = "com.nexustools.knode.extensions.aitooling:$provider",
+        sharedLibStem = "knode-ext-aitooling-$provider",
+        excludedOnWeb = false,
+        requirementLabel = "extension:aitooling:$provider",
+        requiredBuiltinModules = listOf("http", "https", "fetch", "url") + extraBuiltinModules,
+        additionalExtensionDependencies = listOf(
+            KNodeExtensionsConfig.MODULE_AITOOLING_COMMON,
+            KNodeExtensionsConfig.MODULE_NULLLOGGER
+        ),
+        aliases = listOf("aitooling:$provider", "aitooling-$provider", provider)
+    )
+
+    private fun astLanguageDescriptor(
+        modulePath: String,
+        lang: String,
+        extraDeps: List<String> = emptyList()
+    ): Descriptor = Descriptor(
+        modulePath = modulePath,
+        uniqueName = "com.nexustools.knode.extensions.ast:$lang",
+        sharedLibStem = "knode-ext-ast-$lang",
+        excludedOnWeb = false,
+        additionalExtensionDependencies = listOf(KNodeExtensionsConfig.MODULE_AST_COMMON) + extraDeps,
+        aliases = listOf("ast:$lang", "ast-$lang")
     )
 
     val TRIGGER_MODULE_PATHS: Set<String> =

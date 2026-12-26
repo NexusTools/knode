@@ -63,6 +63,18 @@ actual object KNodeZlib : KNodeZlibModule {
     override fun brotliDecompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodeBuffer =
         KNodeBuffer.wrap(PlatformZlib.brotliDecompressSync(buffer.toByteArray(), options))
 
+    override fun zstdCompress(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodePromise<KNodeBuffer> =
+        submitAsync { zstdCompressSync(buffer, options) }
+
+    override fun zstdCompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodeBuffer =
+        KNodeBuffer.wrap(PlatformZlib.zstdCompressSync(buffer.toByteArray(), options))
+
+    override fun zstdDecompress(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodePromise<KNodeBuffer> =
+        submitAsync { zstdDecompressSync(buffer, options) }
+
+    override fun zstdDecompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodeBuffer =
+        KNodeBuffer.wrap(PlatformZlib.zstdDecompressSync(buffer.toByteArray(), options))
+
     override fun createGzip(options: KNodeZlibOptions): KNodeTransform =
         createTransform(ZlibStreamKind.GZIP, options)
 
@@ -86,6 +98,12 @@ actual object KNodeZlib : KNodeZlibModule {
 
     override fun createBrotliDecompress(options: KNodeZlibOptions): KNodeTransform =
         createTransform(ZlibStreamKind.BROTLI_DECOMPRESS, options)
+
+    override fun createZstdCompress(options: KNodeZlibOptions): KNodeTransform =
+        createTransform(ZlibStreamKind.ZSTD_COMPRESS, options)
+
+    override fun createZstdDecompress(options: KNodeZlibOptions): KNodeTransform =
+        createTransform(ZlibStreamKind.ZSTD_DECOMPRESS, options)
 
     private fun createTransform(kind: ZlibStreamKind, options: KNodeZlibOptions): KNodeTransform {
         val session = PlatformZlib.createStreamSession(kind, options)

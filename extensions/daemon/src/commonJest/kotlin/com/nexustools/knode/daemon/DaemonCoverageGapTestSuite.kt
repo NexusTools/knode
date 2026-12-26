@@ -71,7 +71,8 @@ val daemonCoverageGapSuite: JestSuiteNode = jestSuite("DaemonCoverageGapTest") {
         expect(DaemonLogLevel.fromLabel(null)).toBe(DaemonLogLevel.INFO)
         expect(DaemonLogLevel.fromLabel("debug")).toBe(DaemonLogLevel.DEBUG)
         expect(DaemonLogLevel.fromLabel("WARNING")).toBe(DaemonLogLevel.WARN)
-        expect(DaemonLogLevel.fromLabel("FATAL")).toBe(DaemonLogLevel.ERROR)
+        expect(DaemonLogLevel.fromLabel("ERR")).toBe(DaemonLogLevel.ERROR)
+        expect(DaemonLogLevel.fromLabel("FATAL")).toBe(DaemonLogLevel.FATAL)
         expect(DaemonLogLevel.fromLabel("TRACE")).toBe(DaemonLogLevel.TRACE)
 
         val unsup = UnsupportedDaemonIpcTransport()

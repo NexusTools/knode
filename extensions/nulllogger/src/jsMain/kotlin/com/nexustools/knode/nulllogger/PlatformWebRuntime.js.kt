@@ -48,4 +48,15 @@ internal actual object PlatformWebRuntime {
             js("globalThis.console && globalThis.console.error(text)")
         }
     }
+
+    actual fun enterRelayDispatch(): Boolean {
+        val s = PlatformNullLoggerState.stateStore()
+        if (s.inRelayDispatch == true) return false
+        s.inRelayDispatch = true
+        return true
+    }
+
+    actual fun exitRelayDispatch() {
+        PlatformNullLoggerState.stateStore().inRelayDispatch = false
+    }
 }

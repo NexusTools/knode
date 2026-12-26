@@ -247,29 +247,60 @@ open class KNodeMultiplatformConfigurator {
         if (!configuredAndroidHostTestTreeSet.add(androidTarget)) return
 
         val treeName = extension.testing.sourceSetTreeName.trim().ifEmpty { "jest" }
-        val withHostTestBuilderMethod = androidTarget.javaClass.methods.firstOrNull {
-            it.name == "withHostTestBuilder" && it.parameterCount == 1
-        } ?: return
+        val methods = androidTarget.javaClass.methods
+        val withHostTestBuilderFn1 = methods.firstOrNull {
+            it.name == "withHostTestBuilder" &&
+                it.parameterCount == 1 &&
+                Function1::class.java.isAssignableFrom(it.parameterTypes[0])
+        }
+        val withHostTestBuilderAction = if (withHostTestBuilderFn1 == null) {
+            methods.firstOrNull {
+                it.name == "withHostTestBuilder" &&
+                    it.parameterCount == 1 &&
+                    org.gradle.api.Action::class.java.isAssignableFrom(it.parameterTypes[0])
+            }
+        } else {
+            null
+        }
+        if (withHostTestBuilderFn1 == null && withHostTestBuilderAction == null) return
 
         try {
-            val callback: (Any) -> Unit = { builder ->
-                builder.javaClass.methods.firstOrNull {
-                    it.name == "setSourceSetTreeName" && it.parameterCount == 1 && it.parameterTypes[0] == String::class.java
-                }?.invoke(builder, treeName)
-            }
-            val configurable = withHostTestBuilderMethod.invoke(androidTarget, callback)
-            configurable?.javaClass?.methods?.firstOrNull {
-                it.name == "configure" && it.parameterCount == 1 && Function1::class.java.isAssignableFrom(it.parameterTypes[0])
-            }?.let { configureMethod ->
-                val hostTestCfg: (Any) -> Unit = { hostTest ->
-                    hostTest.javaClass.methods.firstOrNull {
-                        it.name == "setIncludeAndroidResources" && it.parameterCount == 1
-                    }?.invoke(hostTest, true)
-                    hostTest.javaClass.methods.firstOrNull {
-                        it.name == "setReturnDefaultValues" && it.parameterCount == 1
-                    }?.invoke(hostTest, true)
+            val configurable = if (withHostTestBuilderFn1 != null) {
+                val callback: (Any) -> Unit = { builder ->
+                    applyHostTestBuilderTreeName(builder, treeName)
                 }
-                configureMethod.invoke(configurable, hostTestCfg)
+                withHostTestBuilderFn1.invoke(androidTarget, callback)
+            } else {
+                withHostTestBuilderAction!!.invoke(androidTarget, org.gradle.api.Action<Any> {
+                    applyHostTestBuilderTreeName(this, treeName)
+                })
+            }
+            if (configurable != null) {
+                val cfgMethods = configurable.javaClass.methods
+                val configureFn1 = cfgMethods.firstOrNull {
+                    it.name == "configure" &&
+                        it.parameterCount == 1 &&
+                        Function1::class.java.isAssignableFrom(it.parameterTypes[0])
+                }
+                val configureAction = if (configureFn1 == null) {
+                    cfgMethods.firstOrNull {
+                        it.name == "configure" &&
+                            it.parameterCount == 1 &&
+                            org.gradle.api.Action::class.java.isAssignableFrom(it.parameterTypes[0])
+                    }
+                } else {
+                    null
+                }
+                if (configureFn1 != null) {
+                    val hostTestCfg: (Any) -> Unit = { hostTest ->
+                        applyHostTestOptions(hostTest)
+                    }
+                    configureFn1.invoke(configurable, hostTestCfg)
+                } else if (configureAction != null) {
+                    configureAction.invoke(configurable, org.gradle.api.Action<Any> {
+                        applyHostTestOptions(this)
+                    })
+                }
             }
         } catch (err: ReflectiveOperationException) {
             throw GradleException(
@@ -278,6 +309,21 @@ open class KNodeMultiplatformConfigurator {
                 err
             )
         }
+    }
+
+    private fun applyHostTestBuilderTreeName(builder: Any, treeName: String) {
+        builder.javaClass.methods.firstOrNull {
+            it.name == "setSourceSetTreeName" && it.parameterCount == 1 && it.parameterTypes[0] == String::class.java
+        }?.invoke(builder, treeName)
+    }
+
+    private fun applyHostTestOptions(hostTest: Any) {
+        hostTest.javaClass.methods.firstOrNull {
+            it.name == "setIncludeAndroidResources" && it.parameterCount == 1
+        }?.invoke(hostTest, true)
+        hostTest.javaClass.methods.firstOrNull {
+            it.name == "setReturnDefaultValues" && it.parameterCount == 1
+        }?.invoke(hostTest, true)
     }
 
     protected open fun configureSourceSetsAndDependencies(

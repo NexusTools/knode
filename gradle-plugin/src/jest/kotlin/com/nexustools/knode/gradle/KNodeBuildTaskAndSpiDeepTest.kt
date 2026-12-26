@@ -203,11 +203,16 @@ val kNodeBuildTaskAndSpiDeepSuite = jestSuite("KNodeBuildTaskAndSpiDeep") {
                         KNodeExtensionsConfig.MODULE_GAMEPAD,
                         KNodeExtensionsConfig.MODULE_NULLLOGGER,
                         KNodeExtensionsConfig.MODULE_FETCHCACHE,
-                        KNodeExtensionsConfig.MODULE_AITOOLING,
+                        KNodeExtensionsConfig.MODULE_AITOOLING_COMMON,
+                        KNodeExtensionsConfig.MODULE_AITOOLING_COPILOT,
                         KNodeExtensionsConfig.MODULE_DAEMON
                     ),
                     enabledTargetScopes = setOf(KNodeTargetScope.JVM, KNodeTargetScope.WEB)
                 )
+                val aiContrib = com.nexustools.knode.gradle.spi.KNodeAiToolingExtensionContributor()
+                val aiCalls = aiContrib.providerInstallerCalls(KNodeTargetScope.JVM, phase0Ctx)
+                expect(aiCalls).toContain("com.nexustools.knode.aitooling.copilot.CopilotAiProviderPlugin.register()")
+                expect(aiCalls).not.toContain("com.nexustools.knode.aitooling.openai.OpenAiProviderPlugin.register()")
                 val phase0Mods = contrib.requiredBuiltinModules(phase0Ctx)
                 expect(phase0Mods).toContain("dgram")
                 expect(phase0Mods).toContain("fetch")

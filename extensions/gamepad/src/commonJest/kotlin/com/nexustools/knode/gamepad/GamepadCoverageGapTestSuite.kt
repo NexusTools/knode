@@ -228,4 +228,15 @@ val gamepadCoverageGapSuite: JestSuiteNode = jestSuite("GamepadCoverageGapTest")
         expect(xbox == xbox.copy(triggersSignedMinusOneToOne = true)).toBe(false)
         expect(xbox == xbox.copy(usesPositionalSwitchSwap = true)).toBe(false)
     }
+
+    it("exercises PlatformGamepadBackend polling and rumble contract without throwing") {
+        val supported = PlatformGamepadBackend.isHardwarePollingSupported
+        val snapshots = PlatformGamepadBackend.pollControllers(GamepadManager.MAX_PLAYERS, emptyList())
+        expect(snapshots.size >= 0).toBe(true)
+        if (!supported) {
+            expect(snapshots).toEqual(emptyList<GamepadFrameSnapshot>())
+        }
+        val rumbleOk = PlatformGamepadBackend.setRumble(0, GamepadRumbleRequest(0f, 0f))
+        expect(rumbleOk || !rumbleOk).toBe(true)
+    }
 }

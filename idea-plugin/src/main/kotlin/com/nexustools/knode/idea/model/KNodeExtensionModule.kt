@@ -163,14 +163,77 @@ enum class KNodeExtensionModule(
         category = Category.NETWORK,
         dependencyIds = listOf("nulllogger")
     ),
-    AITOOLING(
+    AITOOLING_COMMON(
         id = "aitooling",
-        displayName = "AI Tooling & Agent SDK",
-        description = "Unified multi-provider LLM, streaming SSE, tool calling, schema-typed tools, MCP, and agent loop.",
+        displayName = "AI Tooling & Agent SDK (Common)",
+        description = "Unified multi-provider LLM, streaming SSE, tool calling, schema-typed tools, MCP, orchestrator, and multi-subagent coordination.",
         gradleDslCall = "aitooling()",
-        modulePath = ":extensions:aitooling",
+        modulePath = ":extensions:aitooling:common",
         category = Category.AI,
         dependencyIds = listOf("nulllogger", "binaryCodecs", "schema")
+    ),
+    AITOOLING_OPENAI(
+        id = "aitoolingOpenAi",
+        displayName = "AI Provider: OpenAI & Custom OpenAI",
+        description = "OpenAI and custom OpenAI-compatible chat/streaming/reasoning provider adapter.",
+        gradleDslCall = "aitoolingOpenAi()",
+        modulePath = ":extensions:aitooling:openai",
+        category = Category.AI,
+        dependencyIds = listOf("aitooling")
+    ),
+    AITOOLING_CLAUDE(
+        id = "aitoolingClaude",
+        displayName = "AI Provider: Anthropic Claude",
+        description = "Claude and custom Anthropic Messages API streaming/thinking provider adapter.",
+        gradleDslCall = "aitoolingClaude()",
+        modulePath = ":extensions:aitooling:claude",
+        category = Category.AI,
+        dependencyIds = listOf("aitooling")
+    ),
+    AITOOLING_GEMINI(
+        id = "aitoolingGemini",
+        displayName = "AI Provider: Google Gemini (API Key)",
+        description = "Google Gemini API-key chat/streaming/thinking provider adapter.",
+        gradleDslCall = "aitoolingGemini()",
+        modulePath = ":extensions:aitooling:gemini",
+        category = Category.AI,
+        dependencyIds = listOf("aitooling")
+    ),
+    AITOOLING_GROK(
+        id = "aitoolingGrok",
+        displayName = "AI Provider: xAI Grok",
+        description = "xAI Grok streaming and reasoning provider adapter.",
+        gradleDslCall = "aitoolingGrok()",
+        modulePath = ":extensions:aitooling:grok",
+        category = Category.AI,
+        dependencyIds = listOf("aitooling")
+    ),
+    AITOOLING_LMSTUDIO(
+        id = "aitoolingLmStudio",
+        displayName = "AI Provider: LM Studio",
+        description = "Local LM Studio OpenAI-compatible streaming and model discovery adapter.",
+        gradleDslCall = "aitoolingLmStudio()",
+        modulePath = ":extensions:aitooling:lmstudio",
+        category = Category.AI,
+        dependencyIds = listOf("aitooling")
+    ),
+    AITOOLING_ANTIGRAVITY(
+        id = "aitoolingAntigravity",
+        displayName = "AI Provider: Antigravity Bridges",
+        description = "Antigravity Connect HTTP+JSON, agy CLI, and Python SDK bridges.",
+        gradleDslCall = "aitoolingAntigravity()",
+        modulePath = ":extensions:aitooling:antigravity",
+        category = Category.AI,
+        dependencyIds = listOf("aitooling")
+    ),
+    AITOOLING_COPILOT(
+        id = "aitoolingCopilot",
+        displayName = "AI Provider: GitHub Copilot Chat",
+        description = "VS Code GitHub Copilot Device Auth, token exchange, and streaming chat adapter.",
+        gradleDslCall = "aitoolingCopilot()",
+        modulePath = ":extensions:aitooling:copilot",
+        category = Category.AI,
+        dependencyIds = listOf("aitooling")
     ),
     DAEMON(
         id = "daemon",
@@ -220,6 +283,239 @@ enum class KNodeExtensionModule(
         modulePath = ":extensions:schema",
         category = Category.DATA,
         dependencyIds = listOf("binaryCodecs")
+    ),
+    AST_COMMON(
+        id = "ast",
+        displayName = "AST Core & Language Registry",
+        description = "Zero-allocation KMP lexer/parser primitives, flat CST arena, and AstLanguageRegistry.",
+        gradleDslCall = "ast()",
+        modulePath = ":extensions:ast:common",
+        category = Category.PARSERS
+    ),
+    AST_KOTLIN(
+        id = "astKotlin",
+        displayName = "AST Parser: Kotlin",
+        description = "Kotlin lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astKotlin()",
+        modulePath = ":extensions:ast:kotlin",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_JAVA(
+        id = "astJava",
+        displayName = "AST Parser: Java",
+        description = "Java lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astJava()",
+        modulePath = ":extensions:ast:java",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_JAVASCRIPT(
+        id = "astJavaScript",
+        displayName = "AST Parser: JavaScript",
+        description = "ECMAScript/JSX lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astJavaScript()",
+        modulePath = ":extensions:ast:javascript",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_TYPESCRIPT(
+        id = "astTypeScript",
+        displayName = "AST Parser: TypeScript",
+        description = "TypeScript/TSX lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astTypeScript()",
+        modulePath = ":extensions:ast:typescript",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast", "astJavaScript")
+    ),
+    AST_PHP(
+        id = "astPhp",
+        displayName = "AST Parser: PHP",
+        description = "PHP 8 lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astPhp()",
+        modulePath = ":extensions:ast:php",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_SWIFT(
+        id = "astSwift",
+        displayName = "AST Parser: Swift",
+        description = "Swift lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astSwift()",
+        modulePath = ":extensions:ast:swift",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_PYTHON(
+        id = "astPython",
+        displayName = "AST Parser: Python",
+        description = "Python indentation lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astPython()",
+        modulePath = ":extensions:ast:python",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_C(
+        id = "astC",
+        displayName = "AST Parser: C",
+        description = "C11/C23 lexer, preprocessor, parser, CST, and outline symbols.",
+        gradleDslCall = "astC()",
+        modulePath = ":extensions:ast:c",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_CPP(
+        id = "astCpp",
+        displayName = "AST Parser: C++",
+        description = "C++20/23 lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astCpp()",
+        modulePath = ":extensions:ast:cpp",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast", "astC")
+    ),
+    AST_OBJC(
+        id = "astObjC",
+        displayName = "AST Parser: Objective-C / C++",
+        description = "Objective-C / Objective-C++ lexer, parser, CST, and outline symbols.",
+        gradleDslCall = "astObjC()",
+        modulePath = ":extensions:ast:objc",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast", "astC", "astCpp")
+    ),
+    AST_CSHARP(
+        id = "astCSharp",
+        displayName = "AST Parser: C#",
+        description = "C# lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astCSharp()",
+        modulePath = ":extensions:ast:csharp",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_RUST(
+        id = "astRust",
+        displayName = "AST Parser: Rust",
+        description = "Rust lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astRust()",
+        modulePath = ":extensions:ast:rust",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_GO(
+        id = "astGo",
+        displayName = "AST Parser: Go",
+        description = "Go lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astGo()",
+        modulePath = ":extensions:ast:go",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_DART(
+        id = "astDart",
+        displayName = "AST Parser: Dart",
+        description = "Dart lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astDart()",
+        modulePath = ":extensions:ast:dart",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_RUBY(
+        id = "astRuby",
+        displayName = "AST Parser: Ruby",
+        description = "Ruby lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astRuby()",
+        modulePath = ":extensions:ast:ruby",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_SQL(
+        id = "astSql",
+        displayName = "AST Parser: SQL",
+        description = "SQL lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astSql()",
+        modulePath = ":extensions:ast:sql",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_HTML(
+        id = "astHtml",
+        displayName = "AST Parser: HTML",
+        description = "HTML5/XML AST lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astHtml()",
+        modulePath = ":extensions:ast:html",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_CSS(
+        id = "astCss",
+        displayName = "AST Parser: CSS / SCSS",
+        description = "CSS/SCSS lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astCss()",
+        modulePath = ":extensions:ast:css",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_JSON(
+        id = "astJson",
+        displayName = "AST Parser: JSON / JSONC",
+        description = "JSON/JSONC lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astJson()",
+        modulePath = ":extensions:ast:json",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_YAML(
+        id = "astYaml",
+        displayName = "AST Parser: YAML",
+        description = "YAML lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astYaml()",
+        modulePath = ":extensions:ast:yaml",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_TOML(
+        id = "astToml",
+        displayName = "AST Parser: TOML",
+        description = "TOML lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astToml()",
+        modulePath = ":extensions:ast:toml",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_MARKDOWN(
+        id = "astMarkdown",
+        displayName = "AST Parser: Markdown",
+        description = "Markdown block/inline AST lexer, parser, CST, and outline symbols.",
+        gradleDslCall = "astMarkdown()",
+        modulePath = ":extensions:ast:markdown",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_SHELL(
+        id = "astShell",
+        displayName = "AST Parser: Shell",
+        description = "POSIX/Bash shell lexer, parser, CST, diagnostics, and outline symbols.",
+        gradleDslCall = "astShell()",
+        modulePath = ":extensions:ast:shell",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    AST_GLSL(
+        id = "astGlsl",
+        displayName = "AST Parser: GLSL",
+        description = "GLSL shader lexer, preprocessor, parser, CST, and outline symbols.",
+        gradleDslCall = "astGlsl()",
+        modulePath = ":extensions:ast:glsl",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast")
+    ),
+    CODE_ANALYSIS(
+        id = "codeAnalysis",
+        displayName = "Code Analysis & Indexing",
+        description = "Workspace-scale AST indexing, symbol resolution, and cross-file diagnostics.",
+        gradleDslCall = "codeAnalysis()",
+        modulePath = ":extensions:codeanalysis",
+        category = Category.PARSERS,
+        dependencyIds = listOf("ast", "nulllogger", "binaryCodecs")
     );
 
     enum class Category(val title: String) {

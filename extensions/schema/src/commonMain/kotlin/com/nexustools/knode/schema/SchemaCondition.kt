@@ -95,13 +95,24 @@ sealed interface SchemaCondition {
     }
 
     data class And(val conditions: List<SchemaCondition>) : SchemaCondition {
+        private var customEvaluate: ((SchemaEvalContext) -> Boolean)? = null
+        private var customPaths: (() -> Set<String>)? = null
+
         constructor(vararg conditions: SchemaCondition) : this(conditions.toList())
 
+        internal constructor(
+            evaluator: (SchemaEvalContext) -> Boolean,
+            pathsProvider: () -> Set<String>
+        ) : this(emptyList()) {
+            this.customEvaluate = evaluator
+            this.customPaths = pathsProvider
+        }
+
         override fun evaluate(context: SchemaEvalContext): Boolean =
-            conditions.all { it.evaluate(context) }
+            customEvaluate?.invoke(context) ?: conditions.all { it.evaluate(context) }
 
         override fun referencedPaths(): Set<String> =
-            conditions.flatMapTo(linkedSetOf()) { it.referencedPaths() }
+            customPaths?.invoke() ?: conditions.flatMapTo(linkedSetOf()) { it.referencedPaths() }
     }
 
     data class Or(val conditions: List<SchemaCondition>) : SchemaCondition {

@@ -118,4 +118,18 @@ object KNodeExtensionContributorRegistry {
         }
         return result
     }
+
+    /**
+     * Collects Node.js / npm packaging contributions emitted by enabled contributors for [context].
+     */
+    fun collectNodeJsContributions(
+        context: KNodeExtensionBuildContext,
+        classLoader: ClassLoader = KNodeExtensionContributor::class.java.classLoader
+    ): List<KNodeNodeJsExtensionContribution> {
+        val result = mutableListOf<KNodeNodeJsExtensionContribution>()
+        for (contributor in activeContributors(context, classLoader)) {
+            contributor.contributeNodeJs(context)?.let { result.add(it) }
+        }
+        return result
+    }
 }

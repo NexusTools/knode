@@ -919,6 +919,8 @@ internal external interface NodeZlibOptionsExternal : JsAny {
     var memLevel: Int
     var strategy: Int
     var dictionary: JsAny
+    var params: JsAny
+    var maxOutputLength: Int
 }
 
 internal external interface NodeZlibExternal : JsAny {
@@ -938,6 +940,10 @@ internal external interface NodeZlibExternal : JsAny {
     fun brotliCompressSync(buf: JsAny, opts: NodeZlibOptionsExternal): JsAny
     fun brotliDecompress(buf: JsAny, opts: NodeZlibOptionsExternal, cb: JsAny)
     fun brotliDecompressSync(buf: JsAny, opts: NodeZlibOptionsExternal): JsAny
+    fun zstdCompress(buf: JsAny, opts: NodeZlibOptionsExternal, cb: JsAny)
+    fun zstdCompressSync(buf: JsAny, opts: NodeZlibOptionsExternal): JsAny
+    fun zstdDecompress(buf: JsAny, opts: NodeZlibOptionsExternal, cb: JsAny)
+    fun zstdDecompressSync(buf: JsAny, opts: NodeZlibOptionsExternal): JsAny
 
     fun createGzip(opts: NodeZlibOptionsExternal): NodeStreamExternal
     fun createGunzip(opts: NodeZlibOptionsExternal): NodeStreamExternal
@@ -947,6 +953,8 @@ internal external interface NodeZlibExternal : JsAny {
     fun createInflateRaw(opts: NodeZlibOptionsExternal): NodeStreamExternal
     fun createBrotliCompress(opts: NodeZlibOptionsExternal): NodeStreamExternal
     fun createBrotliDecompress(opts: NodeZlibOptionsExternal): NodeStreamExternal
+    fun createZstdCompress(opts: NodeZlibOptionsExternal): NodeStreamExternal
+    fun createZstdDecompress(opts: NodeZlibOptionsExternal): NodeStreamExternal
 }
 
 // ── node:stream & node:stream/web ──

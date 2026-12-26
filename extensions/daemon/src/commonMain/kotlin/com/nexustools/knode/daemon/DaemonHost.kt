@@ -5,6 +5,8 @@ import com.nexustools.knode.events.KNodeEventListener
 import com.nexustools.knode.exception.KNodeException
 import com.nexustools.knode.io.KNodeDisposable
 import com.nexustools.knode.loop.KNodeEventLoop
+import com.nexustools.knode.nulllogger.LoggerLevel
+import com.nexustools.knode.nulllogger.NullLogger
 import com.nexustools.knode.runtime.KNodePlatformLock
 import com.nexustools.knode.runtime.KNodeProcess
 import kotlinx.coroutines.CancellationException
@@ -17,17 +19,22 @@ import kotlinx.coroutines.launch
 
 /**
  * Standardized daemon-process host binding a [DaemonIpcService] onto [DaemonIpcBridge],
- * auto-publishing entries appended to [logBuffer], managing atomic runtime metadata in
- * `runtimeDir`, handling shutdown/OS signals, and returning [DaemonExitCodes].
+ * capturing [NullLogger] events and auto-publishing entries appended to [logBuffer], managing atomic
+ * runtime metadata in `runtimeDir`, handling shutdown/OS signals, and returning [DaemonExitCodes].
  */
 class DaemonHost(
     val bridge: DaemonIpcBridge = DaemonIpcBridge(),
     val service: DaemonIpcService,
     logBufferCapacity: Int = 2_000,
     val aliases: Map<String, List<String>> = emptyMap(),
-    val logBuffer: DaemonLogBuffer = DaemonLogBuffer(logBufferCapacity),
-    private val stderrWriter: ((String) -> Unit)? = null
+    logBuffer: DaemonLogBuffer? = null,
+    private val stderrWriter: ((String) -> Unit)? = null,
+    val captureNullLogger: Boolean = true,
+    val nullLoggerMinLevel: LoggerLevel? = null,
+    val earlyCapture: DaemonEarlyLogCapture? = null
 ) {
+    val logBuffer: DaemonLogBuffer = logBuffer ?: earlyCapture?.logBuffer ?: DaemonLogBuffer(logBufferCapacity)
+
     private val lock = KNodePlatformLock()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val shutdownDeferred = CompletableDeferred<Int>()
@@ -35,6 +42,8 @@ class DaemonHost(
     private var logListenerDispose: (() -> Unit)? = null
     private var shutdownFlushDispose: (() -> Unit)? = null
     private var shutdownAfterResponseFlush: Boolean = false
+    private var activeNullLoggerRelay: DaemonNullLoggerRelay? = null
+    private var nullLoggerRelayDispose: (() -> Unit)? = null
     private var started: Boolean = false
     private var stopped: Boolean = false
 
@@ -68,7 +77,11 @@ class DaemonHost(
                 minimumLevel: DaemonLogLevel,
                 searchQuery: String,
                 limit: Int
-            ): List<DaemonLogEntry> = service.logs(minimumLevel, searchQuery, limit)
+            ): List<DaemonLogEntry> {
+                val serviceLogs = service.logs(minimumLevel, searchQuery, limit)
+                if (serviceLogs.isNotEmpty()) return serviceLogs
+                return logBuffer.filter(minimumLevel, searchQuery = searchQuery).takeLast(limit.coerceAtLeast(1))
+            }
 
             override suspend fun getConfig(): Map<String, Any?> = service.getConfig()
 
@@ -97,6 +110,29 @@ class DaemonHost(
                     add(trimmed)
                 }
             }
+        }
+
+        val relaySetup: Pair<DaemonNullLoggerRelay?, (() -> Unit)?> = if (captureNullLogger) {
+            val existingEarly = earlyCapture
+            if (existingEarly != null && existingEarly.logBuffer === logBuffer &&
+                (nullLoggerMinLevel == null || existingEarly.minLevel == nullLoggerMinLevel)
+            ) {
+                DaemonNullLoggerRelay(logBuffer = logBuffer, minLevel = existingEarly.minLevel) to {
+                    existingEarly.dispose()
+                }
+            } else {
+                existingEarly?.dispose()
+                val relay = DaemonNullLoggerRelay(logBuffer = logBuffer, minLevel = nullLoggerMinLevel)
+                val disposeRelay = NullLogger.addRelay(relay)
+                relay to disposeRelay
+            }
+        } else {
+            earlyCapture?.dispose()
+            null to null
+        }
+        lock.withLock {
+            activeNullLoggerRelay = relaySetup.first
+            nullLoggerRelayDispose = relaySetup.second
         }
 
         try {
@@ -139,17 +175,21 @@ class DaemonHost(
             }
             bridge.publishState(DaemonLifecycleState.RUNNING, "Daemon host started")
         } catch (t: Throwable) {
-            val (disposeLog, disposeFlush) = lock.withLock {
+            val (disposeLog, disposeFlush, disposeRelay) = lock.withLock {
                 started = false
                 shutdownAfterResponseFlush = false
                 val dLog = logListenerDispose
                 val dFlush = shutdownFlushDispose
+                val dRelay = nullLoggerRelayDispose
                 logListenerDispose = null
                 shutdownFlushDispose = null
-                dLog to dFlush
+                nullLoggerRelayDispose = null
+                activeNullLoggerRelay = null
+                Triple(dLog, dFlush, dRelay)
             }
             disposeFlush?.invoke()
             disposeLog?.invoke()
+            disposeRelay?.invoke()
             bridge.stopServer()
             throw t
         }
@@ -243,11 +283,18 @@ class DaemonHost(
     private fun recordDiagnosticError(header: String, throwable: Throwable) {
         val stack = throwable.stackTraceToString()
         val message = "$header\n$stack"
-        appendLog(
-            level = DaemonLogLevel.ERROR,
-            source = "daemon",
-            message = message
-        )
+        val relayWillCapture = lock.withLock {
+            val relay = activeNullLoggerRelay
+            relay != null && LoggerLevel.ERROR.value >= (relay.minLevel ?: NullLogger.minLevel()).value
+        }
+        NullLogger("daemon").error(header, throwable)
+        if (!relayWillCapture) {
+            appendLog(
+                level = DaemonLogLevel.ERROR,
+                source = "daemon",
+                message = message
+            )
+        }
         val stderrText = if (message.endsWith('\n')) message else "$message\n"
         val customWriter = stderrWriter
         if (customWriter != null) {
@@ -272,7 +319,7 @@ class DaemonHost(
     }
 
     fun stop(exitCode: Int = DaemonExitCodes.OK, reason: String? = "Daemon host stopped") {
-        val (contractSnapshot, disposables) = lock.withLock {
+        val (contractSnapshot, disposeLog, disposeFlush, disposeRelay) = lock.withLock {
             if (stopped) {
                 null
             } else {
@@ -281,13 +328,17 @@ class DaemonHost(
                 val c = activeContract
                 val dLog = logListenerDispose
                 val dFlush = shutdownFlushDispose
+                val dRelay = nullLoggerRelayDispose
                 logListenerDispose = null
                 shutdownFlushDispose = null
-                c to (dLog to dFlush)
+                nullLoggerRelayDispose = null
+                activeNullLoggerRelay = null
+                StopCleanup(c, dLog, dFlush, dRelay)
             }
         } ?: return
-        disposables.second?.invoke()
-        disposables.first?.invoke()
+        disposeRelay?.invoke()
+        disposeFlush?.invoke()
+        disposeLog?.invoke()
         if (bridge.isServerRunning) {
             bridge.publishState(DaemonLifecycleState.STOPPED, reason)
         }
@@ -301,7 +352,27 @@ class DaemonHost(
         scope.cancel()
     }
 
+    private data class StopCleanup(
+        val contract: DaemonLaunchContract?,
+        val disposeLog: (() -> Unit)?,
+        val disposeFlush: (() -> Unit)?,
+        val disposeRelay: (() -> Unit)?
+    )
+
     companion object {
+        fun installEarlyLogCapture(
+            capacity: Int = 2_000,
+            minLevel: LoggerLevel? = null
+        ): DaemonEarlyLogCapture {
+            val buffer = DaemonLogBuffer(capacity)
+            val relay = DaemonNullLoggerRelay(logBuffer = buffer, minLevel = minLevel)
+            val dispose = NullLogger.addRelay(relay)
+            return DaemonEarlyLogCapture(
+                logBuffer = buffer,
+                disposeRelay = dispose,
+                minLevel = minLevel
+            )
+        }
         suspend fun run(
             args: List<String>,
             service: DaemonIpcService,
@@ -311,8 +382,11 @@ class DaemonHost(
             aliases: Map<String, List<String>> = emptyMap(),
             logBufferCapacity: Int = 2_000,
             registerSignalHandlers: Boolean = true,
-            logBuffer: DaemonLogBuffer = DaemonLogBuffer(logBufferCapacity),
-            stderrWriter: ((String) -> Unit)? = null
+            logBuffer: DaemonLogBuffer? = null,
+            stderrWriter: ((String) -> Unit)? = null,
+            captureNullLogger: Boolean = true,
+            nullLoggerMinLevel: LoggerLevel? = null,
+            earlyCapture: DaemonEarlyLogCapture? = null
         ): Int {
             val contract = try {
                 DaemonLaunchContract.parse(args = args, env = env, defaultEndpoint = defaultEndpoint)
@@ -327,7 +401,10 @@ class DaemonHost(
                 logBufferCapacity = logBufferCapacity,
                 registerSignalHandlers = registerSignalHandlers,
                 logBuffer = logBuffer,
-                stderrWriter = stderrWriter
+                stderrWriter = stderrWriter,
+                captureNullLogger = captureNullLogger,
+                nullLoggerMinLevel = nullLoggerMinLevel,
+                earlyCapture = earlyCapture
             )
         }
 
@@ -338,8 +415,11 @@ class DaemonHost(
             aliases: Map<String, List<String>> = emptyMap(),
             logBufferCapacity: Int = 2_000,
             registerSignalHandlers: Boolean = true,
-            logBuffer: DaemonLogBuffer = DaemonLogBuffer(logBufferCapacity),
-            stderrWriter: ((String) -> Unit)? = null
+            logBuffer: DaemonLogBuffer? = null,
+            stderrWriter: ((String) -> Unit)? = null,
+            captureNullLogger: Boolean = true,
+            nullLoggerMinLevel: LoggerLevel? = null,
+            earlyCapture: DaemonEarlyLogCapture? = null
         ): Int {
             val host = DaemonHost(
                 bridge = bridge,
@@ -347,7 +427,10 @@ class DaemonHost(
                 logBufferCapacity = logBufferCapacity,
                 aliases = aliases,
                 logBuffer = logBuffer,
-                stderrWriter = stderrWriter
+                stderrWriter = stderrWriter,
+                captureNullLogger = captureNullLogger,
+                nullLoggerMinLevel = nullLoggerMinLevel,
+                earlyCapture = earlyCapture
             )
             return host.run(
                 contract = contract,

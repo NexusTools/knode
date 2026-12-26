@@ -36,6 +36,8 @@ import com.nexustools.knode.api.KNodeWebstreamsModule
 import com.nexustools.knode.api.KNodeWorkerThreadsModule
 import com.nexustools.knode.api.KNodeZlibModule
 import com.nexustools.knode.exception.KNodeException
+import com.nexustools.knode.loop.KNodeImmediateHandle
+import com.nexustools.knode.loop.KNodeTimerHandle
 import com.nexustools.knode.runtime.KNodeBuiltinModule
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
@@ -89,6 +91,70 @@ object KNode {
     val module: KNodeModuleModule get() = resolveModule(KNodeModuleId.MODULE)
     val fetch: KNodeFetchModule get() = resolveModule(KNodeModuleId.FETCH)
     val webstreams: KNodeWebstreamsModule get() = resolveModule(KNodeModuleId.WEBSTREAMS)
+
+    fun setTimeout(delayMs: Long, callback: () -> Unit): KNodeTimerHandle =
+        com.nexustools.knode.js.setTimeout(delayMs, callback)
+
+    fun setTimeout(callback: () -> Unit, delayMs: Long = 0L): KNodeTimerHandle =
+        com.nexustools.knode.js.setTimeout(callback, delayMs)
+
+    fun clearTimeout(handle: KNodeTimerHandle) {
+        com.nexustools.knode.js.clearTimeout(handle)
+    }
+
+    fun setInterval(intervalMs: Long, callback: () -> Unit): KNodeTimerHandle =
+        com.nexustools.knode.js.setInterval(intervalMs, callback)
+
+    fun setInterval(callback: () -> Unit, intervalMs: Long = 0L): KNodeTimerHandle =
+        com.nexustools.knode.js.setInterval(callback, intervalMs)
+
+    fun clearInterval(handle: KNodeTimerHandle) {
+        com.nexustools.knode.js.clearInterval(handle)
+    }
+
+    fun setImmediate(callback: () -> Unit): KNodeImmediateHandle =
+        com.nexustools.knode.js.setImmediate(callback)
+
+    fun clearImmediate(handle: KNodeImmediateHandle) {
+        com.nexustools.knode.js.clearImmediate(handle)
+    }
+
+    fun queueMicrotask(callback: () -> Unit) {
+        com.nexustools.knode.js.queueMicrotask(callback)
+    }
+
+    fun structuredClone(value: Any?): Any? =
+        com.nexustools.knode.js.structuredClone(value)
+
+    fun atob(encoded: String): String =
+        com.nexustools.knode.js.atob(encoded)
+
+    fun btoa(data: String): String =
+        com.nexustools.knode.js.btoa(data)
+
+    fun encodeURI(uri: String): String =
+        com.nexustools.knode.js.encodeURI(uri)
+
+    fun decodeURI(encodedUri: String): String =
+        com.nexustools.knode.js.decodeURI(encodedUri)
+
+    fun encodeURIComponent(component: String): String =
+        com.nexustools.knode.js.encodeURIComponent(component)
+
+    fun decodeURIComponent(encodedComponent: String): String =
+        com.nexustools.knode.js.decodeURIComponent(encodedComponent)
+
+    fun parseInt(text: String, radix: Int = 0): Double =
+        com.nexustools.knode.js.parseInt(text, radix)
+
+    fun parseFloat(text: String): Double =
+        com.nexustools.knode.js.parseFloat(text)
+
+    fun isNaN(value: Double): Boolean =
+        com.nexustools.knode.js.isNaN(value)
+
+    fun isFinite(value: Double): Boolean =
+        com.nexustools.knode.js.isFinite(value)
 
     fun require(specifier: String): KNodeBuiltinModule {
         val id = KNodeModuleId.fromSpecifier(specifier)

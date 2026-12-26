@@ -87,6 +87,15 @@ val knodeZlibCodecSuite = jestSuite("KNodeZlibCodec") {
             val large = ByteArray(70000) { i -> (i and 0xFF).toByte() }
             expect(KNodeZlibCodec.inflate(KNodeZlibCodec.deflate(large, level = 0))).toEqual(large)
 
+            // Zstd format via KNodeZlibCodec
+            val zstdComp = KNodeZlibCodec.zstdCompress(
+                input = large,
+                level = 3,
+                params = mapOf(com.nexustools.knode.model.KNodeZlibConstants.ZSTD_c_checksumFlag to 1)
+            )
+            expect(KNodeZlibCodec.zstdDecompress(zstdComp)).toEqual(large)
+            expect { KNodeZlibCodec.zstdDecompress(zstdComp, maxOutputLength = 32) }.toThrow(KNodeSystemException::class)
+
             // Partial slice crc32 & adler32 + out-of-range errors
             val slicedCrc = KNodeZlibCodec.crc32("xx123456789yy".encodeToByteArray(), offset = 2, length = 9)
             expect(slicedCrc).toBe(0xCBF43926.toInt())

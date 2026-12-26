@@ -74,6 +74,17 @@ open class KNodeBuildFileInspector(
                     extensions.addAll(KNodeExtensionModule.values())
                     continue
                 }
+                if (trimmed.startsWith("aitoolingAllProviders()")) {
+                    extensions.add(KNodeExtensionModule.AITOOLING_COMMON)
+                    extensions.add(KNodeExtensionModule.AITOOLING_OPENAI)
+                    extensions.add(KNodeExtensionModule.AITOOLING_CLAUDE)
+                    extensions.add(KNodeExtensionModule.AITOOLING_GEMINI)
+                    extensions.add(KNodeExtensionModule.AITOOLING_GROK)
+                    extensions.add(KNodeExtensionModule.AITOOLING_LMSTUDIO)
+                    extensions.add(KNodeExtensionModule.AITOOLING_ANTIGRAVITY)
+                    extensions.add(KNodeExtensionModule.AITOOLING_COPILOT)
+                    continue
+                }
                 for (ext in KNodeExtensionModule.values()) {
                     if (trimmed.startsWith(ext.gradleDslCall) || trimmed.startsWith("${ext.id}(")) {
                         extensions.add(ext)

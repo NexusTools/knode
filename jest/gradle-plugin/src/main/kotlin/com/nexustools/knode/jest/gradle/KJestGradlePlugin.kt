@@ -715,7 +715,14 @@ class KJestGradlePlugin : Plugin<Project> {
                     compileClasspath.from(jvmComp.compileDependencyFiles)
                 }
             }
-            compileClasspath.from(androidCompileCpCfg)
+            val artifactTypeAttr = org.gradle.api.attributes.Attribute.of("artifactType", String::class.java)
+            compileClasspath.from(
+                androidCompileCpCfg.incoming.artifactView {
+                    attributes {
+                        attribute(artifactTypeAttr, "android-classes-jar")
+                    }
+                }.files
+            )
         }
 
         val execTaskName = "${prefix}Android"
@@ -737,7 +744,14 @@ class KJestGradlePlugin : Plugin<Project> {
                 jvmClasspath.from(androidMainComp.output.allOutputs)
                 jvmClasspath.from(androidMainComp.runtimeDependencyFiles)
             }
-            jvmClasspath.from(androidRuntimeCpCfg)
+            val artifactTypeAttr = org.gradle.api.attributes.Attribute.of("artifactType", String::class.java)
+            jvmClasspath.from(
+                androidRuntimeCpCfg.incoming.artifactView {
+                    attributes {
+                        attribute(artifactTypeAttr, "android-classes-jar")
+                    }
+                }.files
+            )
             if (agpHostTestTask != null) {
                 jvmClasspath.from(agpHostTestTask.classpath)
             } else if (hostTestComp != null) {
@@ -1089,10 +1103,32 @@ class KJestGradlePlugin : Plugin<Project> {
             }
             val nodejsDir = File(gradleHome, "nodejs")
             if (nodejsDir.isDirectory) {
+                val versionRegex = Regex("""node-v(\d+)\.(\d+)\.(\d+)""")
                 val found = nodejsDir.walkTopDown()
                     .maxDepth(4)
-                    .firstOrNull { file ->
+                    .filter { file ->
                         file.isFile && (file.name == "node.exe" || file.name == "node") && file.canExecute()
+                    }
+                    .maxWithOrNull { a, b ->
+                        val ma = versionRegex.find(a.absolutePath)
+                        val mb = versionRegex.find(b.absolutePath)
+                        val cmp = when {
+                            ma != null && mb != null -> {
+                                val (aMaj, aMin, aPatch) = ma.destructured
+                                val (bMaj, bMin, bPatch) = mb.destructured
+                                compareValuesBy(
+                                    Triple(aMaj.toInt(), aMin.toInt(), aPatch.toInt()),
+                                    Triple(bMaj.toInt(), bMin.toInt(), bPatch.toInt()),
+                                    { it.first },
+                                    { it.second },
+                                    { it.third }
+                                )
+                            }
+                            ma != null -> 1
+                            mb != null -> -1
+                            else -> 0
+                        }
+                        if (cmp != 0) cmp else a.absolutePath.compareTo(b.absolutePath)
                     }
                 if (found != null) {
                     return@provider found.absolutePath

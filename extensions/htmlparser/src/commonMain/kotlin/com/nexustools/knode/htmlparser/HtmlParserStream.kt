@@ -30,19 +30,27 @@ class HtmlParserStream(
     private var utf16PendingHighSurrogate: Int = -1
 
     override fun writeChunk(chunk: KNodeBuffer): KNodePromise<Unit> {
+        decodeAndWriteChunk(chunk)
+        return KNodePromise.resolve(Unit, KNodeEventLoop.current())
+    }
+
+    override fun finalWrite(): KNodePromise<Unit> {
+        flushAndEnd()
+        return KNodePromise.resolve(Unit, KNodeEventLoop.current())
+    }
+
+    internal fun decodeAndWriteChunk(chunk: KNodeBuffer) {
         if (chunk.length > 0) {
             val decoded = decodeChunk(chunk)
             if (decoded.isNotEmpty()) {
                 parser.write(decoded)
             }
         }
-        return KNodePromise.resolve(Unit, KNodeEventLoop.current())
     }
 
-    override fun finalWrite(): KNodePromise<Unit> {
+    internal fun flushAndEnd() {
         val tail = flushPendingBytes()
         parser.end(if (tail.isNotEmpty()) tail else null)
-        return KNodePromise.resolve(Unit, KNodeEventLoop.current())
     }
 
     private fun decodeChunk(buffer: KNodeBuffer): String = when (encoding) {

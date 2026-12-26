@@ -7,6 +7,8 @@ package com.nexustools.knode.bluetooth
 interface BluetoothProvider {
     val backendId: String
     val isSupported: Boolean
+    val supportsGattServer: Boolean
+        get() = false
 
     suspend fun getAvailability(): Boolean
 

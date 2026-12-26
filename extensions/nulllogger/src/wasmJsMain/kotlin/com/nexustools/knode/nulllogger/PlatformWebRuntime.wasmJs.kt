@@ -29,6 +29,8 @@ private external fun wasmPushString(arr: JsAny, s: String?)
 private external fun wasmConsoleApply(method: String, args: JsAny)
 
 internal actual object PlatformWebRuntime {
+    private var inRelayDispatch: Boolean = false
+
     actual val consoleBridge: BrowserConsoleBridge = object : BrowserConsoleBridge {
         override fun logToConsole(method: String, args: List<Any?>) {
             val arr = wasmNewArray()
@@ -59,5 +61,15 @@ internal actual object PlatformWebRuntime {
         } else {
             wasmWriteStderr(text)
         }
+    }
+
+    actual fun enterRelayDispatch(): Boolean {
+        if (inRelayDispatch) return false
+        inRelayDispatch = true
+        return true
+    }
+
+    actual fun exitRelayDispatch() {
+        inRelayDispatch = false
     }
 }

@@ -313,6 +313,7 @@ object SchemaJsonCodec {
                 }
                 if (includeUiMetadata) {
                     if (field.searchable) m["x-genericui-searchable"] = true
+                    if (field.editable) m["x-genericui-editable"] = true
                     if (field.allowUnlistedSavedValue) m["x-genericui-allowUnlistedSavedValue"] = true
                 }
             }
@@ -646,6 +647,7 @@ object SchemaJsonCodec {
                             defaultValue = m["default"]?.toString() ?: opts.firstOrNull()?.value,
                             staticOptions = opts,
                             searchable = m["x-genericui-searchable"] as? Boolean ?: false,
+                            editable = m["x-genericui-editable"] as? Boolean ?: false,
                             allowUnlistedSavedValue = m["x-genericui-allowUnlistedSavedValue"] as? Boolean ?: false,
                             placeholder = placeholder,
                             sectionId = sectionId,

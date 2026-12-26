@@ -285,6 +285,8 @@ val usbExtensionSuite: JestSuiteNode = jestSuite("UsbExtensionTest") {
         expect(unsupported.code).toEqual(UsbException.NOT_SUPPORTED_ERROR)
 
         val defaultProvider = createPlatformUsbProvider()
+        val enumerated = defaultProvider.getDevices()
+        expect(enumerated.all { it.id.isNotBlank() }).toBe(true)
         if (!defaultProvider.isSupported) {
             var directErr: Throwable? = null
             try {
@@ -294,6 +296,14 @@ val usbExtensionSuite: JestSuiteNode = jestSuite("UsbExtensionTest") {
             }
             expect(directErr is UsbUnsupportedException).toBe(true)
             expect(directErr is KNodeUnsupportedCapabilityException).toBe(true)
+        } else {
+            var missingErr: UsbException? = null
+            try {
+                defaultProvider.open("non-existent-usb-device-xyz")
+            } catch (e: UsbException) {
+                missingErr = e
+            }
+            expect(missingErr?.errorName).toEqual(UsbException.NOT_FOUND_ERROR)
         }
     }
 

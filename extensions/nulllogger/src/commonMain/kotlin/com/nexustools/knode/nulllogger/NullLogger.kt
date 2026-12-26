@@ -2,7 +2,6 @@ package com.nexustools.knode.nulllogger
 
 import com.nexustools.knode.loop.KNodeEventLoop
 import com.nexustools.knode.runtime.KNodePlatformLock
-import com.nexustools.knode.runtime.KNodeProcess
 
 /**
  * Structured, scoped, multiplatform logger porting `@nexustools/nulllogger`.
@@ -172,45 +171,30 @@ class NullLogger(vararg scopes: String) {
 
     companion object {
         private val DECIMAL_REGEX = Regex("^\\d+$")
-        private val lock = KNodePlatformLock()
-
-        private var configuredMinLevel: LoggerLevel? = null
-        private var configuredImpl: String? = null
-        private var configuredNoColor: Boolean? = null
-        private var configuredTagMode: NullLoggerFormat.TagMode? = null
-        private var activeBackend: NullLoggerBackend? = null
-        private var explicitlyAssignedBackend: Boolean = false
 
         /**
-         * Exit callback invoked by [fatal]. Defaults to [KNodeProcess.exit].
+         * Exit callback invoked by [fatal]. Defaults to `KNodeProcess.exit` (or `process.exit` in standalone JS).
          */
-        var exitHandler: (Int) -> Nothing = { code -> KNodeProcess.exit(code) }
+        var exitHandler: (Int) -> Nothing
+            get() = PlatformNullLoggerState.getExitHandler()
+            set(value) {
+                PlatformNullLoggerState.setExitHandler(value)
+            }
 
         /**
          * Active [NullLoggerBackend], lazily resolved on first access unless explicitly assigned.
          */
         var active: NullLoggerBackend
-            get() {
-                val existing = lock.withLock { activeBackend }
-                if (existing != null) return existing
-                val resolved = NullLoggerBackendSelector.select(
+            get() = PlatformNullLoggerState.getOrInitActiveBackend {
+                NullLoggerBackendSelector.select(
                     requestedImpl = effectiveImpl(),
                     minLevel = minLevel(),
                     noColor = effectiveNoColor(),
                     format = currentFormat()
                 )
-                return lock.withLock {
-                    activeBackend ?: resolved.also {
-                        activeBackend = it
-                        explicitlyAssignedBackend = false
-                    }
-                }
             }
             set(value) {
-                lock.withLock {
-                    activeBackend = value
-                    explicitlyAssignedBackend = true
-                }
+                PlatformNullLoggerState.setActiveBackend(value)
             }
 
         /**
@@ -222,41 +206,51 @@ class NullLogger(vararg scopes: String) {
             noColor: Boolean? = null,
             tagMode: NullLoggerFormat.TagMode? = null
         ) {
-            lock.withLock {
-                if (minLevel != null) configuredMinLevel = minLevel
-                if (impl != null) configuredImpl = impl
-                if (noColor != null) configuredNoColor = noColor
-                if (tagMode != null) configuredTagMode = tagMode
-                activeBackend = null
-                explicitlyAssignedBackend = false
-            }
+            PlatformNullLoggerState.configure(minLevel, impl, noColor, tagMode)
         }
 
         /**
          * Resets programmatic overrides and clears the cached [active] backend so env defaults apply again.
          */
         fun reset() {
-            lock.withLock {
-                configuredMinLevel = null
-                configuredImpl = null
-                configuredNoColor = null
-                configuredTagMode = null
-                activeBackend = null
-                explicitlyAssignedBackend = false
-                exitHandler = { code -> KNodeProcess.exit(code) }
-            }
+            PlatformNullLoggerState.reset()
+        }
+
+        /**
+         * Registers a [NullLoggerRelay] to receive structured [NullLoggerEntry] notifications,
+         * returning a disposer that unregisters it.
+         */
+        fun addRelay(relay: NullLoggerRelay): () -> Unit {
+            PlatformNullLoggerState.addRelay(relay)
+            return { removeRelay(relay) }
+        }
+
+        /**
+         * Unregisters [relay] from receiving [NullLoggerEntry] notifications.
+         */
+        fun removeRelay(relay: NullLoggerRelay) {
+            PlatformNullLoggerState.removeRelay(relay)
+        }
+
+        /**
+         * Removes all registered [NullLoggerRelay] observers.
+         */
+        fun clearRelays() {
+            PlatformNullLoggerState.clearRelays()
         }
 
         internal fun currentFormat(): NullLoggerFormat {
-            val mode = lock.withLock { configuredTagMode } ?: NullLoggerFormat.TagMode.fromEnv()
+            val mode = PlatformNullLoggerState.getConfiguredTagMode() ?: NullLoggerFormat.TagMode.fromEnv()
             return NullLoggerFormat(tagMode = mode)
         }
 
         private fun effectiveImpl(): String? =
-            lock.withLock { configuredImpl } ?: KNodeProcess.env["LOGGER_IMPL"]?.takeIf { it.isNotEmpty() }
+            PlatformNullLoggerState.getConfiguredImpl()
+                ?: PlatformNullLoggerState.getEnv("LOGGER_IMPL")?.takeIf { it.isNotEmpty() }
 
         private fun effectiveNoColor(): Boolean =
-            lock.withLock { configuredNoColor } ?: !KNodeProcess.env["NULLLOGGER_NO_COLOR"].isNullOrEmpty()
+            PlatformNullLoggerState.getConfiguredNoColor()
+                ?: !PlatformNullLoggerState.getEnv("NULLLOGGER_NO_COLOR").isNullOrEmpty()
 
         /**
          * Registers a named [NullLoggerBackend] factory selectable via `LOGGER_IMPL` or [configure].
@@ -274,9 +268,9 @@ class NullLogger(vararg scopes: String) {
          * Returns the active minimum logging level (`VERBOSE` env or `LoggerLevel.INFORMATION` by default).
          */
         fun minLevel(): LoggerLevel {
-            val configured = lock.withLock { configuredMinLevel }
+            val configured = PlatformNullLoggerState.getConfiguredMinLevel()
             if (configured != null) return configured
-            val envVerbose = KNodeProcess.env["VERBOSE"]
+            val envVerbose = PlatformNullLoggerState.getEnv("VERBOSE")
             return if (envVerbose != null) parseMinLevelString(envVerbose) else LoggerLevel.INFORMATION
         }
 
@@ -284,16 +278,7 @@ class NullLogger(vararg scopes: String) {
          * Sets the minimum logging level to [level].
          */
         fun setMinLevel(level: LoggerLevel) {
-            lock.withLock {
-                configuredMinLevel = level
-                if (!explicitlyAssignedBackend) {
-                    if (activeBackend is SilentLoggerBackend && level != LoggerLevel.SILENT) {
-                        activeBackend = null
-                    } else if (activeBackend != null && activeBackend !is SilentLoggerBackend && level == LoggerLevel.SILENT) {
-                        activeBackend = null
-                    }
-                }
-            }
+            PlatformNullLoggerState.setConfiguredMinLevel(level)
         }
 
         /**
@@ -348,7 +333,16 @@ class NullLogger(vararg scopes: String) {
             messages: List<Any?>,
             backend: NullLoggerBackend = active
         ) {
-            if (level.value < minLevel().value) return
+            val globalMin = minLevel()
+            val activeRelays = PlatformNullLoggerState.snapshotRelays()
+            val shouldEmitBackend = level.value >= globalMin.value
+            val matchingRelays = if (activeRelays.isEmpty()) {
+                emptyList()
+            } else {
+                activeRelays.filter { level.value >= (it.minLevel ?: globalMin).value }
+            }
+            if (!shouldEmitBackend && matchingRelays.isEmpty()) return
+
             val parsedScopes: List<Any> = when (loggerOrScopes) {
                 null -> emptyList()
                 is NullLogger -> loggerOrScopes.resolveParsedScopes(backend)
@@ -356,7 +350,35 @@ class NullLogger(vararg scopes: String) {
                 is List<*> -> NullLoggerFormat.parseScopes(loggerOrScopes.filterNotNull().map { it.toString() })
                 else -> listOf(loggerOrScopes.toString())
             }
-            backend.log(level, parsedScopes, messages)
+            if (shouldEmitBackend) {
+                backend.log(level, parsedScopes, messages)
+            }
+            if (matchingRelays.isNotEmpty() && PlatformNullLoggerRelayGuard.enter()) {
+                try {
+                    val rawScopes: List<String> = when (loggerOrScopes) {
+                        null -> emptyList()
+                        is NullLogger -> loggerOrScopes.scopes
+                        is String -> listOf(loggerOrScopes)
+                        is List<*> -> loggerOrScopes.filterNotNull().map { it.toString() }
+                        else -> listOf(loggerOrScopes.toString())
+                    }
+                    val plainScopes = parsedScopes.map { NullLoggerFormat.plainScopeName(it) }
+                    val format = currentFormat()
+                    val entry = NullLoggerEntry(
+                        timestampMs = KNodeEventLoop.current().hook.currentTimeMillis(),
+                        level = level,
+                        scopes = plainScopes,
+                        rawScopes = rawScopes,
+                        message = format.formatMessages(messages, colors = false),
+                        renderedLine = format.formatLine(level, parsedScopes, messages, colors = false).trimEnd('\n')
+                    )
+                    for (relay in matchingRelays) {
+                        relay.onLog(entry)
+                    }
+                } finally {
+                    PlatformNullLoggerRelayGuard.exit()
+                }
+            }
         }
 
         fun gears(vararg messages: Any?) = log(LoggerLevel.GEARS, null, messages.toList())

@@ -116,7 +116,7 @@ open class AndroidServiceIpcBinder(
 
     fun clearCallbacks() {
         val snapshot = synchronized(callbackLock) {
-            val entries = callbacks.entries.toList()
+            val entries = callbacks.entries.map { it.key to it.value }
             callbacks.clear()
             entries
         }

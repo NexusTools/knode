@@ -8,5 +8,7 @@ internal enum class ZlibStreamKind {
     DEFLATE_RAW,
     INFLATE_RAW,
     BROTLI_COMPRESS,
-    BROTLI_DECOMPRESS
+    BROTLI_DECOMPRESS,
+    ZSTD_COMPRESS,
+    ZSTD_DECOMPRESS
 }

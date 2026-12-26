@@ -1,9 +1,11 @@
 package com.nexustools.knode.system.zlib
 
 import com.nexustools.knode.exception.KNodeSystemException
+import com.nexustools.knode.zlib.KNodeZstdCodec
 
 /**
- * Pure Kotlin RFC 1950 (zlib), RFC 1951 (DEFLATE), and RFC 1952 (gzip) codec with CRC-32 and Adler-32 checksums.
+ * Pure Kotlin RFC 1950 (zlib), RFC 1951 (DEFLATE), RFC 1952 (gzip), and RFC 8878 (zstd) codec
+ * with CRC-32, Adler-32, and XXH64 checksums.
  *
  * Serves as the shared multiplatform baseline across all OS targets and fallback when native/platform streams are not used.
  */
@@ -106,6 +108,7 @@ object KNodeZlibCodec {
         KNodeZlibFormat.DEFLATE_RAW -> deflateRaw(input, level)
         KNodeZlibFormat.ZLIB -> deflate(input, level)
         KNodeZlibFormat.GZIP -> gzip(input, level)
+        KNodeZlibFormat.ZSTD -> zstdCompress(input, level)
     }
 
     fun decompress(
@@ -115,7 +118,32 @@ object KNodeZlibCodec {
         KNodeZlibFormat.DEFLATE_RAW -> inflateRaw(input)
         KNodeZlibFormat.ZLIB -> inflate(input)
         KNodeZlibFormat.GZIP -> gunzip(input)
+        KNodeZlibFormat.ZSTD -> zstdDecompress(input)
     }
+
+    fun zstdCompress(
+        input: ByteArray,
+        level: Int = 3,
+        dictionary: ByteArray? = null,
+        params: Map<Int, Int> = emptyMap()
+    ): ByteArray = KNodeZstdCodec.compress(
+        input = input,
+        level = level,
+        dictionary = dictionary,
+        params = params
+    )
+
+    fun zstdDecompress(
+        input: ByteArray,
+        dictionary: ByteArray? = null,
+        params: Map<Int, Int> = emptyMap(),
+        maxOutputLength: Int? = null
+    ): ByteArray = KNodeZstdCodec.decompress(
+        input = input,
+        dictionary = dictionary,
+        params = params,
+        maxOutputLength = maxOutputLength
+    )
 
     fun deflateRaw(input: ByteArray, level: Int = 6): ByteArray {
         val clampedLevel = normalizeLevel(level)

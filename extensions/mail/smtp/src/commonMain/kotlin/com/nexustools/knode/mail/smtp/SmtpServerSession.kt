@@ -31,7 +31,8 @@ class SmtpServerSession internal constructor(
     private val options: SmtpServerOptions,
     private val authenticator: SmtpAuthenticator,
     private val deliveryHandler: SmtpDeliveryHandler,
-    private val eventLoop: KNodeEventLoop
+    private val eventLoop: KNodeEventLoop,
+    private val recipientValidator: SmtpRecipientValidator? = null
 ) {
     private enum class AuthStep { NONE, LOGIN_USER, LOGIN_PASS, CRAM_MD5_RESP }
 
@@ -373,8 +374,9 @@ class SmtpServerSession internal constructor(
         sendResponse(SmtpResponse.single(250, "2.1.0 Ok"))
     }
 
-    private fun handleRcptTo(arg: String) {
-        if (mailFrom == null) {
+    private suspend fun handleRcptTo(arg: String) {
+        val currentFrom = mailFrom
+        if (currentFrom == null) {
             sendResponse(SmtpResponse.single(503, "5.5.1 Need MAIL FROM first"))
             return
         }
@@ -391,6 +393,11 @@ class SmtpServerSession internal constructor(
         }
         if (addrPart.isEmpty()) {
             sendResponse(SmtpResponse.single(501, "5.1.3 Invalid recipient address"))
+            return
+        }
+        val rejection = recipientValidator?.validate(currentFrom, addrPart, this)
+        if (rejection != null) {
+            sendResponse(rejection)
             return
         }
         rcptTo.add(addrPart)

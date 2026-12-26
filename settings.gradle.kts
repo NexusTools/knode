@@ -6,6 +6,11 @@ pluginManagement {
             name = "knode-jest-gradle-plugin"
         }
     }
+    if (file("npm-gradle-plugin/build.gradle.kts").isFile) {
+        includeBuild("npm-gradle-plugin") {
+            name = "knode-npm-gradle-plugin"
+        }
+    }
     repositories {
         google {
             mavenContent {
@@ -42,6 +47,34 @@ if (file("jest/gradle-plugin/build.gradle.kts").isFile) {
             name = "knode-jest-gradle-plugin"
             dependencySubstitution {
                 substitute(module("com.nexustools.knode.jest:knode-jest-gradle-plugin")).using(project(targetProjectPath))
+            }
+        }
+    }
+}
+
+if (file("npm-gradle-plugin/build.gradle.kts").isFile) {
+    val canonicalNpmDir = file("npm-gradle-plugin").canonicalFile
+    val ancestorHasDirectNpmPlugin = run {
+        var p = gradle.parent
+        var found = false
+        while (p != null && !found) {
+            found = runCatching {
+                p.includedBuilds.any { it.projectDir.canonicalFile == canonicalNpmDir }
+            }.getOrElse { false }
+            p = p.parent
+        }
+        found
+    }
+    if (!ancestorHasDirectNpmPlugin) {
+        val selfIdentity = runCatching {
+            gradle.javaClass.getMethod("getIdentityPath").invoke(gradle)?.toString()
+        }.getOrNull().orEmpty().trimStart(':')
+        val childIdentity = if (selfIdentity.isEmpty()) "knode-npm-gradle-plugin" else "$selfIdentity:knode-npm-gradle-plugin"
+        val targetProjectPath = if (!childIdentity.contains(':')) ":" else ":${childIdentity.replace(Regex("[^A-Za-z0-9_-]"), "_")}"
+        includeBuild("npm-gradle-plugin") {
+            name = "knode-npm-gradle-plugin"
+            dependencySubstitution {
+                substitute(module("com.nexustools.knode.npm:knode-npm-gradle-plugin")).using(project(targetProjectPath))
             }
         }
     }
@@ -141,13 +174,50 @@ listOf(
     ":extensions:gamepad" to "extensions/gamepad",
     ":extensions:nulllogger" to "extensions/nulllogger",
     ":extensions:fetchcache" to "extensions/fetchcache",
-    ":extensions:aitooling" to "extensions/aitooling",
+    ":extensions:aitooling:common" to "extensions/aitooling/common",
+    ":extensions:aitooling:openai" to "extensions/aitooling/openai",
+    ":extensions:aitooling:claude" to "extensions/aitooling/claude",
+    ":extensions:aitooling:gemini" to "extensions/aitooling/gemini",
+    ":extensions:aitooling:grok" to "extensions/aitooling/grok",
+    ":extensions:aitooling:lmstudio" to "extensions/aitooling/lmstudio",
+    ":extensions:aitooling:antigravity" to "extensions/aitooling/antigravity",
+    ":extensions:aitooling:copilot" to "extensions/aitooling/copilot",
     ":extensions:daemon" to "extensions/daemon",
     ":extensions:location" to "extensions/location",
     ":extensions:usb" to "extensions/usb",
     ":extensions:bluetooth" to "extensions/bluetooth",
+    ":extensions:wifi" to "extensions/wifi",
+    ":extensions:serial" to "extensions/serial",
     ":extensions:webauthn" to "extensions/webauthn",
-    ":extensions:schema" to "extensions/schema"
+    ":extensions:schema" to "extensions/schema",
+    ":extensions:opc" to "extensions/opc",
+    ":extensions:ast:common" to "extensions/ast/common",
+    ":extensions:ast:kotlin" to "extensions/ast/kotlin",
+    ":extensions:ast:java" to "extensions/ast/java",
+    ":extensions:ast:javascript" to "extensions/ast/javascript",
+    ":extensions:ast:typescript" to "extensions/ast/typescript",
+    ":extensions:ast:php" to "extensions/ast/php",
+    ":extensions:ast:swift" to "extensions/ast/swift",
+    ":extensions:ast:python" to "extensions/ast/python",
+    ":extensions:ast:c" to "extensions/ast/c",
+    ":extensions:ast:cpp" to "extensions/ast/cpp",
+    ":extensions:ast:objc" to "extensions/ast/objc",
+    ":extensions:ast:csharp" to "extensions/ast/csharp",
+    ":extensions:ast:rust" to "extensions/ast/rust",
+    ":extensions:ast:go" to "extensions/ast/go",
+    ":extensions:ast:dart" to "extensions/ast/dart",
+    ":extensions:ast:ruby" to "extensions/ast/ruby",
+    ":extensions:ast:sql" to "extensions/ast/sql",
+    ":extensions:ast:html" to "extensions/ast/html",
+    ":extensions:ast:css" to "extensions/ast/css",
+    ":extensions:ast:json" to "extensions/ast/json",
+    ":extensions:ast:yaml" to "extensions/ast/yaml",
+    ":extensions:ast:toml" to "extensions/ast/toml",
+    ":extensions:ast:markdown" to "extensions/ast/markdown",
+    ":extensions:ast:shell" to "extensions/ast/shell",
+    ":extensions:ast:glsl" to "extensions/ast/glsl",
+    ":extensions:codeanalysis" to "extensions/codeanalysis",
+    ":extensions:express" to "extensions/express"
 ).forEach { (projPath, relDir) ->
     if (file("$relDir/build.gradle.kts").isFile) {
         include(projPath)

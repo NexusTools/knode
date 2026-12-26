@@ -84,6 +84,7 @@ kotlin {
             api(project(":common"))
             api(project(":extensions:binarycodecs"))
             api(project(":extensions:ipc"))
+            api(project(":extensions:nulllogger"))
             api(project(":modules:fs"))
             api(project(":modules:path"))
             api(project(":modules:os"))

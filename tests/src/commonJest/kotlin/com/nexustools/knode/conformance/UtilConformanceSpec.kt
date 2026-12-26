@@ -10,6 +10,7 @@ import com.nexustools.knode.modules.util.UtilParseArgsConfig
 import com.nexustools.knode.modules.util.UtilParseArgsOption
 import com.nexustools.knode.runtime.KNodeModuleId
 import com.nexustools.knode.runtime.KNodeModuleRegistry
+import com.nexustools.knode.runtime.KNodeProcess
 
 @JestSuite("UtilConformance")
 val utilConformanceSpec = jestSuite("UtilConformance") {
@@ -86,8 +87,9 @@ val utilConformanceSpec = jestSuite("UtilConformance") {
             }
             expect(doubled).toBe(42)
 
-            expect(util.getSystemErrorName(-2)).toBe("ENOENT")
-            expect(util.getSystemErrorMap().containsKey(-2)).toBe(true)
+            val enoentErrno = if (ConformancePlatformSupport.isNodeJs && KNodeProcess.platform == "win32") -4058 else -2
+            expect(util.getSystemErrorName(enoentErrno)).toBe("ENOENT")
+            expect(util.getSystemErrorMap().containsKey(enoentErrno)).toBe(true)
         }
     }
 }

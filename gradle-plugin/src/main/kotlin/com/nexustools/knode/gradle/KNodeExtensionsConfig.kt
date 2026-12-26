@@ -22,13 +22,55 @@ open class KNodeExtensionsConfig {
     open var gamepadEnabled: Boolean = false
     open var nullloggerEnabled: Boolean = false
     open var fetchcacheEnabled: Boolean = false
-    open var aitoolingEnabled: Boolean = false
+    open var aitoolingCommonEnabled: Boolean = false
+    open var aitoolingOpenAiEnabled: Boolean = false
+    open var aitoolingClaudeEnabled: Boolean = false
+    open var aitoolingGeminiEnabled: Boolean = false
+    open var aitoolingGrokEnabled: Boolean = false
+    open var aitoolingLmStudioEnabled: Boolean = false
+    open var aitoolingAntigravityEnabled: Boolean = false
+    open var aitoolingCopilotEnabled: Boolean = false
+    open var aitoolingEnabled: Boolean
+        get() = aitoolingCommonEnabled
+        set(value) {
+            aitoolingCommonEnabled = value
+        }
     open var daemonEnabled: Boolean = false
     open var locationEnabled: Boolean = false
     open var usbEnabled: Boolean = false
     open var bluetoothEnabled: Boolean = false
+    open var wifiEnabled: Boolean = false
+    open var serialEnabled: Boolean = false
     open var webAuthnEnabled: Boolean = false
     open var schemaEnabled: Boolean = false
+    open var opcEnabled: Boolean = false
+    open var astCommonEnabled: Boolean = false
+    open var astKotlinEnabled: Boolean = false
+    open var astJavaEnabled: Boolean = false
+    open var astJavaScriptEnabled: Boolean = false
+    open var astTypeScriptEnabled: Boolean = false
+    open var astPhpEnabled: Boolean = false
+    open var astSwiftEnabled: Boolean = false
+    open var astPythonEnabled: Boolean = false
+    open var astCEnabled: Boolean = false
+    open var astCppEnabled: Boolean = false
+    open var astObjCEnabled: Boolean = false
+    open var astCSharpEnabled: Boolean = false
+    open var astRustEnabled: Boolean = false
+    open var astGoEnabled: Boolean = false
+    open var astDartEnabled: Boolean = false
+    open var astRubyEnabled: Boolean = false
+    open var astSqlEnabled: Boolean = false
+    open var astHtmlEnabled: Boolean = false
+    open var astCssEnabled: Boolean = false
+    open var astJsonEnabled: Boolean = false
+    open var astYamlEnabled: Boolean = false
+    open var astTomlEnabled: Boolean = false
+    open var astMarkdownEnabled: Boolean = false
+    open var astShellEnabled: Boolean = false
+    open var astGlslEnabled: Boolean = false
+    open var codeAnalysisEnabled: Boolean = false
+    open var expressEnabled: Boolean = false
 
     /**
      * Propagate transitive KNode core module requirements (e.g. `net`, `tls`, `http`) into [KNodeModulesConfig].
@@ -150,7 +192,50 @@ open class KNodeExtensionsConfig {
     }
 
     open fun aitooling(enabled: Boolean = true) {
-        aitoolingEnabled = enabled
+        aitoolingCommonEnabled = enabled
+    }
+
+    open fun aitoolingCommon(enabled: Boolean = true) {
+        aitoolingCommonEnabled = enabled
+    }
+
+    open fun aitoolingOpenAi(enabled: Boolean = true) {
+        aitoolingOpenAiEnabled = enabled
+    }
+
+    open fun aitoolingClaude(enabled: Boolean = true) {
+        aitoolingClaudeEnabled = enabled
+    }
+
+    open fun aitoolingGemini(enabled: Boolean = true) {
+        aitoolingGeminiEnabled = enabled
+    }
+
+    open fun aitoolingGrok(enabled: Boolean = true) {
+        aitoolingGrokEnabled = enabled
+    }
+
+    open fun aitoolingLmStudio(enabled: Boolean = true) {
+        aitoolingLmStudioEnabled = enabled
+    }
+
+    open fun aitoolingAntigravity(enabled: Boolean = true) {
+        aitoolingAntigravityEnabled = enabled
+    }
+
+    open fun aitoolingCopilot(enabled: Boolean = true) {
+        aitoolingCopilotEnabled = enabled
+    }
+
+    open fun aitoolingAllProviders() {
+        aitoolingCommonEnabled = true
+        aitoolingOpenAiEnabled = true
+        aitoolingClaudeEnabled = true
+        aitoolingGeminiEnabled = true
+        aitoolingGrokEnabled = true
+        aitoolingLmStudioEnabled = true
+        aitoolingAntigravityEnabled = true
+        aitoolingCopilotEnabled = true
     }
 
     open fun daemon(enabled: Boolean = true) {
@@ -169,6 +254,14 @@ open class KNodeExtensionsConfig {
         bluetoothEnabled = enabled
     }
 
+    open fun wifi(enabled: Boolean = true) {
+        wifiEnabled = enabled
+    }
+
+    open fun serial(enabled: Boolean = true) {
+        serialEnabled = enabled
+    }
+
     open fun webAuthn(enabled: Boolean = true) {
         webAuthnEnabled = enabled
     }
@@ -179,6 +272,79 @@ open class KNodeExtensionsConfig {
 
     open fun schema(enabled: Boolean = true) {
         schemaEnabled = enabled
+    }
+
+    open fun opc(enabled: Boolean = true) {
+        opcEnabled = enabled
+    }
+
+    open fun ast(enabled: Boolean = true) {
+        astCommonEnabled = enabled
+    }
+
+    open fun astAllLanguages() {
+        astCommonEnabled = true
+        astKotlinEnabled = true
+        astJavaEnabled = true
+        astJavaScriptEnabled = true
+        astTypeScriptEnabled = true
+        astPhpEnabled = true
+        astSwiftEnabled = true
+        astPythonEnabled = true
+        astCEnabled = true
+        astCppEnabled = true
+        astObjCEnabled = true
+        astCSharpEnabled = true
+        astRustEnabled = true
+        astGoEnabled = true
+        astDartEnabled = true
+        astRubyEnabled = true
+        astSqlEnabled = true
+        astHtmlEnabled = true
+        astCssEnabled = true
+        astJsonEnabled = true
+        astYamlEnabled = true
+        astTomlEnabled = true
+        astMarkdownEnabled = true
+        astShellEnabled = true
+        astGlslEnabled = true
+    }
+
+    open fun astKotlin(enabled: Boolean = true) { astKotlinEnabled = enabled }
+    open fun astJava(enabled: Boolean = true) { astJavaEnabled = enabled }
+    open fun astJavaScript(enabled: Boolean = true) { astJavaScriptEnabled = enabled }
+    open fun astJavascript(enabled: Boolean = true) { astJavaScriptEnabled = enabled }
+    open fun astTypeScript(enabled: Boolean = true) { astTypeScriptEnabled = enabled }
+    open fun astTypescript(enabled: Boolean = true) { astTypeScriptEnabled = enabled }
+    open fun astPhp(enabled: Boolean = true) { astPhpEnabled = enabled }
+    open fun astSwift(enabled: Boolean = true) { astSwiftEnabled = enabled }
+    open fun astPython(enabled: Boolean = true) { astPythonEnabled = enabled }
+    open fun astC(enabled: Boolean = true) { astCEnabled = enabled }
+    open fun astCpp(enabled: Boolean = true) { astCppEnabled = enabled }
+    open fun astObjC(enabled: Boolean = true) { astObjCEnabled = enabled }
+    open fun astObjc(enabled: Boolean = true) { astObjCEnabled = enabled }
+    open fun astCSharp(enabled: Boolean = true) { astCSharpEnabled = enabled }
+    open fun astCsharp(enabled: Boolean = true) { astCSharpEnabled = enabled }
+    open fun astRust(enabled: Boolean = true) { astRustEnabled = enabled }
+    open fun astGo(enabled: Boolean = true) { astGoEnabled = enabled }
+    open fun astDart(enabled: Boolean = true) { astDartEnabled = enabled }
+    open fun astRuby(enabled: Boolean = true) { astRubyEnabled = enabled }
+    open fun astSql(enabled: Boolean = true) { astSqlEnabled = enabled }
+    open fun astHtml(enabled: Boolean = true) { astHtmlEnabled = enabled }
+    open fun astCss(enabled: Boolean = true) { astCssEnabled = enabled }
+    open fun astJson(enabled: Boolean = true) { astJsonEnabled = enabled }
+    open fun astYaml(enabled: Boolean = true) { astYamlEnabled = enabled }
+    open fun astToml(enabled: Boolean = true) { astTomlEnabled = enabled }
+    open fun astMarkdown(enabled: Boolean = true) { astMarkdownEnabled = enabled }
+    open fun astShell(enabled: Boolean = true) { astShellEnabled = enabled }
+    open fun astGlsl(enabled: Boolean = true) { astGlslEnabled = enabled }
+
+    open fun codeAnalysis(enabled: Boolean = true) {
+        codeAnalysisEnabled = enabled
+    }
+
+    open fun express(enabled: Boolean = true) {
+        expressEnabled = enabled
     }
 
     /**
@@ -197,13 +363,19 @@ open class KNodeExtensionsConfig {
         gamepadEnabled = true
         nullloggerEnabled = true
         fetchcacheEnabled = true
-        aitoolingEnabled = true
+        aitoolingAllProviders()
         daemonEnabled = true
         locationEnabled = true
         usbEnabled = true
         bluetoothEnabled = true
+        wifiEnabled = true
+        serialEnabled = true
         webAuthnEnabled = true
         schemaEnabled = true
+        opcEnabled = true
+        astAllLanguages()
+        codeAnalysisEnabled = true
+        expressEnabled = true
     }
 
     /**
@@ -249,13 +421,50 @@ open class KNodeExtensionsConfig {
             MODULE_GAMEPAD -> gamepadEnabled = true
             MODULE_NULLLOGGER -> nullloggerEnabled = true
             MODULE_FETCHCACHE -> fetchcacheEnabled = true
-            MODULE_AITOOLING -> aitoolingEnabled = true
+            MODULE_AITOOLING_COMMON -> aitoolingCommonEnabled = true
+            MODULE_AITOOLING_OPENAI -> aitoolingOpenAiEnabled = true
+            MODULE_AITOOLING_CLAUDE -> aitoolingClaudeEnabled = true
+            MODULE_AITOOLING_GEMINI -> aitoolingGeminiEnabled = true
+            MODULE_AITOOLING_GROK -> aitoolingGrokEnabled = true
+            MODULE_AITOOLING_LMSTUDIO -> aitoolingLmStudioEnabled = true
+            MODULE_AITOOLING_ANTIGRAVITY -> aitoolingAntigravityEnabled = true
+            MODULE_AITOOLING_COPILOT -> aitoolingCopilotEnabled = true
             MODULE_DAEMON -> daemonEnabled = true
             MODULE_LOCATION -> locationEnabled = true
             MODULE_USB -> usbEnabled = true
             MODULE_BLUETOOTH -> bluetoothEnabled = true
+            MODULE_WIFI -> wifiEnabled = true
+            MODULE_SERIAL -> serialEnabled = true
             MODULE_WEBAUTHN -> webAuthnEnabled = true
             MODULE_SCHEMA -> schemaEnabled = true
+            MODULE_OPC -> opcEnabled = true
+            MODULE_AST_COMMON -> astCommonEnabled = true
+            MODULE_AST_KOTLIN -> astKotlinEnabled = true
+            MODULE_AST_JAVA -> astJavaEnabled = true
+            MODULE_AST_JAVASCRIPT -> astJavaScriptEnabled = true
+            MODULE_AST_TYPESCRIPT -> astTypeScriptEnabled = true
+            MODULE_AST_PHP -> astPhpEnabled = true
+            MODULE_AST_SWIFT -> astSwiftEnabled = true
+            MODULE_AST_PYTHON -> astPythonEnabled = true
+            MODULE_AST_C -> astCEnabled = true
+            MODULE_AST_CPP -> astCppEnabled = true
+            MODULE_AST_OBJC -> astObjCEnabled = true
+            MODULE_AST_CSHARP -> astCSharpEnabled = true
+            MODULE_AST_RUST -> astRustEnabled = true
+            MODULE_AST_GO -> astGoEnabled = true
+            MODULE_AST_DART -> astDartEnabled = true
+            MODULE_AST_RUBY -> astRubyEnabled = true
+            MODULE_AST_SQL -> astSqlEnabled = true
+            MODULE_AST_HTML -> astHtmlEnabled = true
+            MODULE_AST_CSS -> astCssEnabled = true
+            MODULE_AST_JSON -> astJsonEnabled = true
+            MODULE_AST_YAML -> astYamlEnabled = true
+            MODULE_AST_TOML -> astTomlEnabled = true
+            MODULE_AST_MARKDOWN -> astMarkdownEnabled = true
+            MODULE_AST_SHELL -> astShellEnabled = true
+            MODULE_AST_GLSL -> astGlslEnabled = true
+            MODULE_CODEANALYSIS -> codeAnalysisEnabled = true
+            MODULE_EXPRESS -> expressEnabled = true
             else -> custom(normalized)
         }
     }
@@ -358,13 +567,25 @@ open class KNodeExtensionsConfig {
             paths.add(MODULE_NULLLOGGER)
             paths.add(MODULE_FETCHCACHE)
         }
-        if (aitoolingEnabled) {
+        val anyAiToolingProviderEnabled =
+            aitoolingOpenAiEnabled || aitoolingClaudeEnabled || aitoolingGeminiEnabled ||
+                aitoolingGrokEnabled || aitoolingLmStudioEnabled ||
+                aitoolingAntigravityEnabled || aitoolingCopilotEnabled
+        if (aitoolingCommonEnabled || anyAiToolingProviderEnabled) {
             paths.add(MODULE_NULLLOGGER)
             paths.add(MODULE_BINARY_CODECS)
             paths.add(MODULE_SCHEMA)
-            paths.add(MODULE_AITOOLING)
+            paths.add(MODULE_AITOOLING_COMMON)
         }
+        if (aitoolingOpenAiEnabled) paths.add(MODULE_AITOOLING_OPENAI)
+        if (aitoolingClaudeEnabled) paths.add(MODULE_AITOOLING_CLAUDE)
+        if (aitoolingGeminiEnabled) paths.add(MODULE_AITOOLING_GEMINI)
+        if (aitoolingGrokEnabled) paths.add(MODULE_AITOOLING_GROK)
+        if (aitoolingLmStudioEnabled) paths.add(MODULE_AITOOLING_LMSTUDIO)
+        if (aitoolingAntigravityEnabled) paths.add(MODULE_AITOOLING_ANTIGRAVITY)
+        if (aitoolingCopilotEnabled) paths.add(MODULE_AITOOLING_COPILOT)
         if (daemonEnabled) {
+            paths.add(MODULE_NULLLOGGER)
             paths.add(MODULE_BINARY_CODECS)
             paths.add(MODULE_IPC)
             paths.add(MODULE_DAEMON)
@@ -378,12 +599,68 @@ open class KNodeExtensionsConfig {
         if (bluetoothEnabled) {
             paths.add(MODULE_BLUETOOTH)
         }
+        if (wifiEnabled) {
+            paths.add(MODULE_WIFI)
+        }
+        if (serialEnabled) {
+            paths.add(MODULE_SERIAL)
+        }
         if (webAuthnEnabled) {
             paths.add(MODULE_WEBAUTHN)
         }
         if (schemaEnabled) {
             paths.add(MODULE_BINARY_CODECS)
             paths.add(MODULE_SCHEMA)
+        }
+        if (opcEnabled) {
+            paths.add(MODULE_NULLLOGGER)
+            paths.add(MODULE_BINARY_CODECS)
+            paths.add(MODULE_HTMLPARSER)
+            paths.add(MODULE_OPC)
+        }
+        val anyAstLanguageEnabled =
+            astKotlinEnabled || astJavaEnabled || astJavaScriptEnabled || astTypeScriptEnabled ||
+                astPhpEnabled || astSwiftEnabled || astPythonEnabled || astCEnabled ||
+                astCppEnabled || astObjCEnabled || astCSharpEnabled || astRustEnabled ||
+                astGoEnabled || astDartEnabled || astRubyEnabled || astSqlEnabled ||
+                astHtmlEnabled || astCssEnabled || astJsonEnabled || astYamlEnabled ||
+                astTomlEnabled || astMarkdownEnabled || astShellEnabled || astGlslEnabled
+        if (astCommonEnabled || anyAstLanguageEnabled) {
+            paths.add(MODULE_AST_COMMON)
+        }
+        if (astKotlinEnabled) paths.add(MODULE_AST_KOTLIN)
+        if (astJavaEnabled) paths.add(MODULE_AST_JAVA)
+        if (astJavaScriptEnabled || astTypeScriptEnabled) paths.add(MODULE_AST_JAVASCRIPT)
+        if (astTypeScriptEnabled) paths.add(MODULE_AST_TYPESCRIPT)
+        if (astPhpEnabled) paths.add(MODULE_AST_PHP)
+        if (astSwiftEnabled) paths.add(MODULE_AST_SWIFT)
+        if (astPythonEnabled) paths.add(MODULE_AST_PYTHON)
+        if (astCEnabled || astCppEnabled || astObjCEnabled) paths.add(MODULE_AST_C)
+        if (astCppEnabled || astObjCEnabled) paths.add(MODULE_AST_CPP)
+        if (astObjCEnabled) paths.add(MODULE_AST_OBJC)
+        if (astCSharpEnabled) paths.add(MODULE_AST_CSHARP)
+        if (astRustEnabled) paths.add(MODULE_AST_RUST)
+        if (astGoEnabled) paths.add(MODULE_AST_GO)
+        if (astDartEnabled) paths.add(MODULE_AST_DART)
+        if (astRubyEnabled) paths.add(MODULE_AST_RUBY)
+        if (astSqlEnabled) paths.add(MODULE_AST_SQL)
+        if (astHtmlEnabled) paths.add(MODULE_AST_HTML)
+        if (astCssEnabled) paths.add(MODULE_AST_CSS)
+        if (astJsonEnabled) paths.add(MODULE_AST_JSON)
+        if (astYamlEnabled) paths.add(MODULE_AST_YAML)
+        if (astTomlEnabled) paths.add(MODULE_AST_TOML)
+        if (astMarkdownEnabled) paths.add(MODULE_AST_MARKDOWN)
+        if (astShellEnabled) paths.add(MODULE_AST_SHELL)
+        if (astGlslEnabled) paths.add(MODULE_AST_GLSL)
+        if (codeAnalysisEnabled) {
+            paths.add(MODULE_AST_COMMON)
+            paths.add(MODULE_NULLLOGGER)
+            paths.add(MODULE_BINARY_CODECS)
+            paths.add(MODULE_CODEANALYSIS)
+        }
+        if (expressEnabled) {
+            paths.add(MODULE_NULLLOGGER)
+            paths.add(MODULE_EXPRESS)
         }
 
         for (extra in customModulePathsList) {
@@ -448,13 +725,51 @@ open class KNodeExtensionsConfig {
         const val MODULE_GAMEPAD = ":extensions:gamepad"
         const val MODULE_NULLLOGGER = ":extensions:nulllogger"
         const val MODULE_FETCHCACHE = ":extensions:fetchcache"
-        const val MODULE_AITOOLING = ":extensions:aitooling"
+        const val MODULE_AITOOLING_COMMON = ":extensions:aitooling:common"
+        const val MODULE_AITOOLING_OPENAI = ":extensions:aitooling:openai"
+        const val MODULE_AITOOLING_CLAUDE = ":extensions:aitooling:claude"
+        const val MODULE_AITOOLING_GEMINI = ":extensions:aitooling:gemini"
+        const val MODULE_AITOOLING_GROK = ":extensions:aitooling:grok"
+        const val MODULE_AITOOLING_LMSTUDIO = ":extensions:aitooling:lmstudio"
+        const val MODULE_AITOOLING_ANTIGRAVITY = ":extensions:aitooling:antigravity"
+        const val MODULE_AITOOLING_COPILOT = ":extensions:aitooling:copilot"
+        const val MODULE_AITOOLING = MODULE_AITOOLING_COMMON
         const val MODULE_DAEMON = ":extensions:daemon"
         const val MODULE_LOCATION = ":extensions:location"
         const val MODULE_USB = ":extensions:usb"
         const val MODULE_BLUETOOTH = ":extensions:bluetooth"
+        const val MODULE_WIFI = ":extensions:wifi"
+        const val MODULE_SERIAL = ":extensions:serial"
         const val MODULE_WEBAUTHN = ":extensions:webauthn"
         const val MODULE_SCHEMA = ":extensions:schema"
+        const val MODULE_OPC = ":extensions:opc"
+        const val MODULE_AST_COMMON = ":extensions:ast:common"
+        const val MODULE_AST_KOTLIN = ":extensions:ast:kotlin"
+        const val MODULE_AST_JAVA = ":extensions:ast:java"
+        const val MODULE_AST_JAVASCRIPT = ":extensions:ast:javascript"
+        const val MODULE_AST_TYPESCRIPT = ":extensions:ast:typescript"
+        const val MODULE_AST_PHP = ":extensions:ast:php"
+        const val MODULE_AST_SWIFT = ":extensions:ast:swift"
+        const val MODULE_AST_PYTHON = ":extensions:ast:python"
+        const val MODULE_AST_C = ":extensions:ast:c"
+        const val MODULE_AST_CPP = ":extensions:ast:cpp"
+        const val MODULE_AST_OBJC = ":extensions:ast:objc"
+        const val MODULE_AST_CSHARP = ":extensions:ast:csharp"
+        const val MODULE_AST_RUST = ":extensions:ast:rust"
+        const val MODULE_AST_GO = ":extensions:ast:go"
+        const val MODULE_AST_DART = ":extensions:ast:dart"
+        const val MODULE_AST_RUBY = ":extensions:ast:ruby"
+        const val MODULE_AST_SQL = ":extensions:ast:sql"
+        const val MODULE_AST_HTML = ":extensions:ast:html"
+        const val MODULE_AST_CSS = ":extensions:ast:css"
+        const val MODULE_AST_JSON = ":extensions:ast:json"
+        const val MODULE_AST_YAML = ":extensions:ast:yaml"
+        const val MODULE_AST_TOML = ":extensions:ast:toml"
+        const val MODULE_AST_MARKDOWN = ":extensions:ast:markdown"
+        const val MODULE_AST_SHELL = ":extensions:ast:shell"
+        const val MODULE_AST_GLSL = ":extensions:ast:glsl"
+        const val MODULE_CODEANALYSIS = ":extensions:codeanalysis"
+        const val MODULE_EXPRESS = ":extensions:express"
 
         /**
          * Maps shorthand extension names or Gradle paths to canonical `:extensions:*` paths.

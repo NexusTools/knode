@@ -239,6 +239,14 @@ val schemaCoreAndJsonCodecSuite: JestSuiteNode = jestSuite("SchemaCoreAndJsonCod
                     searchable = true,
                     allowUnlistedSavedValue = true
                 ),
+                SelectFieldSpec(
+                    key = "name",
+                    label = "Name",
+                    defaultValue = "alpha",
+                    staticOptions = listOf(SchemaOption("alpha", "Alpha"), SchemaOption("beta", "Beta")),
+                    editable = true,
+                    widgetHint = SchemaWidgetHint.EDITABLE_SELECT
+                ),
                 OrderedMultiSelectFieldSpec(
                     key = "tags",
                     label = "Tags",
@@ -318,7 +326,9 @@ val schemaCoreAndJsonCodecSuite: JestSuiteNode = jestSuite("SchemaCoreAndJsonCod
         expect(roundTripped.nodes.any { it is CompoundNumberFieldSpec && !it.tupleMode }).toBe(true)
         expect(roundTripped.nodes.any { it is StringFieldSpec && it.secret }).toBe(true)
         expect(roundTripped.nodes.any { it is ColorFieldSpec && it.allowAlpha }).toBe(true)
-        expect(roundTripped.nodes.any { it is SelectFieldSpec && it.searchable }).toBe(true)
+        expect(roundTripped.nodes.any { it is SelectFieldSpec && it.key == "mode" && it.searchable && !it.editable }).toBe(true)
+        expect(roundTripped.nodes.any { it is SelectFieldSpec && it.key == "name" && it.editable }).toBe(true)
+        expect(schemaJsonWithUi.contains("\"x-genericui-editable\": true")).toBe(true)
         expect(roundTripped.nodes.any { it is OrderedMultiSelectFieldSpec && it.serializeAsJsonString }).toBe(true)
         expect(roundTripped.nodes.any { it is PolymorphicRowListFieldSpec && it.serializeAsJsonString }).toBe(true)
         expect(roundTripped.nodes.any { it is CubicBezierFieldSpec }).toBe(true)

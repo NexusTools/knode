@@ -55,19 +55,55 @@ val kNodeNativeSharedLibraryCatalogSuite = jestSuite("KNodeNativeSharedLibraryCa
             expect(catalog.classifyKlibGroup(wsServerManifest, "linuxX64")?.stem).toBe("knode-ext-websockets-server")
             expect(catalog.classifyKlibGroup(jestManifest, "linuxX64")?.stem).toBe("knode-jest")
 
-            for (ext in listOf("webrtc", "gamepad", "nulllogger", "fetchcache", "aitooling", "daemon", "location", "usb", "bluetooth", "webauthn", "schema")) {
+            for (ext in listOf("webrtc", "gamepad", "nulllogger", "fetchcache", "daemon", "location", "usb", "bluetooth", "webauthn", "schema")) {
                 val m = KNodeKlibManifestInfo(File("$ext.klib"), "com.nexustools.knode.extensions:$ext")
                 expect(catalog.classifyKlibGroup(m, "mingwX64")?.stem).toBe("knode-ext-$ext")
+            }
+            for (aiSub in listOf("common", "openai", "claude", "gemini", "grok", "lmstudio", "antigravity", "copilot")) {
+                val m = KNodeKlibManifestInfo(File("aitooling-$aiSub.klib"), "com.nexustools.knode.extensions.aitooling:$aiSub")
+                expect(catalog.classifyKlibGroup(m, "mingwX64")?.stem).toBe("knode-ext-aitooling-$aiSub")
             }
             val canonicalWithNewExts = catalog.buildCanonicalManifestSet(
                 konanTarget = "mingwX64",
                 includeDesktop = false,
                 includeAllModules = false,
-                includedExtensions = setOf(":extensions:nulllogger", ":extensions:fetchcache", ":extensions:aitooling")
+                includedExtensions = setOf(
+                    ":extensions:nulllogger",
+                    ":extensions:fetchcache",
+                    ":extensions:aitooling:common",
+                    ":extensions:aitooling:openai",
+                    ":extensions:aitooling:copilot",
+                    ":extensions:ast:common",
+                    ":extensions:ast:kotlin",
+                    ":extensions:codeanalysis"
+                )
             )
             expect(canonicalWithNewExts.any { it.uniqueName == "com.nexustools.knode.extensions:nulllogger" }).toBe(true)
             expect(canonicalWithNewExts.any { it.uniqueName == "com.nexustools.knode.extensions:fetchcache" }).toBe(true)
-            expect(canonicalWithNewExts.any { it.uniqueName == "com.nexustools.knode.extensions:aitooling" }).toBe(true)
+            expect(canonicalWithNewExts.any { it.uniqueName == "com.nexustools.knode.extensions.aitooling:common" }).toBe(true)
+            expect(canonicalWithNewExts.any { it.uniqueName == "com.nexustools.knode.extensions.aitooling:openai" }).toBe(true)
+            expect(canonicalWithNewExts.any { it.uniqueName == "com.nexustools.knode.extensions.aitooling:copilot" }).toBe(true)
+            expect(canonicalWithNewExts.any { it.uniqueName == "com.nexustools.knode.extensions.ast:common" }).toBe(true)
+            expect(canonicalWithNewExts.any { it.uniqueName == "com.nexustools.knode.extensions.ast:kotlin" }).toBe(true)
+            expect(canonicalWithNewExts.any { it.uniqueName == "com.nexustools.knode.extensions:codeanalysis" }).toBe(true)
+            expect(
+                catalog.classifyKlibGroup(
+                    KNodeKlibManifestInfo(File("ast-common.klib"), "com.nexustools.knode.extensions.ast:common"),
+                    "linuxX64"
+                )?.stem
+            ).toBe("knode-ext-ast-common")
+            expect(
+                catalog.classifyKlibGroup(
+                    KNodeKlibManifestInfo(File("ast-kotlin.klib"), "com.nexustools.knode.extensions.ast:kotlin"),
+                    "mingwX64"
+                )?.stem
+            ).toBe("knode-ext-ast-kotlin")
+            expect(
+                catalog.classifyKlibGroup(
+                    KNodeKlibManifestInfo(File("codeanalysis.klib"), "com.nexustools.knode.extensions:codeanalysis"),
+                    "macosArm64"
+                )?.stem
+            ).toBe("knode-ext-codeanalysis")
             expect(
                 catalog.classifyKlibGroup(
                     KNodeKlibManifestInfo(File("bt-cinterop.klib"), "com.nexustools.knode.extensions:bluetooth-cinterop-cb"),

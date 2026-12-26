@@ -3,7 +3,8 @@ package com.nexustools.knode.schema
 /**
  * Single-choice select/combobox field specification supporting static options, synchronous
  * [optionsProvider], asynchronous [asyncOptionsLoader], declarative [queryFilterRefs]
- * dependency suspension, [optionTransformer], searchable combo boxes, and [allowUnlistedSavedValue].
+ * dependency suspension, [optionTransformer], searchable combo boxes, [editable] free-text input,
+ * and [allowUnlistedSavedValue].
  */
 data class SelectFieldSpec(
     override val key: String,
@@ -15,6 +16,7 @@ data class SelectFieldSpec(
     val asyncOptionsLoader: ((SchemaEvalContext, Map<String, String>?) -> SchemaAsyncResult<List<SchemaOption>>)? = null,
     val optionTransformer: ((List<SchemaOption>, SchemaEvalContext) -> List<SchemaOption>)? = null,
     val searchable: Boolean = false,
+    val editable: Boolean = false,
     val allowUnlistedSavedValue: Boolean = false,
     val prependNullOption: SchemaOption? = null,
     val queryFilterRefs: Map<String, SchemaFilterValue> = emptyMap(),

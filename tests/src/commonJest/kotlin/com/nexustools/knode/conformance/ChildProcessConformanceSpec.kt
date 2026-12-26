@@ -36,7 +36,9 @@ val childProcessConformanceSpec = jestSuite("ChildProcessConformance") {
             val syncOut = cp.execSync("echo cp-sync-ok", KNodeExecOptions(windowsHide = true))
             expect(syncOut.toString()).toContain("cp-sync-ok")
 
-            val isWin = KNodeProcess.platform == "win32"
+            val isWin = KNodeProcess.platform == "win32" ||
+                (ConformancePlatformSupport.isAndroidHost &&
+                    KNodeProcess.env["OS"]?.contains("Windows", ignoreCase = true) == true)
             val shellCmd = if (isWin) "cmd.exe" else "/bin/sh"
             val shellArgs = if (isWin) listOf("/d", "/s", "/c", "echo spawn-sync-val") else listOf("-c", "echo spawn-sync-val")
 

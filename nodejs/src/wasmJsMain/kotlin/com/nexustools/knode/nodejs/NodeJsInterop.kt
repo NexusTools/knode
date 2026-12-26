@@ -332,11 +332,14 @@ internal actual fun mapJsFailure(rawError: JsAny?, fallbackMessage: String): Thr
     }
     val errno = jsAsInt(wasmGetProp(rawError, "errno"))
     val syscall = wasmAsString(wasmGetProp(rawError, "syscall"))
-    if (code != null && !hasStatusOrSignal && errno != null && syscall != null) {
+    val isZlibSysError = code != null && (
+        code.startsWith("ZSTD_") || code.startsWith("Z_") || code.startsWith("ERR_ZLIB_")
+    )
+    if (code != null && !hasStatusOrSignal && errno != null && (syscall != null || isZlibSysError)) {
         return KNodeSystemException(
             code = code,
             errno = errno,
-            syscall = syscall,
+            syscall = syscall ?: "zlib",
             path = wasmAsString(wasmGetProp(rawError, "path")),
             dest = wasmAsString(wasmGetProp(rawError, "dest")),
             message = message

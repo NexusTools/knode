@@ -30,22 +30,30 @@ val ttyConformanceSpec = jestSuite("TtyConformance") {
                 return@it
             }
 
-            val writeStream = tty.createWriteStream(1)
-            try {
-                expect(writeStream.getColorDepth()).toBeGreaterThanOrEqual(1)
-                expect(writeStream.hasColors(2)).toBe(true)
-                val resizeDisp = writeStream.onResize { }
-                resizeDisp.dispose()
-                expect(resizeDisp.isDisposed).toBe(true)
-            } finally {
-                writeStream.dispose()
+            if (ConformancePlatformSupport.isNodeJs && !tty.isatty(1)) {
+                expect { tty.createWriteStream(1) }.toThrow()
+            } else {
+                val writeStream = tty.createWriteStream(1)
+                try {
+                    expect(writeStream.getColorDepth()).toBeGreaterThanOrEqual(1)
+                    expect(writeStream.hasColors(2)).toBe(true)
+                    val resizeDisp = writeStream.onResize { }
+                    resizeDisp.dispose()
+                    expect(resizeDisp.isDisposed).toBe(true)
+                } finally {
+                    writeStream.dispose()
+                }
             }
 
-            val readStream = tty.createReadStream(0)
-            try {
-                expect(readStream.isRaw).toBe(false)
-            } finally {
-                readStream.dispose()
+            if (ConformancePlatformSupport.isNodeJs && !tty.isatty(0)) {
+                expect { tty.createReadStream(0) }.toThrow()
+            } else {
+                val readStream = tty.createReadStream(0)
+                try {
+                    expect(readStream.isRaw).toBe(false)
+                } finally {
+                    readStream.dispose()
+                }
             }
         }
     }

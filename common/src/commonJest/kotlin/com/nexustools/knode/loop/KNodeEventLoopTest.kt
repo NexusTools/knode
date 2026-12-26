@@ -881,7 +881,7 @@ val knodeEventLoopSuite = jestSuite("KNodeEventLoop") {
             var runOnceResult = false
             loop.enqueuePendingCallback {
                 runOnceOuterPhaseBefore = loop.currentPhase
-                loop.setTimeout(5L) { runOnceInnerDone = true }
+                loop.setTimeout(0L) { runOnceInnerDone = true }
                 runOnceResult = loop.runUntil(2_000L) { runOnceInnerDone }
                 runOnceOuterPhaseAfter = loop.currentPhase
             }
@@ -893,7 +893,7 @@ val knodeEventLoopSuite = jestSuite("KNodeEventLoop") {
 
             var runInnerDone = false
             var runOuterDone = false
-            loop.setTimeout(1L) {
+            loop.setTimeout(0L) {
                 loop.enqueuePendingCallback { runInnerDone = true }
                 expect(loop.runUntil(2_000L) { runInnerDone }).toBe(true)
                 runOuterDone = true
@@ -905,11 +905,11 @@ val knodeEventLoopSuite = jestSuite("KNodeEventLoop") {
             var outerCond = false
             var nestedTimeoutResult = true
             var nestedResolvedResult = false
-            loop.setTimeout(1L) {
+            loop.setTimeout(0L) {
                 var resolved = false
                 loop.nextTick { resolved = true }
                 nestedResolvedResult = loop.runUntil(2_000L) { resolved }
-                nestedTimeoutResult = loop.runUntil(20L) { false }
+                nestedTimeoutResult = loop.runUntil(0L) { false }
                 outerCond = true
             }
             expect(loop.runUntil(2_000L) { outerCond }).toBe(true)

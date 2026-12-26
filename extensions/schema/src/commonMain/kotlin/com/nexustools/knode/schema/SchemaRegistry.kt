@@ -1,37 +1,17 @@
 package com.nexustools.knode.schema
 
-import kotlin.concurrent.atomics.AtomicReference
-import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.reflect.KClass
 
 /**
  * Thread-safe KMP registry mapping schema IDs and model [KClass]es to [SchemaDescriptor]s.
+ *
+ * On JS targets, backed by `globalThis[Symbol.for("nexustools.schema.registry")]` so schema
+ * descriptors remain shared across independent npm packages.
  */
-@OptIn(ExperimentalAtomicApi::class)
 object SchemaRegistry {
 
-    private data class Snapshot(
-        val byId: Map<String, SchemaDescriptor<*>> = emptyMap(),
-        val byClass: Map<KClass<*>, SchemaDescriptor<*>> = emptyMap()
-    )
-
-    private val state = AtomicReference(Snapshot())
-
     fun register(descriptor: SchemaDescriptor<*>, modelClass: KClass<*>? = null) {
-        while (true) {
-            val cur = state.load()
-            val nextById = LinkedHashMap(cur.byId).apply {
-                put(descriptor.schema.id, descriptor)
-            }
-            val nextByClass = LinkedHashMap(cur.byClass).apply {
-                if (modelClass != null) {
-                    put(modelClass, descriptor)
-                }
-            }
-            if (state.compareAndSet(cur, cur.copy(byId = nextById, byClass = nextByClass))) {
-                return
-            }
-        }
+        PlatformSchemaRegistry.register(descriptor, modelClass)
     }
 
     inline fun <reified T : Any> register(descriptor: SchemaDescriptor<T>) {
@@ -39,40 +19,24 @@ object SchemaRegistry {
     }
 
     fun unregister(id: String) {
-        while (true) {
-            val cur = state.load()
-            val nextById = LinkedHashMap(cur.byId).apply { remove(id) }
-            val nextByClass = LinkedHashMap(cur.byClass).apply {
-                entries.removeAll { it.value.schema.id == id }
-            }
-            if (state.compareAndSet(cur, cur.copy(byId = nextById, byClass = nextByClass))) {
-                return
-            }
-        }
+        PlatformSchemaRegistry.unregister(id)
     }
 
     fun unregister(modelClass: KClass<*>) {
-        while (true) {
-            val cur = state.load()
-            val nextByClass = LinkedHashMap(cur.byClass).apply { remove(modelClass) }
-            if (state.compareAndSet(cur, cur.copy(byClass = nextByClass))) {
-                return
-            }
-        }
+        PlatformSchemaRegistry.unregister(modelClass)
     }
 
-    fun getById(id: String): SchemaDescriptor<*>? = state.load().byId[id]
+    fun getById(id: String): SchemaDescriptor<*>? = PlatformSchemaRegistry.getById(id)
 
-    @Suppress("UNCHECKED_CAST")
     fun <T : Any> getForClass(modelClass: KClass<T>): SchemaDescriptor<T>? =
-        state.load().byClass[modelClass] as? SchemaDescriptor<T>
+        PlatformSchemaRegistry.getForClass(modelClass)
 
     inline fun <reified T : Any> getForClass(): SchemaDescriptor<T>? =
         getForClass(T::class)
 
-    fun allDescriptors(): List<SchemaDescriptor<*>> = state.load().byId.values.toList()
+    fun allDescriptors(): List<SchemaDescriptor<*>> = PlatformSchemaRegistry.allDescriptors()
 
     fun clear() {
-        state.store(Snapshot())
+        PlatformSchemaRegistry.clear()
     }
 }

@@ -9,20 +9,23 @@ data class FtpAuthResult(
     val homeDirectory: String = "/",
     val readOnly: Boolean = false,
     val permissions: Set<String> = emptySet(),
-    val rejectionMessage: String? = null
+    val rejectionMessage: String? = null,
+    val filesystem: FtpFilesystem? = null
 ) {
     companion object {
         fun success(
             principal: String,
             homeDirectory: String = "/",
             readOnly: Boolean = false,
-            permissions: Set<String> = emptySet()
+            permissions: Set<String> = emptySet(),
+            filesystem: FtpFilesystem? = null
         ): FtpAuthResult = FtpAuthResult(
             authenticated = true,
             principal = principal,
             homeDirectory = homeDirectory,
             readOnly = readOnly,
-            permissions = permissions
+            permissions = permissions,
+            filesystem = filesystem
         )
 
         fun failure(message: String = "Login incorrect"): FtpAuthResult = FtpAuthResult(

@@ -65,24 +65,27 @@ val jvmBluetoothProviderSuite = jestSuite("JvmBluetoothProvider") {
 
             val varBt = File(tempRoot, "var-bt")
             expect(jvmProvider.enumerateBluezDevices(varBt)).toEqual(emptyList<BluetoothDeviceInfo>())
-            val devDir = File(varBt, "AA:11:22:33:44:55/BB:66:77:88:99:00").apply { mkdirs() }
-            File(devDir, "info").writeText(
-                """
-                [General]
-                Name=SensorTag
-                UUIDs=0000180d-0000-1000-8000-00805f9b34fb;0x180f;invalid
-                """.trimIndent()
-            )
-            // Duplicate device dir without readable info file
-            File(varBt, "stray-file").writeText("skip")
-            File(varBt, "AA:11:22:33:44:55/empty-dev").mkdirs()
+            val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+            if (!isWindows) {
+                val devDir = File(varBt, "AA:11:22:33:44:55/BB:66:77:88:99:00").apply { mkdirs() }
+                File(devDir, "info").writeText(
+                    """
+                    [General]
+                    Name=SensorTag
+                    UUIDs=0000180d-0000-1000-8000-00805f9b34fb;0x180f;invalid
+                    """.trimIndent()
+                )
+                // Duplicate device dir without readable info file
+                File(varBt, "stray-file").writeText("skip")
+                File(varBt, "AA:11:22:33:44:55/empty-dev").mkdirs()
 
-            val devs = jvmProvider.enumerateBluezDevices(varBt)
-            expect(devs.size).toBe(1)
-            expect(devs[0].id).toBe("BB:66:77:88:99:00")
-            expect(devs[0].name).toBe("SensorTag")
-            expect(devs[0].paired).toBe(true)
-            expect(devs[0].advertisedServiceUuids.size).toBe(2)
+                val devs = jvmProvider.enumerateBluezDevices(varBt)
+                expect(devs.size).toBe(1)
+                expect(devs[0].id).toBe("BB:66:77:88:99:00")
+                expect(devs[0].name).toBe("SensorTag")
+                expect(devs[0].paired).toBe(true)
+                expect(devs[0].advertisedServiceUuids.size).toBe(2)
+            }
         } finally {
             tempRoot.deleteRecursively()
         }

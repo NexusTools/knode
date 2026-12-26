@@ -36,12 +36,6 @@ import web.messaging.MessageChannel
 import web.navigator.navigator
 import web.performance.PerformanceObserver
 import web.performance.performance
-import web.timers.Interval
-import web.timers.Timeout
-import web.timers.clearInterval as browserClearInterval
-import web.timers.clearTimeout as browserClearTimeout
-import web.timers.setInterval as browserSetInterval
-import web.timers.setTimeout as browserSetTimeout
 import web.url.URL
 import web.url.URLSearchParams
 import web.workers.Worker
@@ -410,21 +404,21 @@ internal actual object WebPlatformBridge {
     }
 
     actual fun setTimeout(delayMs: Long, block: () -> Unit): JsAny {
-        val t = browserSetTimeout(block, delayMs.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt())
-        return (t as Any).unsafeCast<JsAny>()
+        val ms = delayMs.coerceAtLeast(0L).toDouble()
+        return (js("globalThis.setTimeout")(block, ms) as Any).unsafeCast<JsAny>()
     }
 
     actual fun clearTimeout(handle: JsAny) {
-        browserClearTimeout(handle.unsafeCast<Timeout>())
+        js("globalThis.clearTimeout")(handle)
     }
 
     actual fun setInterval(intervalMs: Long, block: () -> Unit): JsAny {
-        val t = browserSetInterval(block, intervalMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt())
-        return (t as Any).unsafeCast<JsAny>()
+        val ms = intervalMs.coerceAtLeast(1L).toDouble()
+        return (js("globalThis.setInterval")(block, ms) as Any).unsafeCast<JsAny>()
     }
 
     actual fun clearInterval(handle: JsAny) {
-        browserClearInterval(handle.unsafeCast<Interval>())
+        js("globalThis.clearInterval")(handle)
     }
 
     actual fun scheduleImmediate(block: () -> Unit): () -> Unit {

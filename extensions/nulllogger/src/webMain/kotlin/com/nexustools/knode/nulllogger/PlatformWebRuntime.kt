@@ -6,4 +6,6 @@ internal expect object PlatformWebRuntime {
     fun isNodeStdoutTty(): Boolean
     fun writeStdout(text: String)
     fun writeStderr(text: String)
+    fun enterRelayDispatch(): Boolean
+    fun exitRelayDispatch()
 }

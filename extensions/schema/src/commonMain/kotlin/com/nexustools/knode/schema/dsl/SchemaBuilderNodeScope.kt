@@ -46,6 +46,10 @@ open class SchemaBuilderNodeScope {
 
     internal fun buildNodes(): List<SchemaNode> = collectedNodes.toList()
 
+    internal fun appendNodes(nodes: List<SchemaNode>) {
+        nodes.forEach(::addNode)
+    }
+
     fun booleanField(
         key: String,
         label: String = "",
@@ -436,6 +440,7 @@ open class SchemaBuilderNodeScope {
         asyncOptionsLoader: ((SchemaEvalContext, Map<String, String>?) -> SchemaAsyncResult<List<SchemaOption>>)? = null,
         optionTransformer: ((List<SchemaOption>, SchemaEvalContext) -> List<SchemaOption>)? = null,
         searchable: Boolean = false,
+        editable: Boolean = false,
         allowUnlistedSavedValue: Boolean = false,
         prependNullOption: SchemaOption? = null,
         queryFilterRefs: Map<String, SchemaFilterValue> = emptyMap(),
@@ -461,6 +466,7 @@ open class SchemaBuilderNodeScope {
                 asyncOptionsLoader = asyncOptionsLoader,
                 optionTransformer = optionTransformer,
                 searchable = searchable,
+                editable = editable,
                 allowUnlistedSavedValue = allowUnlistedSavedValue,
                 prependNullOption = prependNullOption,
                 queryFilterRefs = queryFilterRefs,

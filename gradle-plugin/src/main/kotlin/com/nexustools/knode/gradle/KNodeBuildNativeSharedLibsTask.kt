@@ -332,117 +332,119 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
         val facadeEntries = mutableListOf<Pair<File, File>>()
         val extraLinkLibs = mutableListOf<File>()
 
-        RandomAccessFile(lockFile, "rw").use { raf ->
-            raf.channel.lock().use {
-                val cachedGroupDirs = LinkedHashMap<String, File>()
+        synchronized(IN_PROCESS_CACHE_LOCK) {
+            RandomAccessFile(lockFile, "rw").use { raf ->
+                raf.channel.lock().use {
+                    val cachedGroupDirs = LinkedHashMap<String, File>()
 
-                for (plan in plans) {
-                    val fp = groupFingerprints.getValue(plan.stem)
-                    val persistentGroupDir = File(cacheRoot, "groups/${plan.stem}-$fp")
-                    val completeMarker = File(persistentGroupDir, ".complete")
-                    val groupInfos = plan.uniqueNames.map { manifestByUniqueName.getValue(it) }
-                    val upstreamStems = transitiveUpstreamsByStem.getValue(plan.stem)
+                    for (plan in plans) {
+                        val fp = groupFingerprints.getValue(plan.stem)
+                        val persistentGroupDir = File(cacheRoot, "groups/${plan.stem}-$fp")
+                        val completeMarker = File(persistentGroupDir, ".complete")
+                        val groupInfos = plan.uniqueNames.map { manifestByUniqueName.getValue(it) }
+                        val upstreamStems = transitiveUpstreamsByStem.getValue(plan.stem)
 
-                    if (!completeMarker.isFile) {
-                        buildGroupIntoCache(
-                            plan = plan,
-                            groupInfos = groupInfos,
-                            upstreamGroupStems = upstreamStems,
-                            persistentGroupDir = persistentGroupDir,
-                            cacheRoot = cacheRoot,
-                            upstreamGroupDirs = cachedGroupDirs,
-                            klibByUniqueName = klibByUniqueName,
-                            klibStageAFingerprints = klibStageAFingerprints,
-                            konanHomeDir = konanHomeDir,
-                            konanDataDir = konanDataDir,
-                            konanProps = konanProps,
-                            hostKonan = hostKonan,
-                            konanTarget = target,
-                            optimized = isOpt,
-                            debuggable = isDbg,
-                            shim = shim,
-                            shimJar = shimJar,
-                            partitioner = partitioner,
-                            forcedExportSymbols = catalog.forcedExportSymbolsForGroup(plan),
-                            extraWindowsSystemLibs = extraWinLibs
-                        )
-                    }
-                    cachedGroupDirs[plan.stem] = persistentGroupDir
-
-                    val cachedSharedLib = File(persistentGroupDir, "lib/${plan.sharedLibraryFileName}")
-                    if (!cachedSharedLib.isFile) {
-                        throw GradleException(
-                            "Expected cached shared library ${cachedSharedLib.absolutePath} is missing"
-                        )
-                    }
-                    val targetSharedLib = File(sharedOutDir, plan.sharedLibraryFileName)
-                    val groupLibsDir = File(persistentGroupDir, "lib")
-                    groupLibsDir.listFiles()
-                        ?.filter { it.isFile && isManagedSharedLibraryFileName(it.name) }
-                        ?.sortedBy { it.name }
-                        ?.forEach { srcLib ->
-                            val dstLib = File(sharedOutDir, srcLib.name)
-                            if (dstLib.exists()) {
-                                dstLib.delete()
-                            }
-                            srcLib.copyTo(dstLib, overwrite = true)
-                            if (!isWin) {
-                                dstLib.setExecutable(true, false)
-                            }
-                            if (isMac) {
-                                KNodeNativeLinkerSupport.signMacBinary(dstLib, identifier = plan.stem)
-                            }
-                        }
-
-                    // Populate task facades and cached-libraries manifest ONLY for directly-linked groups.
-                    // Lazy modules remain excluded from cached-libraries.txt so the consumer does not
-                    // import-link them statically, while still being staged beside the binary.
-                    if (plan.linkDirectlyIntoConsumer) {
-                        if (isWin) {
-                            val primaryImplibName = "${plan.stem}.dll.a"
-                            File(persistentGroupDir, "implib")
-                                .listFiles()
-                                ?.filter {
-                                    it.isFile &&
-                                        it.name.lowercase(Locale.ROOT).endsWith(".dll.a") &&
-                                        !it.name.equals(primaryImplibName, ignoreCase = true)
-                                }
-                                ?.sortedBy { it.name }
-                                ?.forEach { extraLinkLibs.add(it) }
-                        }
-                        for (info in groupInfos) {
-                            val cacheStem = KNodeNativeSharedLibraryCatalog.cacheStem(info.uniqueName)
-                            val facadeName = "$cacheStem-cache"
-                            val cachedFacade = File(
-                                persistentGroupDir,
-                                "facades/${KNodeNativeLinkerSupport.sanitizeFacadeDirName(info.uniqueName)}"
+                        if (!completeMarker.isFile) {
+                            buildGroupIntoCache(
+                                plan = plan,
+                                groupInfos = groupInfos,
+                                upstreamGroupStems = upstreamStems,
+                                persistentGroupDir = persistentGroupDir,
+                                cacheRoot = cacheRoot,
+                                upstreamGroupDirs = cachedGroupDirs,
+                                klibByUniqueName = klibByUniqueName,
+                                klibStageAFingerprints = klibStageAFingerprints,
+                                konanHomeDir = konanHomeDir,
+                                konanDataDir = konanDataDir,
+                                konanProps = konanProps,
+                                hostKonan = hostKonan,
+                                konanTarget = target,
+                                optimized = isOpt,
+                                debuggable = isDbg,
+                                shim = shim,
+                                shimJar = shimJar,
+                                partitioner = partitioner,
+                                forcedExportSymbols = catalog.forcedExportSymbolsForGroup(plan),
+                                extraWindowsSystemLibs = extraWinLibs
                             )
-                            val taskFacade = File(facadeOutDir, facadeName)
-                            val taskFacadeBin = File(taskFacade, "bin")
-                            taskFacadeBin.mkdirs()
-                            KNodeNativeLinkerSupport.copyFacadeSupportToCacheDir(cachedFacade, taskFacade)
+                        }
+                        cachedGroupDirs[plan.stem] = persistentGroupDir
 
-                            if (KNodeNativeLinkerSupport.isStaticPlatformCacheKlib(info.uniqueName, target)) {
-                                val staticArtifactName = "lib$cacheStem-cache.a"
-                                val srcStatic = File(cachedFacade, staticArtifactName)
-                                if (!srcStatic.isFile) {
-                                    throw GradleException(
-                                        "Expected cached static platform archive ${srcStatic.absolutePath} is missing"
-                                    )
+                        val cachedSharedLib = File(persistentGroupDir, "lib/${plan.sharedLibraryFileName}")
+                        if (!cachedSharedLib.isFile) {
+                            throw GradleException(
+                                "Expected cached shared library ${cachedSharedLib.absolutePath} is missing"
+                            )
+                        }
+                        val targetSharedLib = File(sharedOutDir, plan.sharedLibraryFileName)
+                        val groupLibsDir = File(persistentGroupDir, "lib")
+                        groupLibsDir.listFiles()
+                            ?.filter { it.isFile && isManagedLibraryForPlan(it.name, plan) }
+                            ?.sortedBy { it.name }
+                            ?.forEach { srcLib ->
+                                val dstLib = File(sharedOutDir, srcLib.name)
+                                if (dstLib.exists()) {
+                                    dstLib.delete()
                                 }
-                                KNodeNativeLinkerSupport.linkOrCopyArtifact(
-                                    srcStatic,
-                                    File(taskFacadeBin, staticArtifactName)
-                                )
-                            } else {
-                                val artifactName = KNodeNativeSharedLibraryCatalog.cacheArtifactFileName(
-                                    info.uniqueName,
-                                    target
-                                )
-                                val artifactFile = File(taskFacadeBin, artifactName)
-                                KNodeNativeLinkerSupport.linkOrCopyArtifact(targetSharedLib, artifactFile)
+                                srcLib.copyTo(dstLib, overwrite = true)
+                                if (!isWin) {
+                                    dstLib.setExecutable(true, false)
+                                }
+                                if (isMac) {
+                                    KNodeNativeLinkerSupport.signMacBinary(dstLib, identifier = plan.stem)
+                                }
                             }
-                            facadeEntries.add(info.klibFile to taskFacade)
+
+                        // Populate task facades and cached-libraries manifest ONLY for directly-linked groups.
+                        // Lazy modules remain excluded from cached-libraries.txt so the consumer does not
+                        // import-link them statically, while still being staged beside the binary.
+                        if (plan.linkDirectlyIntoConsumer) {
+                            if (isWin) {
+                                val primaryImplibName = "${plan.stem}.dll.a"
+                                File(persistentGroupDir, "implib")
+                                    .listFiles()
+                                    ?.filter {
+                                        it.isFile &&
+                                            it.name.lowercase(Locale.ROOT).endsWith(".dll.a") &&
+                                            !it.name.equals(primaryImplibName, ignoreCase = true)
+                                    }
+                                    ?.sortedBy { it.name }
+                                    ?.forEach { extraLinkLibs.add(it) }
+                            }
+                            for (info in groupInfos) {
+                                val cacheStem = KNodeNativeSharedLibraryCatalog.cacheStem(info.uniqueName)
+                                val facadeName = "$cacheStem-cache"
+                                val cachedFacade = File(
+                                    persistentGroupDir,
+                                    "facades/${KNodeNativeLinkerSupport.sanitizeFacadeDirName(info.uniqueName)}"
+                                )
+                                val taskFacade = File(facadeOutDir, facadeName)
+                                val taskFacadeBin = File(taskFacade, "bin")
+                                taskFacadeBin.mkdirs()
+                                KNodeNativeLinkerSupport.copyFacadeSupportToCacheDir(cachedFacade, taskFacade)
+
+                                if (KNodeNativeLinkerSupport.isStaticPlatformCacheKlib(info.uniqueName, target)) {
+                                    val staticArtifactName = "lib$cacheStem-cache.a"
+                                    val srcStatic = File(cachedFacade, staticArtifactName)
+                                    if (!srcStatic.isFile) {
+                                        throw GradleException(
+                                            "Expected cached static platform archive ${srcStatic.absolutePath} is missing"
+                                        )
+                                    }
+                                    KNodeNativeLinkerSupport.linkOrCopyArtifact(
+                                        srcStatic,
+                                        File(taskFacadeBin, staticArtifactName)
+                                    )
+                                } else {
+                                    val artifactName = KNodeNativeSharedLibraryCatalog.cacheArtifactFileName(
+                                        info.uniqueName,
+                                        target
+                                    )
+                                    val artifactFile = File(taskFacadeBin, artifactName)
+                                    KNodeNativeLinkerSupport.linkOrCopyArtifact(targetSharedLib, artifactFile)
+                                }
+                                facadeEntries.add(info.klibFile to taskFacade)
+                            }
                         }
                     }
                 }
@@ -1094,7 +1096,9 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                 val ep = existing.toPath()
                 if ((Files.isSymbolicLink(ep) || Files.isRegularFile(ep, LinkOption.NOFOLLOW_LINKS)) &&
                     (existing.name.lowercase(Locale.ROOT).endsWith(".dll.a") ||
-                        (isManagedSharedLibraryFileName(existing.name) && !isActiveSharedLibFile(existing.name)))
+                        ((isManagedSharedLibraryFileName(existing.name) ||
+                            plans.any { isManagedLibraryForPlan(existing.name, it) }) &&
+                            !isActiveSharedLibFile(existing.name)))
                 ) {
                     KNodeSymlinkPreservingCopy.deletePathNoFollow(ep)
                 }
@@ -1120,6 +1124,25 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
                     }
                 }
         }
+    }
+
+    protected open fun isManagedLibraryForPlan(
+        fileName: String,
+        plan: KNodeSharedLibraryPlan
+    ): Boolean {
+        if (isManagedSharedLibraryFileName(fileName)) return true
+        val lower = fileName.lowercase(Locale.ROOT)
+        val exactLower = plan.sharedLibraryFileName.lowercase(Locale.ROOT)
+        if (lower == exactLower || lower == "lib$exactLower") return true
+        val stemLower = plan.stem.lowercase(Locale.ROOT)
+        val isPartPrefix = lower.startsWith("$stemLower-p") || lower.startsWith("lib$stemLower-p")
+        if (isPartPrefix && (lower.endsWith(".dll") || lower.endsWith(".so") || lower.endsWith(".dylib"))) {
+            val partSuffix = lower.substringAfterLast("-p").substringBefore('.')
+            if (partSuffix.isNotEmpty() && partSuffix.all { it.isDigit() }) {
+                return true
+            }
+        }
+        return false
     }
 
     protected open fun resolveKonanHomeDirectory(): File {
@@ -1149,6 +1172,7 @@ abstract class KNodeBuildNativeSharedLibsTask : DefaultTask() {
     companion object {
         private const val CACHE_SCHEMA_VERSION = "v2"
         const val EXTRA_LINK_LIB_MARKER = "@EXTRA_LINK_LIB"
+        private val IN_PROCESS_CACHE_LOCK = Any()
         private val MANAGED_SHARED_LIB_REGEX = Regex(
             "^(lib)?(klib|knode)([.-][^.]*)?\\.(dylib|so|dll)$",
             RegexOption.IGNORE_CASE

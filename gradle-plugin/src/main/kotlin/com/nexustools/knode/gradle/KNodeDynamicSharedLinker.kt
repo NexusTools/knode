@@ -72,7 +72,6 @@ open class KNodeDynamicSharedLinker {
             val libExt = if (isMac) ".dylib" else ".so"
             for (file in files) {
                 val name = file.name
-                if (!KNodeBuildNativeSharedLibsTask.isManagedSharedLibraryFileName(name)) continue
                 if (name.startsWith("lib") && name.endsWith(libExt)) {
                     val stem = name.removePrefix("lib").removeSuffix(libExt)
                     if (stem.isNotEmpty()) {
@@ -97,7 +96,8 @@ open class KNodeDynamicSharedLinker {
         manifestFile: File,
         overrideOutputFile: File? = null,
         extraRpaths: List<String> = defaultRpathsForTarget(targetName),
-        extraWindowsSystemLibs: List<String> = emptyList()
+        extraWindowsSystemLibs: List<String> = emptyList(),
+        installName: String? = null
     ): List<String> {
         val normTarget = KNodeNativeSharedLibraryCatalog.toKonanTargetName(targetName)
         val filteredArgs = mutableListOf<String>()
@@ -176,6 +176,10 @@ open class KNodeDynamicSharedLinker {
         } else if (KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(normTarget) ||
             KNodeNativeSharedLibraryCatalog.isLinuxKonanTarget(normTarget)
         ) {
+            if (KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(normTarget) && !installName.isNullOrBlank()) {
+                filteredArgs.add("-linker-options")
+                filteredArgs.add("-install_name ${installName.trim()}")
+            }
             for (rpath in extraRpaths.distinct()) {
                 val clean = rpath.trim()
                 if (clean.isNotEmpty()) {
@@ -212,6 +216,14 @@ open class KNodeDynamicSharedLinker {
     ) {
         val baseArgs = buildBaseCompilerArgs(linkTask)
         val externalArgs = readExternalDependencyBuildArgs(linkTask)
+        val isMac = KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(targetName)
+        val isWin = KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName)
+        val effectiveOutFile = overrideOutputFile ?: outFile
+        val installName = if (isMac && linkTask.binary.outputKind.name == "DYNAMIC") {
+            "@rpath/${effectiveOutFile.name}"
+        } else {
+            null
+        }
         val filteredArgs = buildDynamicLinkArgs(
             baseArgs = baseArgs,
             externalArgs = externalArgs,
@@ -221,7 +233,8 @@ open class KNodeDynamicSharedLinker {
             manifestFile = manifestFile,
             overrideOutputFile = overrideOutputFile,
             extraRpaths = extraRpaths,
-            extraWindowsSystemLibs = extraWindowsSystemLibs
+            extraWindowsSystemLibs = extraWindowsSystemLibs,
+            installName = installName
         )
 
         outFile.parentFile?.mkdirs()
@@ -239,9 +252,6 @@ open class KNodeDynamicSharedLinker {
             konanDataDir = konanDataDir,
             args = filteredArgs
         )
-
-        val isMac = KNodeNativeSharedLibraryCatalog.isMacOsKonanTarget(targetName)
-        val isWin = KNodeNativeSharedLibraryCatalog.isWindowsKonanTarget(targetName)
 
         if (stageSharedLibraries) {
             val activeNames = sharedLibsDir.listFiles()

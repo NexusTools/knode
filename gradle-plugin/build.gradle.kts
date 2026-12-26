@@ -26,6 +26,7 @@ kotlin.target.compilations.maybeCreate("jest")
 dependencies {
     implementation(libs.kotlin.gradle.plugin)
     api("com.nexustools.knode.jest:knode-jest-gradle-plugin:0.1.0-SNAPSHOT")
+    api("com.nexustools.knode.npm:knode-npm-gradle-plugin:0.1.0-SNAPSHOT")
     implementation(gradleApi())
     "jestImplementation"(project(":jest:core"))
     "jestImplementation"(gradleTestKit())

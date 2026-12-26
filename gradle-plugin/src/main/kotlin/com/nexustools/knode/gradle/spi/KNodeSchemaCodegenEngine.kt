@@ -540,7 +540,8 @@ object KNodeSchemaCodegenEngine {
                 val isSchemaPkg = fqn.startsWith(SCHEMA_PACKAGE_PREFIX) ||
                     extraSchemaPackagePrefixes.any { fqn.startsWith(it) }
                 val isColorImport = colorTypeAdapter != null && fqn == colorTypeAdapter.qualifiedName
-                if (!isSchemaPkg && !isColorImport && simple != descriptorName) {
+                val isAlreadyEmitted = fqn == "com.nexustools.knode.codecs.BinaryValue"
+                if (!isSchemaPkg && !isColorImport && !isAlreadyEmitted && simple != descriptorName) {
                     appendLine("import $fqn")
                 }
             }

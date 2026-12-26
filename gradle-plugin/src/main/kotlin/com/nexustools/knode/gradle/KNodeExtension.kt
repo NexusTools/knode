@@ -3,6 +3,7 @@ package com.nexustools.knode.gradle
 import com.nexustools.knode.gradle.nativebuild.KNodeCInteropConfig
 import com.nexustools.knode.gradle.nativebuild.KNodeJniConfig
 import com.nexustools.knode.gradle.nativebuild.KNodeNativeLibraryLinkConfig
+import com.nexustools.knode.npm.gradle.KNodeNpmPackageConfig
 import org.gradle.api.Action
 
 /**
@@ -25,12 +26,14 @@ open class KNodeExtension {
     open val sourceSets: KNodeSourceSetsConfig = createSourceSetsConfig()
     open val testing: KNodeTestingConfig = createTestingConfig()
     open val jni: KNodeJniConfig = KNodeJniConfig()
+    open val npmPackage: KNodeNpmPackageConfig = createNpmPackageConfig()
 
     open val cinterops: MutableList<KNodeCInteropConfig> = mutableListOf()
     open val nativeLibraries: MutableList<KNodeNativeLibraryLinkConfig> = mutableListOf()
 
     protected val configuredHooks = mutableListOf<Action<KNodeExtension>>()
     internal var onConfiguredCallback: (() -> Unit)? = null
+    internal var npmPackageConfigured: Boolean = false
 
     open fun app(action: Action<KNodeAppConfig>) {
         action.execute(app)
@@ -62,6 +65,12 @@ open class KNodeExtension {
 
     open fun jni(action: Action<KNodeJniConfig>) {
         action.execute(jni)
+    }
+
+    open fun npmPackage(action: Action<KNodeNpmPackageConfig>) {
+        npmPackageConfigured = true
+        action.execute(npmPackage)
+        onConfiguredCallback?.invoke()
     }
 
     open fun cinterop(action: Action<KNodeCInteropConfig>) {
@@ -112,6 +121,7 @@ open class KNodeExtension {
     protected open fun createExtensionsConfig(): KNodeExtensionsConfig = KNodeExtensionsConfig()
     protected open fun createSourceSetsConfig(): KNodeSourceSetsConfig = KNodeSourceSetsConfig()
     protected open fun createTestingConfig(): KNodeTestingConfig = KNodeTestingConfig()
+    protected open fun createNpmPackageConfig(): KNodeNpmPackageConfig = KNodeNpmPackageConfig()
 
     companion object {
         const val EXTENSION_NAME = "knode"

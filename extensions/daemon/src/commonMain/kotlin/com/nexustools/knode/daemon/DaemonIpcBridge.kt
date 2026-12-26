@@ -163,7 +163,17 @@ class DaemonIpcBridge(
             val minLevel = DaemonLogLevel.fromLabel(req.payload["minimumLevel"]?.asString())
             val limit = (req.payload["limit"]?.asInt(500) ?: 500).coerceAtLeast(1)
             val query = req.payload["query"]?.asString().orEmpty()
+            val afterSequence = req.payload["afterSequence"]?.asLong(0L) ?: 0L
+            val scopeQuery = req.payload["scopeQuery"]?.asString()?.trim().orEmpty()
             val entries = service.logs(minimumLevel = minLevel, searchQuery = query, limit = limit)
+                .filter { entry ->
+                    entry.sequence > afterSequence &&
+                        (scopeQuery.isEmpty() ||
+                            entry.source.contains(scopeQuery, ignoreCase = true) ||
+                            entry.scopes.any { it.contains(scopeQuery, ignoreCase = true) } ||
+                            entry.rawScopes.any { it.contains(scopeQuery, ignoreCase = true) })
+                }
+                .takeLast(limit)
             val bv = BinaryValue.ofArray(entries.map { encodeLogEntry(it) })
             DaemonIpcResponse.ok(req.id, bv)
         }
@@ -268,13 +278,17 @@ class DaemonIpcBridge(
         minimumLevel: DaemonLogLevel = DaemonLogLevel.TRACE,
         limit: Int = 500,
         searchQuery: String = "",
-        timeoutMs: Long = 5_000L
+        timeoutMs: Long = 5_000L,
+        afterSequence: Long = 0L,
+        scopeQuery: String = ""
     ): List<DaemonLogEntry> {
         val payload = BinaryValue.ofObject(
             linkedMapOf(
                 "minimumLevel" to BinaryValue.ofString(minimumLevel.name),
                 "limit" to BinaryValue.ofInt(limit),
-                "query" to BinaryValue.ofString(searchQuery)
+                "query" to BinaryValue.ofString(searchQuery),
+                "afterSequence" to BinaryValue.ofLong(afterSequence),
+                "scopeQuery" to BinaryValue.ofString(scopeQuery)
             )
         )
         val resp = requestRaw(DaemonIpcOp.GET_LOGS, payload, emptyMap(), timeoutMs)
@@ -461,18 +475,28 @@ class DaemonIpcBridge(
                 "timestampMs" to BinaryValue.ofLong(entry.timestampMs),
                 "level" to BinaryValue.ofString(entry.level.name),
                 "source" to BinaryValue.ofString(entry.source),
-                "message" to BinaryValue.ofString(entry.message)
+                "message" to BinaryValue.ofString(entry.message),
+                "scopes" to BinaryValue.ofArray(entry.scopes.map { BinaryValue.ofString(it) }),
+                "rawScopes" to BinaryValue.ofArray(entry.rawScopes.map { BinaryValue.ofString(it) }),
+                "loggerLevel" to BinaryValue.ofString(entry.loggerLevel)
             )
         )
 
         fun decodeLogEntry(value: BinaryValue): DaemonLogEntry? {
             if (!value.isObject && !value.isMap) return null
+            val level = DaemonLogLevel.fromLabel(value["level"]?.asString())
+            val scopes = value["scopes"]?.arrayElements?.mapNotNull { it.asString() } ?: emptyList()
+            val rawScopes = value["rawScopes"]?.arrayElements?.mapNotNull { it.asString() } ?: emptyList()
+            val loggerLevel = value["loggerLevel"]?.asString()?.takeIf { it.isNotBlank() } ?: level.name
             return DaemonLogEntry(
                 sequence = value["sequence"]?.asLong(0L) ?: 0L,
                 timestampMs = value["timestampMs"]?.asLong(0L) ?: 0L,
-                level = DaemonLogLevel.fromLabel(value["level"]?.asString()),
+                level = level,
                 source = value["source"]?.asString("stdout") ?: "stdout",
-                message = value["message"]?.asString().orEmpty()
+                message = value["message"]?.asString().orEmpty(),
+                scopes = scopes,
+                rawScopes = rawScopes,
+                loggerLevel = loggerLevel
             )
         }
     }

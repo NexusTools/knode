@@ -9,7 +9,7 @@ import com.nexustools.knode.runtime.KNodeBuiltinModule
 import com.nexustools.knode.runtime.KNodeModuleId
 
 /**
- * Built-in `node:zlib` module contract for gzip, deflate, raw deflate, and brotli compression.
+ * Built-in `node:zlib` module contract for gzip, deflate, raw deflate, brotli, and zstd compression.
  */
 interface KNodeZlibModule : KNodeBuiltinModule {
     override val moduleId: KNodeModuleId
@@ -38,6 +38,11 @@ interface KNodeZlibModule : KNodeBuiltinModule {
     fun brotliDecompress(buffer: KNodeBuffer, options: KNodeZlibOptions = KNodeZlibOptions()): KNodePromise<KNodeBuffer>
     fun brotliDecompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions = KNodeZlibOptions()): KNodeBuffer
 
+    fun zstdCompress(buffer: KNodeBuffer, options: KNodeZlibOptions = KNodeZlibOptions()): KNodePromise<KNodeBuffer>
+    fun zstdCompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions = KNodeZlibOptions()): KNodeBuffer
+    fun zstdDecompress(buffer: KNodeBuffer, options: KNodeZlibOptions = KNodeZlibOptions()): KNodePromise<KNodeBuffer>
+    fun zstdDecompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions = KNodeZlibOptions()): KNodeBuffer
+
     fun createGzip(options: KNodeZlibOptions = KNodeZlibOptions()): KNodeTransform
     fun createGunzip(options: KNodeZlibOptions = KNodeZlibOptions()): KNodeTransform
     fun createDeflate(options: KNodeZlibOptions = KNodeZlibOptions()): KNodeTransform
@@ -46,4 +51,7 @@ interface KNodeZlibModule : KNodeBuiltinModule {
     fun createInflateRaw(options: KNodeZlibOptions = KNodeZlibOptions()): KNodeTransform
     fun createBrotliCompress(options: KNodeZlibOptions = KNodeZlibOptions()): KNodeTransform
     fun createBrotliDecompress(options: KNodeZlibOptions = KNodeZlibOptions()): KNodeTransform
+    fun createZstdCompress(options: KNodeZlibOptions = KNodeZlibOptions()): KNodeTransform
+    fun createZstdDecompress(options: KNodeZlibOptions = KNodeZlibOptions()): KNodeTransform
 }
+

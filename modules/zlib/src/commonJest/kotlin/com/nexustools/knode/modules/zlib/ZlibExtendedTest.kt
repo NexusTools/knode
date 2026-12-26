@@ -453,7 +453,15 @@ val zlibExtendedSuite = jestSuite("ZlibExtended") {
             } catch (_: KNodeUnsupportedCapabilityException) {
                 false
             }
-            if (brotliSupported) {
+            val brotliDecompressSupported = try {
+                KNodeZlib.brotliDecompressSync(badBytes)
+                true
+            } catch (_: KNodeUnsupportedCapabilityException) {
+                false
+            } catch (_: KNodeSystemException) {
+                true
+            }
+            if (brotliDecompressSupported) {
                 expect { KNodeZlib.brotliDecompressSync(badBytes) }.toThrow(KNodeSystemException::class)
             } else {
                 expect { KNodeZlib.brotliDecompressSync(badBytes) }.toThrow(KNodeUnsupportedCapabilityException::class)

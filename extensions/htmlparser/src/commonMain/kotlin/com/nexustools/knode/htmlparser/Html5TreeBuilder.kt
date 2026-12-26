@@ -1838,7 +1838,7 @@ internal class Html5TreeBuilder(
         val P_CLOSING_BLOCKS: Set<String> = hashSetOf(
             "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir",
             "div", "dl", "fieldset", "figcaption", "figure", "footer", "header", "hgroup",
-            "listing", "main", "menu", "nav", "ol", "pre", "search", "section", "summary", "ul"
+            "listing", "main", "menu", "nav", "ol", "p", "pre", "search", "section", "summary", "ul"
         )
         val CAPTION_TERMINATORS: Set<String> = hashSetOf(
             "caption", "col", "colgroup", "tbody", "td", "tfoot", "th", "thead", "tr"

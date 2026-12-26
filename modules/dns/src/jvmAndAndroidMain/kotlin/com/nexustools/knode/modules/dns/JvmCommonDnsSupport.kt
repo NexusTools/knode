@@ -45,6 +45,49 @@ internal object JvmCommonDnsSupport {
         }
     }
 
+    fun defaultServersFromJvm(): List<String> {
+        val resolv = File("/etc/resolv.conf")
+        if (resolv.canRead()) {
+            val parsed = DnsServerParser.parseResolvConfText(resolv.readText())
+            if (parsed.isNotEmpty()) return parsed
+        }
+        return queryJndiDnsServers()
+    }
+
+    private fun queryJndiDnsServers(): List<String> {
+        val ctxClass = try {
+            Class.forName("javax.naming.directory.InitialDirContext")
+        } catch (_: ClassNotFoundException) {
+            return emptyList()
+        } catch (_: LinkageError) {
+            return emptyList()
+        }
+        val env = java.util.Hashtable<String, String>()
+        env["java.naming.factory.initial"] = "com.sun.jndi.dns.DnsContextFactory"
+        env["java.naming.provider.url"] = "dns:"
+        val ctor = ctxClass.getConstructor(java.util.Hashtable::class.java)
+        val ctx = try {
+            ctor.newInstance(env)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        try {
+            val getEnv = ctxClass.getMethod("getEnvironment")
+            val resultEnv = getEnv.invoke(ctx) as? java.util.Hashtable<*, *> ?: return emptyList()
+            val rawUrl = resultEnv["java.naming.provider.url"] as? String ?: return emptyList()
+            return rawUrl
+                .split(Regex("\\s+"))
+                .map { token -> token.removePrefix("dns://").trimEnd('/') }
+                .filter { it.isNotBlank() }
+        } finally {
+            try {
+                ctxClass.getMethod("close").invoke(ctx)
+            } catch (_: Exception) {
+                // ignore close errors on reflection fallback
+            }
+        }
+    }
+
     fun lookup(hostname: String, options: KNodeDnsLookupOptions): List<KNodeDnsLookupAddress> {
         val raw = try {
             InetAddress.getAllByName(hostname)

@@ -85,7 +85,7 @@ actual object KNodeFetch : KNodeFetchModule {
         for ((k, v) in headers) reqHeaders[k] = v
         val lowerKeys = reqHeaders.keys.map { it.lowercase() }.toSet()
         if ("accept-encoding" !in lowerKeys) {
-            reqHeaders["Accept-Encoding"] = if (brotliSupported) "gzip, deflate, br" else "gzip, deflate"
+            reqHeaders["Accept-Encoding"] = if (brotliSupported) "gzip, deflate, br, zstd" else "gzip, deflate, zstd"
         }
         if ("accept" !in lowerKeys) {
             reqHeaders["Accept"] = "*/*"
@@ -217,6 +217,7 @@ actual object KNodeFetch : KNodeFetchModule {
             "gzip", "x-gzip" -> KNodeZlib.createGunzip()
             "deflate" -> KNodeZlib.createInflate()
             "br" -> KNodeZlib.createBrotliDecompress()
+            "zstd" -> KNodeZlib.createZstdDecompress()
             else -> null
         } ?: return incoming
         incoming.pipe(transform, endDestination = true).catchError { err ->

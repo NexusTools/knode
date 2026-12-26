@@ -214,7 +214,7 @@ internal actual object PlatformChildProcess {
         )
     }
 
-    private fun closePair(fds: kotlinx.cinterop.CPointer<IntVar>) {
+    private fun closePair(fds: CPointer<IntVar>) {
         close(fds[0])
         close(fds[1])
     }

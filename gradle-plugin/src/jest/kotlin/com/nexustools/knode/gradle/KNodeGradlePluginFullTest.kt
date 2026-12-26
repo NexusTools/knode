@@ -1,6 +1,10 @@
 package com.nexustools.knode.gradle
 
 import com.nexustools.knode.gradle.settings.KNodeSettingsPlugin
+import com.nexustools.knode.gradle.spi.KNodeExtensionBuildContext
+import com.nexustools.knode.gradle.spi.KNodeExtensionContributor
+import com.nexustools.knode.gradle.spi.KNodeExtensionContributorRegistry
+import com.nexustools.knode.gradle.spi.KNodeNodeJsExtensionContribution
 import com.nexustools.knode.jest.dsl.JestSuite
 import com.nexustools.knode.jest.dsl.jestSuite
 import com.nexustools.knode.jest.gradle.KJestExtension
@@ -315,6 +319,60 @@ val kNodeGradlePluginFullSuite = jestSuite("KNodeGradlePluginFull") {
                 expect(buildKts.readText()).toContain("implementation(project(\":app\"))")
                 expect(manifest.readText()).toContain("android:label=\"CompanionDemo\"")
             } finally {
+                tmpDir.deleteRecursively()
+            }
+        }
+    }
+
+    describe("KNodeExtension.npmPackage and NodeJS SPI contributions") {
+        it("configures npmPackage DSL and delegates to KNodeNpmPackageConfigurator with SPI contributions") {
+            val tmpDir = Files.createTempDirectory("knode-gp-npm-").toFile()
+            val customContribId = "test-nodejs-npm-contrib"
+            try {
+                val testContributor = object : KNodeExtensionContributor {
+                    override val id: String = customContribId
+                    override val triggerModulePaths: Set<String> = setOf(":extensions:opc")
+                    override fun contributeNodeJs(context: KNodeExtensionBuildContext): KNodeNodeJsExtensionContribution =
+                        KNodeNodeJsExtensionContribution(
+                            npmDependencies = mapOf("@nexustools/binarycodecs" to "0.1.0"),
+                            bootstrapPreloadModules = listOf("zlib", "com.example.preloadOpc()")
+                        )
+                }
+                KNodeExtensionContributorRegistry.register(testContributor)
+
+                val project = ProjectBuilder.builder().withName("opcPkg").withProjectDir(tmpDir).build()
+                project.plugins.apply("org.jetbrains.kotlin.multiplatform")
+                project.plugins.apply(KNodeGradlePlugin::class.java)
+
+                val ext = project.extensions.getByType(KNodeExtension::class.java)
+                ext.apply {
+                    backends {
+                        nodejs()
+                    }
+                    extensions {
+                        opc()
+                    }
+                    npmPackage {
+                        packageName = "@nexustools/opc"
+                        packageVersion = "0.1.0"
+                        moduleFormat = ESM
+                    }
+                }
+
+                (project as ProjectInternal).evaluate()
+
+                expect(ext.npmPackage.packageName).toBe("@nexustools/opc")
+                expect(ext.npmPackage.dependencies["@nexustools/binarycodecs"]).toBe("0.1.0")
+                expect(ext.npmPackage.requiredNodeBuiltins).toContain("zlib")
+                expect(ext.npmPackage.bootstrapPreloadCalls).toContain("com.example.preloadOpc()")
+                expect(project.tasks.findByName("generateKNodeNpmBootstrap")).toBeNotNull()
+                expect(project.tasks.findByName("generateNpmDtsEntry")).toBeNotNull()
+                expect(project.tasks.findByName("packageNpmModule")).toBeNotNull()
+                expect(project.tasks.findByName("verifyNpmPackage")).toBeNotNull()
+                expect(project.tasks.findByName("packNpmModule")).toBeNotNull()
+                expect(project.tasks.findByName("publishNpmModule")).toBeNotNull()
+            } finally {
+                KNodeExtensionContributorRegistry.unregister(customContribId)
                 tmpDir.deleteRecursively()
             }
         }

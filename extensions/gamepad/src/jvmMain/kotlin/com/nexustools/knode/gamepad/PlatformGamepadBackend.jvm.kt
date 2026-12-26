@@ -50,12 +50,23 @@ actual object PlatformGamepadBackend {
 
     private val linuxSlots = ConcurrentHashMap<Int, LinuxJsJvmSlot>()
     private val isLinuxOs: Boolean = System.getProperty("os.name").orEmpty().lowercase().contains("linux")
+    private val isWindowsOs: Boolean = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+    private val isMacOs: Boolean = System.getProperty("os.name").orEmpty().lowercase().let { "mac" in it || "darwin" in it }
     private val linuxPosix: LinuxPosixBridge? by lazy {
         if (isLinuxOs) initLinuxPosixBridgeOrNull() else null
     }
+    private val windowsXInputSource: JvmWindowsXInputPollSource? by lazy {
+        if (isWindowsOs) JvmWindowsXInputPollSource().takeIf { it.isAvailable } else null
+    }
+    private val macosGcControllerSource: JvmMacosGcControllerPollSource? by lazy {
+        if (isMacOs) JvmMacosGcControllerPollSource().takeIf { it.isAvailable } else null
+    }
 
     actual val isHardwarePollingSupported: Boolean
-        get() = (isLinuxOs && linuxPosix != null) || JvmGamepadPollSource.registeredSources().isNotEmpty()
+        get() = (isLinuxOs && linuxPosix != null) ||
+            windowsXInputSource != null ||
+            macosGcControllerSource != null ||
+            JvmGamepadPollSource.registeredSources().isNotEmpty()
 
     actual fun pollControllers(
         maxPlayers: Int,
@@ -71,6 +82,8 @@ actual object PlatformGamepadBackend {
         if (isLinuxOs && posix != null) {
             pollLinuxJsNodes(posix, maxPlayers, previousSnapshots, result)
         }
+        windowsXInputSource?.pollControllers(maxPlayers, previousSnapshots, result)
+        macosGcControllerSource?.pollControllers(maxPlayers, previousSnapshots, result)
         for (source in JvmGamepadPollSource.registeredSources()) {
             source.pollControllers(maxPlayers, previousSnapshots, result)
         }
@@ -79,6 +92,10 @@ actual object PlatformGamepadBackend {
 
     actual fun setRumble(playerIndex: Int, request: GamepadRumbleRequest): Boolean {
         val clamped = request.clamped()
+        val xinput = windowsXInputSource
+        if (xinput != null && xinput.setRumble(playerIndex, clamped)) {
+            return true
+        }
         if (isLinuxOs) {
             val hidSlot = linuxSlots[playerIndex]
             if (hidSlot?.vendorId == GamepadLayoutMapper.VENDOR_SONY) {

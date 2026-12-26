@@ -28,6 +28,22 @@ internal actual object PlatformZlib {
     actual fun brotliDecompressSync(input: ByteArray, options: KNodeZlibOptions): ByteArray =
         NativeBrotliHook.decompress(input, options)
 
+    actual fun zstdCompressSync(input: ByteArray, options: KNodeZlibOptions): ByteArray =
+        KNodeZlibCodec.zstdCompress(
+            input = input,
+            level = options.level,
+            dictionary = options.dictionary?.toByteArray(),
+            params = options.params
+        )
+
+    actual fun zstdDecompressSync(input: ByteArray, options: KNodeZlibOptions): ByteArray =
+        KNodeZlibCodec.zstdDecompress(
+            input = input,
+            dictionary = options.dictionary?.toByteArray(),
+            params = options.params,
+            maxOutputLength = options.maxOutputLength
+        )
+
     actual fun createStreamSession(kind: ZlibStreamKind, options: KNodeZlibOptions): ZlibStreamSession =
         when (kind) {
             ZlibStreamKind.BROTLI_COMPRESS -> NativeBrotliHook.createCompressSession(options)
@@ -37,7 +53,9 @@ internal actual object PlatformZlib {
             ZlibStreamKind.DEFLATE,
             ZlibStreamKind.INFLATE,
             ZlibStreamKind.DEFLATE_RAW,
-            ZlibStreamKind.INFLATE_RAW -> NativeBufferedZlibSession(kind, options)
+            ZlibStreamKind.INFLATE_RAW,
+            ZlibStreamKind.ZSTD_COMPRESS,
+            ZlibStreamKind.ZSTD_DECOMPRESS -> NativeBufferedZlibSession(kind, options)
         }
 
     private class NativeBufferedZlibSession(
@@ -45,6 +63,7 @@ internal actual object PlatformZlib {
         private val options: KNodeZlibOptions
     ) : ZlibStreamSession {
         private val chunks = mutableListOf<ByteArray>()
+        private var emittedAny = false
         private var closed = false
 
         override fun processChunk(chunk: ByteArray, finish: Boolean): ByteArray {
@@ -52,17 +71,23 @@ internal actual object PlatformZlib {
             if (chunk.isNotEmpty()) {
                 chunks.add(chunk)
             }
+            if (kind == ZlibStreamKind.ZSTD_COMPRESS) {
+                if (!finish && chunks.isEmpty()) {
+                    return ByteArray(0)
+                }
+                if (!finish || chunks.isNotEmpty() || !emittedAny) {
+                    val merged = mergeChunks()
+                    emittedAny = true
+                    if (finish) closed = true
+                    return zstdCompressSync(merged, options)
+                }
+                closed = true
+                return ByteArray(0)
+            }
             if (!finish) {
                 return ByteArray(0)
             }
-            val total = chunks.sumOf { it.size }
-            val merged = ByteArray(total)
-            var off = 0
-            for (c in chunks) {
-                c.copyInto(merged, off)
-                off += c.size
-            }
-            chunks.clear()
+            val merged = mergeChunks()
             closed = true
             return when (kind) {
                 ZlibStreamKind.GZIP -> gzipSync(merged, options)
@@ -71,9 +96,23 @@ internal actual object PlatformZlib {
                 ZlibStreamKind.INFLATE -> inflateSync(merged, options)
                 ZlibStreamKind.DEFLATE_RAW -> deflateRawSync(merged, options)
                 ZlibStreamKind.INFLATE_RAW -> inflateRawSync(merged, options)
+                ZlibStreamKind.ZSTD_DECOMPRESS -> if (merged.isEmpty()) ByteArray(0) else zstdDecompressSync(merged, options)
+                ZlibStreamKind.ZSTD_COMPRESS,
                 ZlibStreamKind.BROTLI_COMPRESS,
                 ZlibStreamKind.BROTLI_DECOMPRESS -> ByteArray(0)
             }
+        }
+
+        private fun mergeChunks(): ByteArray {
+            val total = chunks.sumOf { it.size }
+            val merged = ByteArray(total)
+            var off = 0
+            for (c in chunks) {
+                c.copyInto(merged, off)
+                off += c.size
+            }
+            chunks.clear()
+            return merged
         }
 
         override fun close() {

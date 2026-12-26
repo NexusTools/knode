@@ -13,8 +13,15 @@ val jvmGamepadBridgeSuite: JestSuiteNode = jestSuite("JvmGamepadBridgeTest") {
     }
 
     it("jvmGamepadBridgeSubmitsSnapshotsRawReportsAndIntegratesWithGamepadManager", timeoutMs = 15_000L) {
-        val isLinux = System.getProperty("os.name").orEmpty().lowercase().contains("linux")
-        if (!isLinux) {
+        val osName = System.getProperty("os.name").orEmpty().lowercase()
+        val isLinux = osName.contains("linux")
+        val isWindows = osName.contains("win")
+        val isMac = osName.contains("mac") || osName.contains("darwin")
+        if (isLinux || isWindows || isMac) {
+            expect(PlatformGamepadBackend.isHardwarePollingSupported).toBe(true)
+        }
+        JvmGamepadPollSource.clearAll()
+        if (!isLinux && !isWindows && !isMac) {
             expect(PlatformGamepadBackend.isHardwarePollingSupported).toBe(false)
         }
 

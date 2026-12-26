@@ -35,6 +35,10 @@ actual object KNodeZlib : KNodeZlibModule {
     override fun brotliCompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodeBuffer = target().brotliCompressSync(buffer, options)
     override fun brotliDecompress(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodePromise<KNodeBuffer> = target().brotliDecompress(buffer, options)
     override fun brotliDecompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodeBuffer = target().brotliDecompressSync(buffer, options)
+    override fun zstdCompress(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodePromise<KNodeBuffer> = target().zstdCompress(buffer, options)
+    override fun zstdCompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodeBuffer = target().zstdCompressSync(buffer, options)
+    override fun zstdDecompress(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodePromise<KNodeBuffer> = target().zstdDecompress(buffer, options)
+    override fun zstdDecompressSync(buffer: KNodeBuffer, options: KNodeZlibOptions): KNodeBuffer = target().zstdDecompressSync(buffer, options)
     override fun createGzip(options: KNodeZlibOptions): KNodeTransform = target().createGzip(options)
     override fun createGunzip(options: KNodeZlibOptions): KNodeTransform = target().createGunzip(options)
     override fun createDeflate(options: KNodeZlibOptions): KNodeTransform = target().createDeflate(options)
@@ -43,4 +47,6 @@ actual object KNodeZlib : KNodeZlibModule {
     override fun createInflateRaw(options: KNodeZlibOptions): KNodeTransform = target().createInflateRaw(options)
     override fun createBrotliCompress(options: KNodeZlibOptions): KNodeTransform = target().createBrotliCompress(options)
     override fun createBrotliDecompress(options: KNodeZlibOptions): KNodeTransform = target().createBrotliDecompress(options)
+    override fun createZstdCompress(options: KNodeZlibOptions): KNodeTransform = target().createZstdCompress(options)
+    override fun createZstdDecompress(options: KNodeZlibOptions): KNodeTransform = target().createZstdDecompress(options)
 }

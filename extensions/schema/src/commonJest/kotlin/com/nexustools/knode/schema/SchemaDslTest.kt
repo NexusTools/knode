@@ -15,6 +15,7 @@ import com.nexustools.knode.schema.SchemaGroupSpec
 import com.nexustools.knode.schema.SchemaIndexedGroupSpec
 import com.nexustools.knode.schema.SchemaOption
 import com.nexustools.knode.schema.SchemaWidgetHint
+import com.nexustools.knode.schema.SelectFieldSpec
 import com.nexustools.knode.schema.StringFieldSpec
 
 @JestSuite
@@ -61,6 +62,14 @@ val schemaDslSuite: JestSuiteNode = jestSuite("SchemaDslTest") {
                     SchemaOption("h264", "H.264"),
                     SchemaOption("vp9", "VP9")
                 ),
+                sectionId = "general"
+            )
+            selectField(
+                key = "name",
+                label = "Name",
+                editable = true,
+                staticOptions = listOf(SchemaOption("custom", "Custom")),
+                widgetHint = SchemaWidgetHint.EDITABLE_SELECT,
                 sectionId = "general"
             )
             orderedMultiSelectField(
@@ -114,6 +123,10 @@ val schemaDslSuite: JestSuiteNode = jestSuite("SchemaDslTest") {
         expect(builtSchema.sections.size).toEqual(2)
         expect(builtSchema.presets.size).toEqual(1)
         expect(builtSchema.nodesByKey["size"] is CompoundNumberFieldSpec).toBe(true)
+        val editableSelect = builtSchema.nodesByKey["name"] as SelectFieldSpec
+        expect(editableSelect.editable).toBe(true)
+        expect(editableSelect.widgetHint).toBe(SchemaWidgetHint.EDITABLE_SELECT)
+        expect((builtSchema.nodesByKey["codec"] as SelectFieldSpec).editable).toBe(false)
         expect((builtSchema.nodesByKey["outputPath"] as StringFieldSpec).fileFilters.size).toEqual(1)
         expect(builtSchema.nodesByKey["filtersMatrix"] is PolymorphicRowListFieldSpec).toBe(true)
         expect(builtSchema.nodesByKey["keyframes"] is ObjectListFieldSpec).toBe(true)

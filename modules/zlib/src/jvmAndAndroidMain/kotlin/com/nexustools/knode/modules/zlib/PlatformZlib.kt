@@ -4,6 +4,7 @@ import com.nexustools.knode.exception.KNodeSystemException
 import com.nexustools.knode.exception.KNodeUnsupportedCapabilityException
 import com.nexustools.knode.model.KNodeZlibConstants
 import com.nexustools.knode.model.KNodeZlibOptions
+import com.nexustools.knode.system.zlib.KNodeZlibCodec
 import java.io.ByteArrayOutputStream
 import java.util.zip.CRC32
 import java.util.zip.DataFormatException
@@ -41,6 +42,22 @@ internal actual object PlatformZlib {
             message = "Brotli decompression is unsupported on JVM/Android without native libbrotli"
         )
 
+    actual fun zstdCompressSync(input: ByteArray, options: KNodeZlibOptions): ByteArray =
+        KNodeZlibCodec.zstdCompress(
+            input = input,
+            level = options.level,
+            dictionary = options.dictionary?.toByteArray(),
+            params = options.params
+        )
+
+    actual fun zstdDecompressSync(input: ByteArray, options: KNodeZlibOptions): ByteArray =
+        KNodeZlibCodec.zstdDecompress(
+            input = input,
+            dictionary = options.dictionary?.toByteArray(),
+            params = options.params,
+            maxOutputLength = options.maxOutputLength
+        )
+
     actual fun createStreamSession(kind: ZlibStreamKind, options: KNodeZlibOptions): ZlibStreamSession {
         return when (kind) {
             ZlibStreamKind.GZIP -> JvmDeflaterSession(options, gzip = true, nowrap = true)
@@ -49,11 +66,55 @@ internal actual object PlatformZlib {
             ZlibStreamKind.INFLATE -> JvmInflaterSession(options, nowrap = false, syscall = "inflate")
             ZlibStreamKind.DEFLATE_RAW -> JvmDeflaterSession(options, gzip = false, nowrap = true)
             ZlibStreamKind.INFLATE_RAW -> JvmInflaterSession(options, nowrap = true, syscall = "inflateRaw")
+            ZlibStreamKind.ZSTD_COMPRESS -> JvmBufferedZstdSession(compress = true, options = options)
+            ZlibStreamKind.ZSTD_DECOMPRESS -> JvmBufferedZstdSession(compress = false, options = options)
             ZlibStreamKind.BROTLI_COMPRESS,
             ZlibStreamKind.BROTLI_DECOMPRESS -> throw KNodeUnsupportedCapabilityException(
                 capability = "brotli",
                 message = "Brotli streaming is unsupported on JVM/Android without native libbrotli"
             )
+        }
+    }
+
+    private class JvmBufferedZstdSession(
+        private val compress: Boolean,
+        private val options: KNodeZlibOptions
+    ) : ZlibStreamSession {
+        private val buffer = ByteArrayOutputStream(maxOf(64, options.chunkSize))
+        private var emittedAny = false
+        private var closed = false
+
+        override fun processChunk(chunk: ByteArray, finish: Boolean): ByteArray {
+            if (closed) return ByteArray(0)
+            if (chunk.isNotEmpty()) {
+                buffer.write(chunk)
+            }
+            if (compress) {
+                if (!finish && buffer.size() == 0) {
+                    return ByteArray(0)
+                }
+                if (!finish || buffer.size() > 0 || !emittedAny) {
+                    val data = buffer.toByteArray()
+                    buffer.reset()
+                    emittedAny = true
+                    if (finish) closed = true
+                    return zstdCompressSync(data, options)
+                }
+                closed = true
+                return ByteArray(0)
+            }
+            if (!finish) {
+                return ByteArray(0)
+            }
+            val merged = buffer.toByteArray()
+            buffer.reset()
+            closed = true
+            return if (merged.isEmpty()) ByteArray(0) else zstdDecompressSync(merged, options)
+        }
+
+        override fun close() {
+            closed = true
+            buffer.reset()
         }
     }
 

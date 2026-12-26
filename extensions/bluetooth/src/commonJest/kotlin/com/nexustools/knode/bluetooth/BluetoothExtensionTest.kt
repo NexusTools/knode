@@ -255,6 +255,8 @@ val bluetoothExtensionSuite: JestSuiteNode = jestSuite("BluetoothExtensionTest")
         manager.setDeviceChooser { candidates, _ -> candidates.firstOrNull() }
 
         expect(manager.isSupported).toBe(true)
+        expect(manager.supportsGattServer).toBe(false)
+        expect(provider.supportsGattServer).toBe(false)
         expect(manager.getAvailability()).toBe(true)
 
         val chosen = manager.requestDevice(

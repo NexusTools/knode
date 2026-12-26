@@ -7,6 +7,8 @@ import com.nexustools.knode.jest.dsl.JestSuiteNode
 import com.nexustools.knode.jest.dsl.expect
 import com.nexustools.knode.jest.dsl.jestSuite
 import kotlinx.coroutines.CancellationException
+import com.nexustools.knode.nulllogger.LoggerLevel
+import com.nexustools.knode.runtime.KNodePlatformLock
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -106,6 +108,60 @@ val daemonCoreIpcAndLogBufferSuite: JestSuiteNode = jestSuite("DaemonCoreIpcAndL
         expect(buffer.size).toEqual(0)
     }
 
+    it("DaemonLogLevel maps FATAL and LoggerLevel conversions, and DaemonLogBuffer supports scopeQuery and since cursors") {
+        expect(DaemonLogLevel.fromLabel("fatal")).toEqual(DaemonLogLevel.FATAL)
+        expect(DaemonLogLevel.FATAL.toLoggerLevel()).toEqual(LoggerLevel.FATAL)
+        expect(DaemonLogLevel.fromLoggerLevel(LoggerLevel.GEARS)).toEqual(DaemonLogLevel.TRACE)
+        expect(DaemonLogLevel.fromLoggerLevel(LoggerLevel.DEBUGGING)).toEqual(DaemonLogLevel.DEBUG)
+        expect(DaemonLogLevel.fromLoggerLevel(LoggerLevel.PERFORMANCE)).toEqual(DaemonLogLevel.INFO)
+        expect(DaemonLogLevel.fromLoggerLevel(LoggerLevel.TIMER)).toEqual(DaemonLogLevel.INFO)
+        expect(DaemonLogLevel.fromLoggerLevel(LoggerLevel.INFORMATION)).toEqual(DaemonLogLevel.INFO)
+        expect(DaemonLogLevel.fromLoggerLevel(LoggerLevel.WARNING)).toEqual(DaemonLogLevel.WARN)
+        expect(DaemonLogLevel.fromLoggerLevel(LoggerLevel.ERROR)).toEqual(DaemonLogLevel.ERROR)
+        expect(DaemonLogLevel.fromLoggerLevel(LoggerLevel.FATAL)).toEqual(DaemonLogLevel.FATAL)
+
+        val buffer = DaemonLogBuffer(capacity = 10)
+        buffer.appendEntry(
+            DaemonLogEntry(
+                timestampMs = 10L,
+                level = DaemonLogLevel.DEBUG,
+                source = "http:auth",
+                message = "token checked",
+                scopes = listOf("http", "auth"),
+                rawScopes = listOf("cyan:http", "auth"),
+                loggerLevel = LoggerLevel.DEBUGGING.name
+            )
+        )
+        buffer.appendEntry(
+            DaemonLogEntry(
+                timestampMs = 20L,
+                level = DaemonLogLevel.WARN,
+                source = "sync:worker",
+                message = "retrying chunk",
+                scopes = listOf("sync", "worker"),
+                rawScopes = listOf("yellow:sync", "worker"),
+                loggerLevel = LoggerLevel.WARNING.name
+            )
+        )
+        buffer.appendEntry(
+            DaemonLogEntry(
+                timestampMs = 30L,
+                level = DaemonLogLevel.FATAL,
+                source = "sync:db",
+                message = "corrupt index",
+                scopes = listOf("sync", "db"),
+                rawScopes = listOf("red:sync", "db"),
+                loggerLevel = LoggerLevel.FATAL.name
+            )
+        )
+
+        val syncLogs = buffer.filter(minimumLevel = DaemonLogLevel.INFO, scopeQuery = "SYNC")
+        expect(syncLogs.map { it.sequence }).toEqual(listOf(2L, 3L))
+        expect(buffer.exportText(scopeQuery = "auth")).toContain("token checked")
+        expect(buffer.since(afterSequence = 1L, scopeQuery = "sync", limit = 1).map { it.sequence }).toEqual(listOf(2L))
+        expect(buffer.since(afterSequence = 1L, minimumLevel = DaemonLogLevel.FATAL).map { it.sequence }).toEqual(listOf(3L))
+    }
+
     it("DaemonIpcBridge serves DaemonIpcService with aliases, concurrent ops, error propagation, and event publishing", timeoutMs = 5_000L) {
         val bridge = DaemonIpcBridge.createInMemory()
         val service = FakeBridgeDaemonService()
@@ -138,6 +194,43 @@ val daemonCoreIpcAndLogBufferSuite: JestSuiteNode = jestSuite("DaemonCoreIpcAndL
 
         val logs = bridge.getLogs(minimumLevel = DaemonLogLevel.INFO)
         expect(logs.any { it.message == "hello over ipc" }).toBe(true)
+
+        // Encodes and decodes scopes, rawScopes, and loggerLevel while remaining backward-compatible
+        service.logBuffer.appendEntry(
+            DaemonLogEntry(
+                timestampMs = 105L,
+                level = DaemonLogLevel.WARN,
+                source = "media:transcode",
+                message = "slow frame",
+                scopes = listOf("media", "transcode"),
+                rawScopes = listOf("yellow:media", "transcode"),
+                loggerLevel = LoggerLevel.WARNING.name
+            )
+        )
+        val scopedLogs = bridge.getLogs(
+            minimumLevel = DaemonLogLevel.WARN,
+            afterSequence = 1L,
+            scopeQuery = "transcode"
+        )
+        expect(scopedLogs.size).toEqual(1)
+        expect(scopedLogs[0].scopes).toEqual(listOf("media", "transcode"))
+        expect(scopedLogs[0].rawScopes).toEqual(listOf("yellow:media", "transcode"))
+        expect(scopedLogs[0].loggerLevel).toBe(LoggerLevel.WARNING.name)
+
+        val legacyDecoded = DaemonIpcBridge.decodeLogEntry(
+            BinaryValue.ofObject(
+                mapOf(
+                    "sequence" to BinaryValue.ofLong(9L),
+                    "timestampMs" to BinaryValue.ofLong(99L),
+                    "level" to BinaryValue.ofString("ERROR"),
+                    "source" to BinaryValue.ofString("legacy"),
+                    "message" to BinaryValue.ofString("old payload")
+                )
+            )
+        )
+        expect(legacyDecoded).toBeNotNull()
+        expect(legacyDecoded!!.scopes.isEmpty()).toBe(true)
+        expect(legacyDecoded.loggerLevel).toBe("ERROR")
 
         expect(bridge.updateConfig(mapOf("mode" to "fast"))).toBe(true)
         expect(bridge.updateConfig(mapOf("reject" to true))).toBe(false)
@@ -253,5 +346,25 @@ val daemonCoreIpcAndLogBufferSuite: JestSuiteNode = jestSuite("DaemonCoreIpcAndL
         }
         expect(rethrown).toBe(true)
         bridge.close()
+    }
+
+    it("DaemonIpcPendingRegistry.failAllPending completes multiple in-flight requests without ConcurrentModificationException") {
+        val registry = DaemonIpcPendingRegistry(KNodePlatformLock())
+        val first = registry.registerPending(10L)
+        val second = registry.registerPending(11L)
+        val third = registry.registerPending(12L)
+
+        registry.failAllPending("IPC client disconnected.")
+
+        expect(first.isCompleted).toBe(true)
+        expect(second.isCompleted).toBe(true)
+        expect(third.isCompleted).toBe(true)
+
+        val responses = awaitAll(first, second, third)
+        expect(responses.map { it.replyToId }).toEqual(listOf(10L, 11L, 12L))
+        for (response in responses) {
+            expect(response.ok).toBe(false)
+            expect(response.error).toBe("IPC client disconnected.")
+        }
     }
 }

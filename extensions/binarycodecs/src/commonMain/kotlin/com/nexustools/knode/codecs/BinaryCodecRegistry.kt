@@ -1,7 +1,5 @@
 package com.nexustools.knode.codecs
 
-import com.nexustools.knode.runtime.KNodePlatformLock
-import kotlin.concurrent.Volatile
 import kotlin.reflect.KClass
 
 /**
@@ -9,16 +7,8 @@ import kotlin.reflect.KClass
  */
 object BinaryCodecRegistry {
 
-    private val lock = KNodePlatformLock()
-    @Volatile
-    private var codecs: Map<KClass<*>, BinaryCodec<*>> = emptyMap()
-
     fun <T : Any> register(type: KClass<T>, codec: BinaryCodec<T>) {
-        lock.withLock {
-            val next = LinkedHashMap(codecs)
-            next[type] = codec
-            codecs = next
-        }
+        BinaryCodecRegistryStore.put(type, codec)
     }
 
     inline fun <reified T : Any> register(codec: BinaryCodec<T>) {
@@ -26,13 +16,7 @@ object BinaryCodecRegistry {
     }
 
     fun unregister(type: KClass<*>) {
-        lock.withLock {
-            if (type in codecs) {
-                val next = LinkedHashMap(codecs)
-                next.remove(type)
-                codecs = next
-            }
-        }
+        BinaryCodecRegistryStore.remove(type)
     }
 
     inline fun <reified T : Any> unregister() {
@@ -40,32 +24,31 @@ object BinaryCodecRegistry {
     }
 
     fun hasCodec(type: KClass<*>): Boolean =
-        codecs.containsKey(type)
+        BinaryCodecRegistryStore.contains(type)
 
     inline fun <reified T : Any> hasCodec(): Boolean =
         hasCodec(T::class)
 
-    @Suppress("UNCHECKED_CAST")
     fun <T : Any> codecFor(type: KClass<T>): BinaryCodec<T>? =
-        codecs[type] as? BinaryCodec<T>
+        BinaryCodecRegistryStore.get(type)
 
     @Suppress("UNCHECKED_CAST")
     fun encode(value: Any): BinaryValue? {
-        val codec = codecs[value::class] as? BinaryCodec<Any> ?: return null
+        val codec = BinaryCodecRegistryStore.get(value::class as KClass<Any>) ?: return null
         return codec.encode(value)
     }
 
     @Suppress("UNCHECKED_CAST")
     fun <T : Any> encode(value: T, type: KClass<T>): BinaryValue? {
-        val snapshot = codecs
-        val codec = (snapshot[type] ?: snapshot[value::class]) as? BinaryCodec<T> ?: return null
+        val codec = BinaryCodecRegistryStore.get(type)
+            ?: BinaryCodecRegistryStore.get(value::class as KClass<T>)
+            ?: return null
         return codec.encode(value)
     }
 
-    @Suppress("UNCHECKED_CAST")
     fun <T : Any> decode(type: KClass<T>, value: BinaryValue): T? {
         if (value.isNull) return null
-        val codec = codecs[type] as? BinaryCodec<T> ?: return null
+        val codec = BinaryCodecRegistryStore.get(type) ?: return null
         return codec.decode(value)
     }
 

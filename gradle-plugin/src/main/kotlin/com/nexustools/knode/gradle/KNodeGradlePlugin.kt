@@ -6,6 +6,7 @@ import com.nexustools.knode.jest.gradle.KJestCustomAndroidCompileTask
 import com.nexustools.knode.jest.gradle.KJestExtension
 import com.nexustools.knode.jest.gradle.KJestGradlePlugin
 import com.nexustools.knode.jest.gradle.KJestSourceVerificationTask
+import com.nexustools.knode.npm.gradle.KNodeNpmPackageConfigurator
 import org.gradle.api.Action
 import org.gradle.api.GradleException
 import org.gradle.api.Plugin
@@ -90,6 +91,23 @@ open class KNodeGradlePlugin : Plugin<Project> {
         }
 
         val effectiveModules = extension.modules.resolveEffectiveModules()
+        val nodeJsContributions = KNodeExtensionContributorRegistry.collectNodeJsContributions(spiContext)
+        for (contrib in nodeJsContributions) {
+            for ((depName, depVersion) in contrib.npmDependencies) {
+                extension.npmPackage.dependencies.putIfAbsent(depName, depVersion)
+            }
+            for (preload in contrib.bootstrapPreloadModules) {
+                val trimmed = preload.trim()
+                if (trimmed.isEmpty()) continue
+                if (trimmed.contains('(')) {
+                    if (trimmed !in extension.npmPackage.bootstrapPreloadCalls) {
+                        extension.npmPackage.bootstrapPreloadCalls.add(trimmed)
+                    }
+                } else if (trimmed !in extension.npmPackage.requiredNodeBuiltins) {
+                    extension.npmPackage.requiredNodeBuiltins.add(trimmed)
+                }
+            }
+        }
         val enabledScopes = extension.backends.enabledTargetScopes()
         val providerCallsByScope = linkedMapOf<String, List<String>>()
         val extraSourcesByScope = linkedMapOf<String, Map<String, String>>()
@@ -143,6 +161,19 @@ open class KNodeGradlePlugin : Plugin<Project> {
 
         for (contributor in KNodeExtensionContributorRegistry.activeContributors(spiContext)) {
             contributor.configureProject(project, spiContext)
+        }
+
+        if (extension.npmPackage.enabled &&
+            (extension.npmPackageConfigured || extension.npmPackage.packageName.isNotBlank())
+        ) {
+            if (extension.npmPackage.requiredNodeBuiltins.isEmpty() && effectiveModules.isNotEmpty()) {
+                for (mod in effectiveModules) {
+                    if (mod.canonicalName !in extension.npmPackage.requiredNodeBuiltins) {
+                        extension.npmPackage.requiredNodeBuiltins.add(mod.canonicalName)
+                    }
+                }
+            }
+            KNodeNpmPackageConfigurator.configure(project, extension.npmPackage)
         }
 
         if (extension.generateBootstrap) {

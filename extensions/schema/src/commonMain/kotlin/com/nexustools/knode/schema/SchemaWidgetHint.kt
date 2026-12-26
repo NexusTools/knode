@@ -8,6 +8,7 @@ enum class SchemaWidgetHint {
     SWITCH,
     CHECKBOX,
     SELECT_ZERO_ONE,
+    EDITABLE_SELECT,
     SLIDER_WITH_FIELD,
     NUMBER_FIELD,
     STEPPER,
